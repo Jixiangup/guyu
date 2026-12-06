@@ -1,0 +1,40 @@
+entryPoints:
+  web:
+    address: 10.10.1.1:80
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: false
+  websecure:
+    address: 10.10.1.1:443
+    asDefault: true
+    http:
+      middlewares:
+        - lan-and-wireguard@file
+      tls:
+        certResolver: alidns
+        domains:
+          - main: "*.apps.liujixiang.me"
+            sans:
+              - tv.liujixiang.me
+              - luci.liujixiang.me
+              - ddns.liujixiang.me
+
+providers:
+  docker:
+    endpoint: unix:///run/docker-discovery/docker.sock
+    exposedByDefault: false
+    watch: true
+    defaultRule: 'Host(`{{ normalize (default .Name (index .Labels "lan.hostname")) }}.apps.liujixiang.me`)'
+  file:
+    directory: /etc/traefik/dynamic
+    watch: true
+
+certificatesResolvers:
+  alidns:
+    acme:
+      storage: /var/lib/traefik/acme.json
+      dnsChallenge:
+        provider: alidns

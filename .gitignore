@@ -1,0 +1,4 @@
+.env
+/.temps/
+/media-bot/target/
+/media-bot/state/

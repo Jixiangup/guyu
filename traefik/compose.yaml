@@ -1,0 +1,42 @@
+services:
+  traefik:
+    image: traefik:v3.8.0
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - docker-discovery
+    environment:
+      ALICLOUD_ACCESS_KEY_FILE: /run/secrets/alidns_access_key
+      ALICLOUD_SECRET_KEY_FILE: /run/secrets/alidns_secret_key
+    secrets:
+      - alidns_access_key
+      - alidns_secret_key
+    volumes:
+      - ./traefik.yaml:/etc/traefik/traefik.yaml:ro
+      - ./dynamic:/etc/traefik/dynamic:ro
+      - /opt/docker/traefik/state:/var/lib/traefik
+      - docker-discovery:/run/docker-discovery:ro
+
+  docker-discovery:
+    image: haproxy:3.2-alpine
+    user: "0:0"
+    network_mode: none
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - docker-discovery:/run/docker-discovery
+
+secrets:
+  alidns_access_key:
+    file: /opt/docker/traefik/secrets/alidns_access_key
+  alidns_secret_key:
+    file: /opt/docker/traefik/secrets/alidns_secret_key
+
+volumes:
+  docker-discovery:

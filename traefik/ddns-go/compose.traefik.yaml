@@ -1,0 +1,7 @@
+services:
+  ddns-go:
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.ddns-go.rule: "Host(`ddns.liujixiang.me`)"
+      traefik.http.routers.ddns-go.middlewares: ddns-clients@file
+      traefik.http.services.ddns-go.loadbalancer.server.port: "9876"
