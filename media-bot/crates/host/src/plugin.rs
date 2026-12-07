@@ -185,7 +185,6 @@ macro_rules! define_fs_host {
                 headers: Vec<(String, String)>,
                 dest: String,
             ) -> Result<u64, String> {
-                use std::io::Write;
                 let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
                 if !self.check_allowlist(&parsed) {
                     return Err(format!(

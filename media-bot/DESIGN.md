@@ -227,8 +227,8 @@ AGENTS.md 与 README.md 保留在仓库根（工具约定）。
 ### A.1 工具链版本（已锁定的组合）
 
 - rustc 1.99 / cargo 1.102（huacnlee 分叉，默认 rsproxy 加速）
-- `rustup target add wasm32-wasip2`（组件模型目标；cargo-component 产物实际落在 `target/wasm32-wasip1/release/`）
-- `cargo install cargo-component`（0.21.1）
+- `rustup target add wasm32-wasip2 wasm32-unknown-unknown`
+- 插件构建：`cargo build --target wasm32-unknown-unknown` + `wasm-tools component new`（见 `scripts/build-plugins.sh`）。**不要**用 cargo-component 默认打包：其 WASI 适配器导出会让 wasmtime 51 实例化报 `get-environment has the wrong type`；插件不需要 WASI（能力全由宿主注入）
 - 宿主运行时 `wasmtime = "51"`（稳定版，勿升 52-rc）
 - 插件端 `wit-bindgen = "0.64"`
 - `wasm-tools` 1.264 已无 `wit` 子命令；WIT 校验用与 wasmtime 51 同版本的 `wit-parser = "=0.263"` 写小工具（本会话用 /tmp/witcheck 临时 crate）

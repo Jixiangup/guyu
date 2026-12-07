@@ -156,10 +156,13 @@ impl Engine {
             let chosen = match rec.chosen.clone() {
                 Some(cid) => cid,
                 None => {
-                    let decider = self.registry.require(
-                        PluginKind::Decider,
-                        req.decision_strategy.as_deref(),
-                    )?;
+                    let strategy = req
+                        .decision_strategy
+                        .as_deref()
+                        .map(normalize_decider);
+                    let decider = self
+                        .registry
+                        .require(PluginKind::Decider, strategy.as_deref())?;
                     let ctx = DecisionContext {
                         task: req.clone(),
                         candidates: rec.candidates.clone(),
@@ -445,6 +448,15 @@ impl Engine {
         .and_then(|v| v.get("timeout_sec").and_then(|t| t.as_u64()))
         .unwrap_or(120)
         .clamp(5, 3600)
+    }
+}
+
+/// 决策策略短名规范化:auto → decider-auto(完整名原样返回)
+fn normalize_decider(name: &str) -> String {
+    if name.contains('-') {
+        name.to_string()
+    } else {
+        format!("decider-{name}")
     }
 }
 
