@@ -1,0 +1,41 @@
+---
+import { renderInlineMarkdown } from '../lib/inline-markdown';
+
+// 枚举不能只列一串值：调用方要知道 `deciding` 到底停在哪一步、
+// `anime` 与 `tv` 在整理时有什么差别。说明来自 spec 的 x-enum-descriptions，
+// 那是 OpenAPI 生态里约定俗成的扩展字段，Swagger UI 等工具也能识别。
+interface Props {
+  values: string[];
+  descriptions?: Record<string, string>;
+}
+
+const { values, descriptions = {} } = Astro.props;
+const documented = values.some((value) => descriptions[value]);
+---
+
+{
+  documented ? (
+    <table>
+      <thead>
+        <tr>
+          <th>值</th>
+          <th>含义</th>
+        </tr>
+      </thead>
+      <tbody>
+        {values.map((value) => (
+          <tr>
+            <td>
+              <code>{value}</code>
+            </td>
+            <td set:html={renderInlineMarkdown(descriptions[value] ?? '—')} />
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : (
+    <pre>
+      <code>{values.map((value) => `"${value}"`).join('\n')}</code>
+    </pre>
+  )
+}

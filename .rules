@@ -1,0 +1,109 @@
+# 智能体行为准则
+
+这是本仓库唯一的项目级智能体规则源。AGENTS.md、CLAUDE.md、GEMINI.md 和 .github/copilot-instructions.md 通过相对符号链接引用本文件；编辑器入口只负责加载。保留这些符号链接，通用规则只在这里维护。
+
+## 技能与规则目录
+
+- 项目级技能统一放 `.agents/skills/`（DSH 的项目技能根），一个技能一个目录：`.agents/skills/<name>/SKILL.md`。目录名用 kebab-case；`SKILL.md` 必须带 `name`、`description` frontmatter；配套资料放同目录下的 `references/`，不再向下嵌套（DSH 不递归发现 `**/SKILL.md`）。
+- 不再创建 `.skills/`、`.dsh/skills` 等平行技能目录，也不再用软链接把别处的内容投到 `.agents/skills/`；技能要么直接住在 `.agents/skills/` 里，要么不装。
+- 需要拆分规则时，按主题写到 `.agents/rules/` 下的独立文件，并在本文件对应章节引用它。本文件（经 AGENTS.md 等链接加载）仍是唯一入口，没有在这里被引用的规则文件不会被加载。
+
+## Rust 编码指南
+
+- 代码的正确性和清晰度应优先考虑。除非另有规定，速度和效率是次要的。
+- 保持代码美观、易读，按逻辑步骤使用空行分隔相关语句，避免将不同职责的操作紧密堆在一起。函数过长或包含多个独立步骤时，应合理拆分；不能仅依赖 `cargo fmt` 代替可读性检查。
+- 不要编写组织结构或概括代码的注释。注释应该只用于解释代码编写的“原因”，例如当代码的编写方式比较复杂或不明显时。
+- 除非是全新的逻辑组件，否则尽量在现有文件中实现功能，避免创建过多的小文件。
+- 避免使用 `unwrap()`、`expect()` 等可能引发 panic 的方法。对于可恢复的错误，优先使用 `?` 传播错误。
+- 谨慎使用索引等可能引发 panic 的操作。索引可能越界时，应使用 `get()` 等安全访问方式，并妥善处理不存在的情况。
+- 不要使用 `let _ =` 等方式默默丢弃可能失败的操作返回的错误，必须妥善处理：
+  - 使用 `?` 将错误传播给调用方，在返回类型和 API 文档中明确错误语义，并在必要时补充错误上下文。
+  - 确实需要忽略错误并继续执行时，应显式记录错误，保持错误可见；例如，在项目提供相应方法时使用 `.log_err()`。该方法不是 Rust 标准库 API。
+  - 需要自定义处理逻辑时，使用 `match` 或 `if let Err(...)` 显式处理错误。
+  - 只需传播错误而不使用成功返回值时，直接写 `client.request(...).await?;`，避免多余的 `let _ = client.request(...).await?;`。后者同样会传播错误，但没有必要引入忽略值的绑定。
+- 在实现可能失败的异步操作时，确保错误能够传播，以便用户获得有意义的反馈。
+- 传播错误时必须补充必要的上下文，明确说明失败的操作、原因和可行的处理方式。不要直接向用户展示 `NotPresent` 等缺少上下文的底层错误。
+- 不要创建名为 `mod.rs` 的文件。模块文件应使用 `src/some_module.rs`，而不是 `src/some_module/mod.rs`。
+- 创建新的库 crate 时，必须在 `Cargo.toml` 的 `[lib]` 中通过 `path = "src/目录名.rs"` 显式指定入口文件，不使用默认的 `lib.rs`，以保持命名一致且含义清晰。入口文件应与 crate 目录同名，例如 `core` 目录使用 `src/core.rs`，`wasm-abi` 目录使用 `src/wasm_abi.rs`；包名可在 `Cargo.toml` 中单独配置。
+- 除非明确要求，否则不要擅自添加创意性内容。
+- 变量名应使用完整单词，避免缩写，例如使用 `queue`，而不是 `q`。
+- 为了提高代码清晰度，在异步上下文中使用变量遮蔽来控制克隆变量的作用域，并尽量缩短借用的生命周期。例如：
+
+  ```rust
+  executor.spawn({
+      let task_ran = task_ran.clone();
+      async move {
+          *task_ran.borrow_mut() = true;
+      }
+  });
+  ```
+- 使用花括号合并来自同一 crate 的导入，避免为每个类型单独编写 `use` 语句。
+
+  推荐：
+
+  ```rust
+  use guyu_core::{PluginManifest, TaskStage};
+  use guyu_host::{Config, plugin::PluginRegistry};
+  ```
+
+  避免：
+
+  ```rust
+  use guyu_core::PluginManifest;
+  use guyu_core::TaskStage;
+  use guyu_host::Config;
+  use guyu_host::plugin::PluginRegistry;
+  ```
+- 谨慎使用完整限定路径。函数签名中应优先使用已导入的类型，避免冗长的完整限定名称。
+
+  推荐的函数签名：
+
+  ```rust
+  pub fn install(root: &Path, title: &str, episode: u16) -> Result<PathBuf>
+  ```
+
+  避免的函数签名：
+
+  ```rust
+  pub fn install(root: &Path, title: &str, episode: u16) -> guyu_core::Result<PathBuf>
+  ```
+- 测试代码统一放在所属 crate 独立的 `tests/` 目录中，不在 `src/` 源文件中内嵌测试模块。
+- 因业务变更而失去意义或不再适用的测试用例，应及时删除。
+- 对于预期行为仍然有效、原本应成功却因改动失败的测试用例，应排查并修正实现或测试中的问题，使其重新通过；不得通过删除、忽略测试或削弱断言来掩盖问题。
+- 每个 crate 的根目录都必须包含独立的 `README.md`。
+- 项目统一使用 `tracing` 管理日志，按场景合理使用 `trace`、`debug`、`info`、`warn`、`error` 等级。日志应包含足够的上下文，便于用户开启详细日志后追踪执行过程、定位和排查问题。
+
+## HTTP 接口规范
+
+- 仓库内自建 HTTP/JSON 接口（webhook 回调、管理接口、服务间调用）必须遵循 [`.agents/rules/http-api-conventions.md`](.agents/rules/http-api-conventions.md)：路径命名、方法语义、状态码、错误结构、分页方式都以该文件为准。
+- 新增或修改路由前先读该文件；第三方 API 的调用方式以对方文档为准，不受此约束。
+- 该文件是接口规范唯一来源。技能、文档和代码注释只引用它，不复制其中的规则条款。
+
+## 文档指南
+
+文档分两类，各自只有一个来源：**rustdoc** 负责 API 契约（crates.io / docs.rs），**用户文档**负责“怎么把它跑起来”（仓库根 `README.md`、`DESIGN.md`、`website/`）。两类都用简体中文；标识符、命令、环境变量名、错误原文保持英文，不做翻译。
+
+### rustdoc（crates.io / docs.rs）
+
+- 每个 crate 的 `//!` 开头写清三件事：负责什么、与哪些 crate 相邻（谁调它、它调谁）、最小可用示例；示例放 `# Examples` 或指向 `examples/`。
+- 所有公开项都要有 `///`，写调用契约——前置条件、副作用、失败后的状态、单位与取值范围——不写“获取返回结果”这类复述签名的句子。
+- 按实际情况补标准小节：`# Errors` 说明会返回哪些错误、调用方该重试还是放弃；`# Panics`（生产代码不应有，历史遗留必须写触发条件）；`# Safety`（`unsafe`）；`# Examples`。
+- 示例必须能编译：代码块标 `rust`，不用 `ignore` 掩盖编译失败，`cargo test --doc -p <crate>` 能跑过；确实无法运行时要写明原因。
+- 跨 crate 引用用 intra-doc link（如 `guyu_core::Task`），外部规范用完整 HTTPS 链接，不写相对路径。
+- wit-bindgen 生成的 `bindings.rs` 不是公开契约：生成的类型标 `#[doc(hidden)]`，或在 `//!` 里注明“不要直接依赖生成代码”。
+- WIT 是宿主与插件的 ABI：`wit/*.wit`、`crates/wasm-abi`、`crates/core` 的文档要同步写清 `abi` 版本、破坏性变化和迁移方式；能靠 `doctor` 验证的，写清怎么验证。
+- 新增库 crate 在 crate 根开启 `#![deny(missing_docs)]`；已有 crate 补齐文档后再开，不在无关提交里顺手加。
+- 有 feature 的 crate 在 `Cargo.toml` 写 `[package.metadata.docs.rs] all-features = true`，否则 docs.rs 只有默认特性的文档。
+- 提交前跑 `cargo doc --workspace --no-deps`，坏链接和缺失条目在这里暴露；发布前跑 `cargo package --list` 与 `cargo publish --dry-run`，确认打包内容不含 `.env`、`target/`、`extensions/**/*.wasm`。
+- rustdoc 不写部署步骤和运维排障，那属于用户文档；未实测的能力写“未实测”，不写“已支持”。
+
+### 用户文档（Astro + Tailwind CSS + Bun）
+
+- 读者是“克隆仓库、想跑起来或想加插件的人”。技术栈固定为 Astro 静态站 + Tailwind CSS + Bun（`bun install`、`bun run dev`、`bun run check`、`bun run build`），站点放 `website/`，与 `crates/`、`extensions/` 同级；不引入第二套文档框架，同一篇内容只写一处。
+- 按任务组织，不按代码结构：快速开始（装工具链 → 构建插件 → `doctor` → 跑一次点播）、配置参考（逐个 `.env` 变量：作用、默认值、必填与否、去哪拿）、部署（xuwe-250 三件套与 TG 代理）、插件开发（WIT + `manifest.yaml` + 最小插件）、运维排障、FAQ。
+- 命令要能照着敲：写清工作目录和前置条件（在仓库根执行、`rustup target add wasm32-unknown-unknown`、`cargo install wasm-tools`），不写“视情况调整”；命令、路径、配置键改了，`README.md` 与站点在同一次提交里一起改。
+- 示例用虚构数据：公网 IP 用 `203.0.113.x`、IPv6 用 `2001:db8::/32`，不出现真实凭据、Cookie、Token、内网地址和设备序列号；引用终端输出先脱敏。
+- 版本敏感内容标注适用版本（`abi`、`wasmtime`、`wasm-tools`），升级后回查。
+- 仓库根 `README.md` 只当入口：项目定位、一张架构图、能跑的最小命令，其余链接出去；不把站点内容复制进来。
+- 分工：`website/` 放面向使用者的任务文档，`DESIGN.md` 只写架构与里程碑，`.agents/rules/` 放开发约定。三者不互相抄，也不另建 `docs/` 目录。
+- 验收：`bun run check && bun run build` 通过才算文档可用；只改 Markdown 也要跑，链接、代码块和导航都在这两步里暴露。

@@ -1,4 +1,16 @@
+# 本地凭据与运行产物，一律不进 git
+
 .env
 /.temps/
-/media-bot/target/
-/media-bot/state/
+
+# Rust workspace 构建产物与运行状态
+/target
+/state
+/staging
+
+# 扩展安装目录：manifest 走 git，.wasm 是本地构建产物
+/dist
+*.wasm
+
+# wit-bindgen 生成的 ABI 绑定（构建产物）
+extensions/*/src/bindings.rs

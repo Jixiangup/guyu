@@ -1,0 +1,8 @@
+name: downloader-openlist
+kind: downloader
+abi: guyu:abi@0.1.0
+default: true
+config:
+  description: "OpenList 下载器（下载到暂存目录，大小核对）"
+  env_keys: [OPENLIST_URL, OPENLIST_TOKEN, OPENLIST_ROOT]
+  http_allowlist: []

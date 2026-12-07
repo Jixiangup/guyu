@@ -1,0 +1,95 @@
+---
+import { getDocGroups, docUrl } from '../lib/docs';
+
+interface Props {
+  currentId?: string;
+}
+
+const { currentId } = Astro.props;
+const groups = await getDocGroups();
+
+// 只有一个分组时不重复显示分组标题，避免侧边栏出现一排孤零零的「文档」。
+const showGroupTitles = groups.length > 1;
+---
+
+<nav aria-label="文档目录" class="text-sm">
+  <div class="space-y-5">
+    {
+      groups.map((group) => {
+        const hasCurrent = group.entries.some((entry) => entry.id === currentId);
+        const title = group.title ?? '文档';
+
+        if (!showGroupTitles) {
+          return (
+            <ul class="space-y-0.5" role="list">
+              {group.entries.map((entry) => (
+                <li>
+                  <a
+                    href={docUrl(entry.id)}
+                    aria-current={entry.id === currentId ? 'page' : undefined}
+                    class:list={[
+                      'block border-l py-1 pl-3 transition-colors',
+                      entry.id === currentId
+                        ? 'border-accent font-medium text-accent dark:border-blue-300 dark:text-blue-300'
+                        : 'border-offgray-100 text-offgray-600 hover:border-accent/45 hover:text-accent dark:border-offgray-900 dark:text-offgray-400 dark:hover:border-blue-300/45 dark:hover:text-blue-300',
+                    ]}
+                  >
+                    {entry.data.title}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          );
+        }
+
+        return (
+          <details class="group" open={hasCurrent || undefined}>
+            <summary
+              class="mb-2 flex cursor-pointer list-none items-center gap-1.5 font-mono text-[0.8125rem] font-medium tracking-wider text-offgray-700 uppercase transition-colors hover:text-accent [&::-webkit-details-marker]:hidden dark:text-offgray-300 dark:hover:text-blue-300"
+              aria-expanded={hasCurrent ? 'true' : 'false'}
+              data-sidebar-summary
+            >
+              <span
+                aria-hidden="true"
+                class="inline-block w-3 text-center transition-transform duration-200 group-open:rotate-90"
+              >
+                ›
+              </span>
+              {title}
+            </summary>
+            <ul class="space-y-0.5" role="list">
+              {group.entries.map((entry) => (
+                <li>
+                  <a
+                    href={docUrl(entry.id)}
+                    aria-current={entry.id === currentId ? 'page' : undefined}
+                    class:list={[
+                      'block border-l py-1 pl-3 transition-colors',
+                      entry.id === currentId
+                        ? 'border-accent font-medium text-accent dark:border-blue-300 dark:text-blue-300'
+                        : 'border-offgray-100 text-offgray-600 hover:border-accent/45 hover:text-accent dark:border-offgray-900 dark:text-offgray-400 dark:hover:border-blue-300/45 dark:hover:text-blue-300',
+                    ]}
+                  >
+                    {entry.data.title}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </details>
+        );
+      })
+    }
+  </div>
+</nav>
+
+<script>
+  // <details> 的 open 属性不会自动同步 aria-expanded，这里手动跟住。
+  for (const summary of document.querySelectorAll<HTMLElement>('[data-sidebar-summary]')) {
+    const details = summary.closest('details');
+    if (!details) continue;
+
+    const sync = () => summary.setAttribute('aria-expanded', String(details.open));
+    sync();
+    details.addEventListener('toggle', sync);
+  }
+</script>

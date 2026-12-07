@@ -1,0 +1,608 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: "IBM Plex Serif", "Songti SC", STSong, "Noto Serif CJK SC", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-accent: #1348dc;
+  --color-cream: #f7f7f2;
+  --color-night: #121417;
+  --color-lift: #365ba10f;
+  /* 行内代码与警示色：Notion 红，深浅两档 */
+  --color-code: #eb5757;
+  --color-code-dark: #ff7369;
+  --color-warn: #c0392b;
+
+  --color-offgray-50: #e3e4e7;
+  --color-offgray-100: #cecfd5;
+  --color-offgray-200: #c0c2c9;
+  --color-offgray-300: #abadb6;
+  --color-offgray-400: #888b98;
+  --color-offgray-500: #757986;
+  --color-offgray-600: #626673;
+  --color-offgray-700: #545762;
+  --color-offgray-800: #474a53;
+  --color-offgray-900: #35373e;
+  --color-offgray-950: #24252a;
+}
+
+/* mermaid 要的是运行期的具体色值，没法直接吃 var()。
+   这里把用到的颜色统一成 --mm-* 名字，深浅两套各给一份，
+   组件只负责读出来传给 mermaid，不再出现第二处色值。 */
+:root {
+  --mm-bg: var(--color-cream);
+  --mm-surface: color-mix(in oklab, var(--color-accent) 8%, white);
+  --mm-surface-border: color-mix(in oklab, var(--color-accent) 28%, white);
+  --mm-note: color-mix(in oklab, var(--color-accent) 5%, white);
+  --mm-note-border: color-mix(in oklab, var(--color-accent) 20%, white);
+  --mm-title: var(--color-offgray-800);
+  --mm-body: var(--color-offgray-800);
+  --mm-strong: var(--color-offgray-900);
+  --mm-line: var(--color-offgray-300);
+  --mm-signal: var(--color-offgray-400);
+}
+
+[data-theme="dark"] {
+  --mm-bg: var(--color-night);
+  --mm-surface: color-mix(in oklab, var(--color-accent) 22%, var(--color-night));
+  --mm-surface-border: color-mix(in oklab, var(--color-accent) 55%, var(--color-night));
+  --mm-note: color-mix(in oklab, var(--color-accent) 12%, var(--color-night));
+  --mm-note-border: color-mix(in oklab, var(--color-accent) 35%, var(--color-night));
+  --mm-title: var(--color-offgray-50);
+  --mm-body: var(--color-offgray-200);
+  --mm-strong: var(--color-offgray-100);
+  --mm-line: var(--color-offgray-600);
+  --mm-signal: var(--color-offgray-600);
+}
+
+@layer base {
+  html { -webkit-text-size-adjust: 100%; }
+  body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+  ::selection { background: color-mix(in oklab, var(--color-accent) 18%, transparent); }
+  :where(a, button, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
+  #main:focus { outline: none; }
+  [hidden] { display: none !important; }
+}
+
+/* 文章正文配色，对应 @tailwindcss/typography 的颜色变量。
+   必须放在 @layer components 里：无层样式优先级高于所有 @layer，
+   会把 dark:prose-invert（utilities 层）整个盖掉，深色模式就退化成浅色变量。 */
+@layer components {
+  .prose-offgray {
+    --tw-prose-body: var(--color-offgray-800);
+    --tw-prose-headings: var(--color-offgray-950);
+    --tw-prose-lead: var(--color-offgray-700);
+    --tw-prose-links: var(--color-accent);
+    --tw-prose-bold: var(--color-offgray-950);
+    --tw-prose-counters: var(--color-offgray-500);
+    --tw-prose-bullets: var(--color-offgray-300);
+    --tw-prose-hr: var(--color-offgray-100);
+    --tw-prose-quotes: var(--color-offgray-900);
+    --tw-prose-quote-borders: var(--color-offgray-100);
+    --tw-prose-captions: var(--color-offgray-500);
+    --tw-prose-code: var(--color-offgray-950);
+    --tw-prose-pre-code: var(--color-offgray-900);
+    /* typography 插件在 utilities 层给 .prose 设了深色 pre 背景（oklch(27.8% …)），
+       components 层优先级更低，只有在这里用 !important 切回白色才能赢；
+       utilities 层的 .prose 选择器不带 !important，这条能生效。 */
+    --tw-prose-pre-bg: white !important;
+    --tw-prose-th-borders: var(--color-offgray-200);
+    --tw-prose-td-borders: var(--color-offgray-100);
+    --tw-prose-invert-body: var(--color-offgray-200);
+    --tw-prose-invert-headings: var(--color-offgray-50);
+    --tw-prose-invert-lead: var(--color-offgray-300);
+    --tw-prose-invert-links: var(--color-blue-300);
+    --tw-prose-invert-bold: var(--color-offgray-50);
+    --tw-prose-invert-counters: var(--color-offgray-400);
+    --tw-prose-invert-bullets: var(--color-offgray-600);
+    --tw-prose-invert-hr: var(--color-offgray-800);
+    --tw-prose-invert-quotes: var(--color-offgray-100);
+    --tw-prose-invert-quote-borders: var(--color-offgray-800);
+    --tw-prose-invert-captions: var(--color-offgray-400);
+    --tw-prose-invert-code: var(--color-offgray-50);
+    --tw-prose-invert-pre-code: var(--color-offgray-200);
+    --tw-prose-invert-pre-bg: rgb(255 255 255 / 0.03);
+    --tw-prose-invert-th-borders: var(--color-offgray-800);
+    --tw-prose-invert-td-borders: var(--color-offgray-800);
+  }
+}
+
+/* 行内代码：Notion 风格——暖灰底、红字、小圆角，不带边框 */
+:where(code):not(:where(pre *)) {
+  padding: 0.2em 0.4em;
+  border-radius: 3px;
+  background: rgba(135, 131, 120, 0.15);
+  color: var(--color-code);
+  font-size: 0.85em;
+  font-weight: 400;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+[data-theme="dark"] :where(code):not(:where(pre *)) {
+  background: rgba(135, 131, 120, 0.2);
+  color: var(--color-code-dark);
+}
+
+/* Typography 默认给正文所有链接加下划线；文档里链接太密，只保留颜色差异。 */
+.prose :where(a) {
+  text-decoration-line: none;
+}
+
+.prose :where(a:hover) {
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
+/* 目录：宽屏吸附在正文右侧，窄屏收进正文顶部的折叠块 */
+.toc {
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.toc ol {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.toc a {
+  display: block;
+  padding: 0.1rem 0 0.1rem 0.7rem;
+  border-left: 1px solid var(--color-offgray-100);
+  color: var(--color-offgray-600);
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.toc a:hover {
+  color: var(--color-accent);
+  border-left-color: color-mix(in oklab, var(--color-accent) 45%, transparent);
+}
+
+.toc a[aria-current] {
+  color: var(--color-accent);
+  border-left-color: var(--color-accent);
+}
+
+.toc .toc-sub a {
+  padding-left: 1.4rem;
+  font-size: 0.75rem;
+}
+
+[data-theme="dark"] .toc a {
+  border-left-color: var(--color-offgray-900);
+  color: var(--color-offgray-400);
+}
+
+[data-theme="dark"] .toc a:hover {
+  color: var(--color-blue-300);
+  border-left-color: color-mix(in oklab, var(--color-blue-300) 45%, transparent);
+}
+
+[data-theme="dark"] .toc a[aria-current] {
+  color: var(--color-blue-300);
+  border-left-color: var(--color-blue-300);
+}
+
+/* 从目录跳过去时，标题不要贴着视口顶端（页头 4rem 是 sticky 的） */
+.prose :where(h2, h3, h4) {
+  scroll-margin-top: 5rem;
+}
+
+/* —— 代码块 ——
+   外壳（语言标签 / 复制按钮 / 文件名）由 Markdown hast 插件生成，
+   颜色只从 --shiki-* 变量取，不在这里写死色值。 */
+/* 底色自己给死：--tw-prose-pre-bg 会被 typography 插件的默认值盖掉，
+   跟着它走的话浅色模式下代码块会变成深底深字。 */
+.code-block {
+  margin: 1.5rem 0;
+  border: 1px solid var(--color-offgray-100);
+  border-radius: 2px;
+  background: white;
+  overflow: hidden;
+}
+
+[data-theme="dark"] .code-block {
+  border-color: var(--color-offgray-900);
+  background: color-mix(in oklab, white 3%, transparent);
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.5rem 0.75rem 0.5rem 1.25rem;
+  border-bottom: 1px solid var(--color-offgray-100);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-offgray-500);
+}
+
+[data-theme="dark"] .code-head {
+  border-bottom-color: var(--color-offgray-900);
+}
+
+.code-lang {
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+}
+
+.code-file {
+  color: var(--color-offgray-600);
+}
+
+[data-theme="dark"] .code-file {
+  color: var(--color-offgray-400);
+}
+
+.code-copy {
+  padding: 0.1rem 0.4rem;
+  border-radius: 2px;
+  color: var(--color-offgray-500);
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.code-copy:hover {
+  color: var(--color-accent);
+  background: color-mix(in oklab, var(--color-accent) 6%, transparent);
+}
+
+.code-copy[data-copied] {
+  color: var(--color-accent);
+}
+
+.code-copy[data-copy-failed] {
+  color: var(--color-warn);
+}
+
+[data-theme="dark"] .code-copy:hover,
+[data-theme="dark"] .code-copy[data-copied] {
+  color: var(--color-blue-300);
+}
+
+[data-theme="dark"] .code-copy[data-copy-failed] {
+  color: var(--color-code-dark);
+}
+
+.prose .code-block pre {
+  margin: 0;
+  padding: 1rem 1.25rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+  tab-size: 2;
+}
+
+.prose .code-block pre code {
+  display: block;
+  min-width: max-content;
+  font-size: inherit;
+  font-weight: 400;
+  background: none;
+  padding: 0;
+  white-space: pre;
+}
+
+/* Shiki 双主题：浅色用 --shiki-light，深色用 --shiki-dark */
+.prose .code-block pre code :where(span) {
+  color: var(--shiki-light);
+}
+
+[data-theme="dark"] .prose .code-block pre code :where(span) {
+  color: var(--shiki-dark);
+}
+
+.prose .code-block pre code :where(span[style*="--shiki-light-font-style:italic"]) {
+  font-style: italic;
+}
+
+/* —— 响应状态码 Tabs ——
+   一个接口最多八个状态码，平铺成表格会把页面拉长一屏。
+   状态码本身的语义色（2xx 绿 / 4xx 黄 / 5xx 红）不能丢，
+   它是读接口时最先要看的信息，所以放在 Tab 文字上。 */
+.tabs {
+  margin: 1.5rem 0;
+  border: 1px solid var(--color-offgray-100);
+  border-radius: 2px;
+  background: white;
+  overflow: hidden;
+}
+
+[data-theme="dark"] .tabs {
+  border-color: var(--color-offgray-900);
+  background: color-mix(in oklab, white 3%, transparent);
+}
+
+.tabs-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0;
+  border-bottom: 1px solid var(--color-offgray-100);
+  background: color-mix(in oklab, var(--color-cream) 60%, white);
+}
+
+[data-theme="dark"] .tabs-list {
+  border-bottom-color: var(--color-offgray-900);
+  background: color-mix(in oklab, white 4%, transparent);
+}
+
+.tabs-tab {
+  padding: 0.5rem 0.85rem;
+  border-bottom: 2px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-offgray-500);
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.tabs-tab:hover {
+  color: var(--color-offgray-800);
+  background: color-mix(in oklab, var(--color-accent) 4%, transparent);
+}
+
+.tabs-tab[aria-selected="true"] {
+  color: var(--color-offgray-950);
+  border-bottom-color: var(--color-accent);
+  background: white;
+}
+
+[data-theme="dark"] .tabs-tab:hover {
+  color: var(--color-offgray-100);
+}
+
+[data-theme="dark"] .tabs-tab[aria-selected="true"] {
+  color: var(--color-offgray-50);
+  border-bottom-color: var(--color-blue-300);
+  background: color-mix(in oklab, white 6%, transparent);
+}
+
+.tabs-ok[aria-selected="true"] code { color: var(--color-emerald-700); }
+.tabs-warn[aria-selected="true"] code { color: var(--color-amber-700); }
+.tabs-error[aria-selected="true"] code { color: var(--color-rose-700); }
+
+[data-theme="dark"] .tabs-ok[aria-selected="true"] code { color: var(--color-emerald-300); }
+[data-theme="dark"] .tabs-warn[aria-selected="true"] code { color: var(--color-amber-300); }
+[data-theme="dark"] .tabs-error[aria-selected="true"] code { color: var(--color-rose-300); }
+
+.tabs-panel {
+  padding: 0 1rem 0.25rem;
+}
+
+.tabs-desc {
+  margin: 0.85rem 0 0;
+  font-size: 0.875rem;
+  line-height: 1.7;
+  color: var(--color-offgray-700);
+}
+
+[data-theme="dark"] .tabs-desc {
+  color: var(--color-offgray-300);
+}
+
+/* Tab 面板里的代码块不需要再套一层边框，外层 .tabs 已经有了。 */
+.tabs-panel .code-block {
+  margin: 0.75rem 0;
+}
+
+/* —— 提示块 —— */
+.callout {
+  margin: 1.5rem 0;
+  padding: 0.9rem 1.1rem;
+  border-left: 3px solid var(--color-accent);
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--color-accent) 5%, transparent);
+}
+
+.callout > * + * {
+  margin-top: 0.5rem;
+}
+
+.callout-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+}
+
+[data-theme="dark"] .callout-label {
+  color: var(--color-blue-300);
+}
+
+.callout[data-type="tip"] {
+  border-left-color: var(--color-offgray-400);
+  background: color-mix(in oklab, var(--color-offgray-500) 5%, transparent);
+}
+
+.callout[data-type="tip"] .callout-label {
+  color: var(--color-offgray-600);
+}
+
+[data-theme="dark"] .callout[data-type="tip"] .callout-label {
+  color: var(--color-offgray-300);
+}
+
+.callout[data-type="warning"],
+.callout[data-type="danger"] {
+  border-left-color: var(--color-code);
+  background: color-mix(in oklab, var(--color-code) 5%, transparent);
+}
+
+.callout[data-type="warning"] .callout-label,
+.callout[data-type="danger"] .callout-label {
+  color: var(--color-warn);
+}
+
+[data-theme="dark"] .callout[data-type="warning"],
+[data-theme="dark"] .callout[data-type="danger"] {
+  border-left-color: var(--color-code-dark);
+}
+
+[data-theme="dark"] .callout[data-type="warning"] .callout-label,
+[data-theme="dark"] .callout[data-type="danger"] .callout-label {
+  color: var(--color-code-dark);
+}
+
+/* —— 表格 —— */
+/* API 参考页的侧栏：滚动高亮只切 aria-current，颜色在这里收口。
+   和 .toc 同一套做法——JS 不管样式，样式不管位置。
+   链接内部是「方法 + 人话标题 + 路径」两行，高亮要同时作用于标题行和左边框。 */
+.api-nav a {
+  border-left-color: var(--color-offgray-100);
+}
+
+.api-nav a:hover,
+.api-nav a[aria-current] {
+  border-left-color: var(--color-accent);
+}
+
+.api-nav a[aria-current] > span:first-child > span:last-child {
+  color: var(--color-accent);
+  font-weight: 500;
+}
+
+[data-theme="dark"] .api-nav a {
+  border-left-color: var(--color-offgray-900);
+}
+
+[data-theme="dark"] .api-nav a:hover,
+[data-theme="dark"] .api-nav a[aria-current] {
+  border-left-color: var(--color-blue-300);
+}
+
+[data-theme="dark"] .api-nav a[aria-current] > span:first-child > span:last-child {
+  color: var(--color-blue-300);
+}
+
+.table-scroll {
+  margin: 1.5rem 0;
+  overflow-x: auto;
+}
+
+.prose table {
+  width: 100%;
+  margin: 0;
+  font-size: 0.875rem;
+  border-collapse: collapse;
+}
+
+.prose thead th {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--color-offgray-200);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-offgray-500);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.prose tbody td {
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--color-offgray-100);
+  vertical-align: top;
+}
+
+.prose tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+[data-theme="dark"] .prose thead th {
+  border-bottom-color: var(--color-offgray-800);
+}
+
+[data-theme="dark"] .prose tbody td {
+  border-bottom-color: var(--color-offgray-900);
+}
+
+/* —— mermaid —— */
+.prose .mermaid {
+  margin: 1.5rem 0;
+  padding: 1rem;
+  border: 1px solid var(--color-offgray-100);
+  border-radius: 2px;
+  background: white;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-offgray-500);
+}
+
+[data-theme="dark"] .prose .mermaid {
+  border-color: var(--color-offgray-900);
+  background: color-mix(in oklab, white 3%, transparent);
+}
+
+.prose .mermaid[data-rendered] {
+  color: inherit;
+}
+
+.prose .mermaid svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+
+/* —— 搜索面板 —— */
+.search-panel[hidden] {
+  display: none;
+}
+
+.search-panel {
+  border: 1px solid var(--color-offgray-100);
+  border-radius: 2px;
+  background: white;
+}
+
+[data-theme="dark"] .search-panel {
+  border-color: var(--color-offgray-900);
+  background: var(--color-night);
+}
+
+.search-hit mark {
+  background: color-mix(in oklab, var(--color-accent) 18%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.search-hit[aria-selected="true"] {
+  background: color-mix(in oklab, var(--color-accent) 6%, transparent);
+}
+
+[data-theme="dark"] .search-hit[aria-selected="true"] {
+  background: color-mix(in oklab, var(--color-blue-300) 10%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

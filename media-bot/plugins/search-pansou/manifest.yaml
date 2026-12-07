@@ -1,8 +1,0 @@
-name: search-pansou
-kind: search
-abi: media-bot:abi@0.1.0
-default: true
-config:
-  description: "PanSou 网盘搜索源"
-  env_keys: [PANSOU_BASE_URL, PANSOU_USER, PANSOU_PASSWORD]
-  http_allowlist: []

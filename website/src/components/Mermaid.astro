@@ -1,0 +1,124 @@
+---
+// mermaid 走客户端渲染：构建期渲染需要 headless 浏览器，代价高且容易和深浅色打架。
+// 这里只做两件事：按令牌给 mermaid 传主题配置、切主题时重绘。
+---
+
+<script>
+  import mermaid from 'mermaid';
+
+  const blocks = Array.from(document.querySelectorAll<HTMLElement>('.prose .mermaid'));
+
+  if (blocks.length > 0) {
+    // mermaid 只认具体颜色，而令牌算出来的是 color-mix(...) 或 oklab(...)。
+    // 先用探针元素让浏览器解析，再让 canvas 归一成 rgb()——它能吃下任意颜色语法。
+    const probe = document.createElement('span');
+    probe.style.display = 'none';
+    document.body.append(probe);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+
+    const normalize = (color: string) => {
+      if (!context) return color;
+      context.fillStyle = '#000000';
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+      return `rgb(${red}, ${green}, ${blue})`;
+    };
+
+    const tokens = () => {
+      const read = (name: string, fallback: string) => {
+        probe.style.color = `var(${name})`;
+        const resolved = getComputedStyle(probe).color;
+        if (!resolved || resolved === 'rgba(0, 0, 0, 0)') return fallback;
+        return normalize(resolved);
+      };
+
+      return { read };
+    };
+
+    const render = async () => {
+      const { read } = tokens();
+      const fontFamily = 'IBM Plex Sans, PingFang SC, system-ui, sans-serif';
+
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        fontFamily,
+        theme: 'base',
+        themeVariables: {
+          fontFamily,
+          background: read('--mm-bg', ''),
+          primaryColor: read('--mm-surface', ''),
+          primaryBorderColor: read('--mm-surface-border', ''),
+          primaryTextColor: read('--mm-strong', ''),
+          secondaryColor: read('--mm-note', ''),
+          secondaryBorderColor: read('--mm-note-border', ''),
+          tertiaryColor: read('--mm-note', ''),
+          tertiaryBorderColor: read('--mm-note-border', ''),
+          lineColor: read('--mm-line', ''),
+          textColor: read('--mm-body', ''),
+          mainBkg: read('--mm-surface', ''),
+          nodeBorder: read('--mm-surface-border', ''),
+          clusterBkg: read('--mm-note', ''),
+          clusterBorder: read('--mm-note-border', ''),
+          titleColor: read('--mm-body', ''),
+          edgeLabelBackground: read('--mm-bg', ''),
+          actorBkg: read('--mm-surface', ''),
+          actorBorder: read('--mm-surface-border', ''),
+          actorTextColor: read('--mm-strong', ''),
+          signalColor: read('--mm-signal', ''),
+          signalTextColor: read('--mm-body', ''),
+          labelBoxBkgColor: read('--mm-note', ''),
+          labelBoxBorderColor: read('--mm-note-border', ''),
+          labelTextColor: read('--mm-body', ''),
+          loopTextColor: read('--mm-body', ''),
+          noteBkgColor: read('--mm-note', ''),
+          noteBorderColor: read('--mm-note-border', ''),
+          noteTextColor: read('--mm-body', ''),
+          pie1: read('--color-accent', ''),
+          pie2: read('--mm-surface-border', ''),
+          pie3: read('--mm-line', ''),
+        },
+      });
+
+      for (const [index, block] of blocks.entries()) {
+        const source = block.textContent?.trim() ?? '';
+        if (!source) continue;
+
+        try {
+          const { svg } = await mermaid.render(`guyu-mermaid-${index}`, source);
+          block.innerHTML = svg;
+          block.dataset.rendered = '';
+        } catch (error) {
+          // 渲染失败时保留原始定义，比空白更容易排查。
+          block.dataset.error = '';
+          console.error('[mermaid]', error);
+        }
+      }
+    };
+
+    // 先把原始定义存下来：渲染会覆盖 innerHTML，重绘得靠这份备份。
+    for (const block of blocks) {
+      block.dataset.source = block.textContent?.trim() ?? '';
+    }
+
+    await render();
+
+    // 主题切换后重绘：mermaid 的颜色烘进了 SVG，不会跟着 CSS 变量变。
+    let lastTheme = document.documentElement.dataset.theme;
+    new MutationObserver(() => {
+      const theme = document.documentElement.dataset.theme;
+      if (theme === lastTheme) return;
+      lastTheme = theme;
+
+      for (const block of blocks) {
+        const source = block.dataset.source;
+        if (source) block.innerHTML = source;
+      }
+      void render();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+</script>

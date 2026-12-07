@@ -1,8 +1,0 @@
-name: transfer-quark
-kind: transfer
-abi: media-bot:abi@0.1.0
-default: true
-config:
-  description: "夸克 Cookie 转存（分享链接保存到中转目录）"
-  env_keys: [QUARK_COOKIE, QUARK_STAGE_FID]
-  http_allowlist: [pan.quark.cn, drive.quark.cn, drive-h.quark.cn]

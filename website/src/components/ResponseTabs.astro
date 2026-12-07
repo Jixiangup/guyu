@@ -1,0 +1,107 @@
+---
+import { exampleOf, resolveRef } from '../lib/openapi';
+import { renderInlineMarkdown } from '../lib/inline-markdown';
+import CodeBlock from './CodeBlock.astro';
+
+// 一个接口的状态码少则两个、多则八个，平铺成表格会把整页拉得很长。
+// 这里改成 Tab：一行状态码按钮，下面只显示选中的那个。
+// 默认选中第一个 2xx，让常见用法一进来就能看到。
+interface Props {
+  statuses: [string, any][];
+}
+
+const { statuses } = Astro.props;
+
+const success = statuses.find(([status]) => status.startsWith('2'));
+const initial = success?.[0] ?? statuses[0]?.[0];
+
+const toneOf = (status: string) => {
+  if (status.startsWith('2')) return 'ok';
+  if (status.startsWith('4')) return 'warn';
+  return 'error';
+};
+
+const details = statuses.map(([status, response]) => {
+  const name = response.$ref ? (response.$ref.split('/').at(-1) as string) : undefined;
+  const resolved = name ? (resolveRef(response.$ref) ?? {}) : response;
+  const example = exampleOf(response.$ref ? resolved : response);
+
+  return {
+    status,
+    tone: toneOf(status),
+    label: name ?? (status.startsWith('2') ? '成功' : '错误'),
+    description: resolved.description ?? '',
+    example,
+  };
+});
+---
+
+<div class="tabs not-prose" data-tabs>
+  <div class="tabs-list" role="tablist" aria-label="响应状态码">
+    {
+      details.map((detail) => (
+        <button
+          type="button"
+          role="tab"
+          id={`tab-${detail.status}`}
+          aria-controls={`panel-${detail.status}`}
+          aria-selected={detail.status === initial ? 'true' : 'false'}
+          data-tab={detail.status}
+          class:list={['tabs-tab', `tabs-${detail.tone}`]}
+        >
+          <code>{detail.status}</code>
+        </button>
+      ))
+    }
+  </div>
+
+  {
+    details.map((detail) => (
+      <div
+        role="tabpanel"
+        id={`panel-${detail.status}`}
+        aria-labelledby={`tab-${detail.status}`}
+        data-panel={detail.status}
+        hidden={detail.status !== initial}
+        class="tabs-panel"
+      >
+        <p class="tabs-desc" set:html={renderInlineMarkdown(detail.description)} />
+        {detail.example && <CodeBlock code={detail.example} language="json" />}
+      </div>
+    ))
+  }
+</div>
+
+<script>
+  // 每个 tabs 容器独立处理，页面上有多个接口各有一组。
+  for (const root of document.querySelectorAll<HTMLElement>('[data-tabs]')) {
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-panel]'));
+
+    const select = (status: string, focus = false) => {
+      for (const tab of tabs) {
+        const active = tab.dataset.tab === status;
+        tab.setAttribute('aria-selected', String(active));
+        if (active && focus) tab.focus();
+      }
+      for (const panel of panels) {
+        panel.hidden = panel.dataset.panel !== status;
+      }
+    };
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => select(tab.dataset.tab ?? ''));
+
+      // 左右方向键在 tab 之间移动，符合 WAI-ARIA 的 tabs 模式。
+      tab.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+        event.preventDefault();
+
+        const at = tabs.indexOf(tab);
+        const step = event.key === 'ArrowRight' ? 1 : -1;
+        const next = tabs[(at + step + tabs.length) % tabs.length];
+        if (next?.dataset.tab) select(next.dataset.tab, true);
+      });
+    }
+  }
+</script>

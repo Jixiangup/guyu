@@ -4,7 +4,7 @@
 
 给一个剧名，自动走完：**搜索 → 校验 → 决策 → 转存 → 下载 → 整理 → Jellyfin 入库**。可以交互点选，也可以订阅追更。
 
-仓库名 `guyu` 取自二十四节气，工程与二进制仍名 `media-bot`（见 [`media-bot/`](media-bot/)）。
+仓库名 `guyu` 取自二十四节气（谷雨），工程、二进制与 WIT ABI 包名统一为 `guyu`。
 
 ```
 /OnDemand 凡人修仙传
@@ -44,39 +44,64 @@ Tg/钉钉消息 ──> 宿主传输器（原生，带代理）
 | `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
 | `frontend` | `frontend-telegram` | 消息 → 动作（传输器在宿主原生） |
 
-新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 丢进 `extensions/`，宿主重启即生效，不改宿主代码。
+新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 装进 `dist/extensions/`，宿主重启即生效，不改宿主代码。
 
 ## 目录
 
 ```
-media-bot/
-  Cargo.toml          Rust workspace
-  crates/core         领域类型、流水线状态机、插件注册表、整理规则
-  crates/wasm-abi     WIT 绑定（宿主编译期生成）
-  crates/host         编排引擎、SQLite、wasmtime、传输器、CLI
-  plugins/            9 个默认插件（各含 manifest.yaml）
-  wit/                插件 ABI（宿主与插件共享，语义化版本）
-  extensions/         安装目录：构建产物 .wasm + manifest
-  media-bot-legacy/   旧实现归档（转存/OpenList/命名/Jellyfin 验证的参考）
-  DESIGN.md           架构设计与里程碑
-docs/on-demand.md     方案选型、组件对比、风险与实施步骤
+Cargo.toml            Rust workspace（crates/* + extensions/*）
+crates/core           领域类型、流水线状态机、插件注册表、整理规则
+crates/wasm-abi       WIT 绑定（宿主编译期生成）
+crates/guyu           编排引擎、SQLite、wasmtime、传输器、CLI（二进制名 guyu）
+extensions/           9 个默认插件（各含 manifest.yaml）
+wit/                  插件 ABI（宿主与插件共享，语义化版本）
+dist/extensions/      安装目录：构建产物 .wasm + manifest
+scripts/              build-extensions.sh 构建、test.sh 跑测试
+DESIGN.md             架构设计与里程碑
+website/              使用文档站（Astro + Tailwind + Bun）
 deploy/xuwe-250/      Jellyfin / PanSou / OpenList 的 Compose 副本
 ```
 
 ## 快速开始
 
 ```sh
-rustup target add wasm32-wasip2
-cargo install cargo-component
+rustup target add wasm32-unknown-unknown
+cargo install wasm-tools
 
-cd media-bot
-./scripts/build-plugins.sh          # 插件 → extensions/
-cargo run -p media-bot-host -- doctor        # 配置 + 插件加载自检
-cargo run -p media-bot-host -- on-demand "凡人修仙传" 203 --strategy auto
-cargo run -p media-bot-host -- serve         # 聊天模式
+./scripts/build-extensions.sh                  # 插件 → dist/extensions/
+cargo run -p guyu -- doctor              # 配置 + 插件加载自检
+cargo run -p guyu -- on-demand "凡人修仙传" 203 --strategy auto
+cargo run -p guyu -- serve               # 聊天模式
 ```
 
-配置复制 `media-bot/.env.example` 为 `.env`，填 PanSou / 夸克 Cookie / OpenList / Jellyfin / Telegram 凭据。**`.env` 永不进 git。**
+插件以 `wasm32-unknown-unknown` 编译后由 `wasm-tools component new` 打成组件，**不要**换成 `cargo-component`：它带的 WASI 适配器会让 wasmtime 实例化报 `get-environment has the wrong type`。
+
+配置复制 `.env.example` 为 `.env`，填 PanSou / 夸克 Cookie / OpenList / Jellyfin / Telegram 凭据。**`.env` 永不进 git。**
+
+插件在 `manifest.yaml` 里声明 `env_keys`，宿主只注入声明过的变量；HTTP 出站只放行 `http_allowlist` 里的域名。
+
+### 配置项
+
+| 变量 | 用途 |
+| --- | --- |
+| `MEDIA_ROOT` / `STATE_DIR` / `STAGING_DIR` / `EXTENSIONS_DIR` | 媒体库、SQLite 状态、下载暂存、插件安装目录 |
+| `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | search-pansou 与 validator-pansou |
+| `QUARK_COOKIE` / `QUARK_STAGE_FID` | transfer-quark 的凭证与中转目录 |
+| `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | downloader-openlist |
+| `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_ADMIN_ID` / `TELEGRAM_PROXY_URL` | 聊天前端与宿主传输器 |
+| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | decider-ai（可选，不填只注册不启用） |
+| `ANIME_TITLES` | 逗号分隔片名，建任务时自动归为 `anime` |
+
+### 任务管线
+
+```text
+Queued → Searching → Validating → Deciding → Transferring
+       → Downloading → Organizing → Notifying → Done / Failed / Cancelled
+```
+
+决策策略由任务的 `decision-strategy` 指定：`decider-user-choice`（交互点选，超时交 fallback）、
+`decider-auto`（追更自动选）、`decider-ai`（LLM 决策）。详见 [DESIGN.md](DESIGN.md) §5。
 
 ### Telegram 出站
 
@@ -99,11 +124,18 @@ cargo run -p media-bot-host -- serve         # 聊天模式
 
 ## 文档
 
-- [设计方案 v2（插件化、WIT、决策策略）](media-bot/DESIGN.md)
-- [点播方案与组件选型](docs/on-demand.md)
+使用文档（快速开始、配置、插件开发、部署、排障）在 [`website/`](website/README.md)，本地预览：
+
+```sh
+cd website
+bun install && bun run dev
+```
+
+其余：
+
+- [设计方案 v2（插件化、WIT、决策策略）](DESIGN.md)
 - [xuwe-250 部署记录](deploy/xuwe-250/README.md)
-- [旧实现说明](media-bot/media-bot-legacy/README.md)
-- [工程与运维约定](AGENTS.md)
+- [工程与运维约定](.rules)
 
 ## 运维知识库
 

@@ -1,0 +1,924 @@
+openapi: 3.1.0
+
+info:
+  title: 谷雨（guyu）HTTP API
+  version: 0.1.0-draft
+  summary: 全自动点播引擎的任务接口。
+  description: |
+    谷雨的 HTTP 接口契约。
+
+    **状态：草案。** 服务端尚未实现 HTTP 监听，本文件先固定对外形状：
+    路径、方法、状态码、请求与响应结构。实现落地前不对外承诺可用性。
+
+    形状遵循仓库的接口规范，与本文件冲突时以本文件为准：
+
+    - 时间为毫秒时间戳，字段名以 `_at` 结尾；
+    - 字段名 snake_case，可选字段缺失时省略，不返回 `null`；
+    - 错误统一为 `{"error": {"code", "message", "details"}}`；
+    - 列表统一为游标分页 `{"items", "limit", "cursor", "next_cursor"}`；
+    - 批量操作是显式命令资源，逐条返回结果。
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: 本地开发
+  - url: https://guyu.internal:8080
+    description: 内网部署（仅 LAN，不映射公网端口）
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: 任务
+    description: 单条任务的创建、查询、取消与重试。
+  - name: 组合操作
+    description: 一次请求处理多条任务。逐条返回结果，不做整体回滚。
+  - name: 元信息
+    description: 健康检查。这类探针接口不带版本前缀，见各接口说明。
+
+paths:
+  /healthz:
+    get:
+      tags: [元信息]
+      operationId: getHealth
+      summary: 健康检查
+      description: |
+        进程存活即返回 200，不检查下游依赖。用于容器 healthcheck 与负载均衡探针。
+
+        路径不带 `/api/v1` 前缀：这类运维探针接口不是业务 API 的一部分，
+        版本化只会让探针配置随版本升级而失效。
+      security: []
+      responses:
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '200':
+          description: 进程存活
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+              examples:
+                alive:
+                  value:
+                    status: ok
+
+  /api/v1/tasks:
+    get:
+      tags: [任务]
+      operationId: listTasks
+      summary: 列出任务
+      description: |
+        游标分页。`next_cursor` 为 `null` 表示已到末页。
+        过滤参数为空字符串与不传等价，都表示该条件不参与过滤。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: stage
+          in: query
+          description: 按阶段过滤；不传或传空字符串表示不过滤。
+          required: false
+          schema:
+            $ref: '#/components/schemas/TaskStage'
+        - name: title
+          in: query
+          description: 按标题模糊匹配；不传或传空字符串表示不过滤。
+          required: false
+          schema:
+            type: string
+        - name: sort
+          in: query
+          description: 排序字段，前缀 `-` 表示倒序。只支持单字段。
+          required: false
+          schema:
+            type: string
+            enum: [created_at, updated_at]
+            default: '-created_at'
+      responses:
+        '200':
+          description: 任务列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    post:
+      tags: [任务]
+      operationId: createTask
+      summary: 创建任务
+      description: |
+        任务进入队列后由引擎异步执行，本接口立即返回 201，
+        `Location` 指向可轮询的任务资源。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskCreate'
+      responses:
+        '201':
+          $ref: '#/components/responses/TaskCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: 相同的 `Idempotency-Key` 对应不同请求体。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                conflict:
+                  value:
+                    error:
+                      code: idempotency_key_reused
+                      message: 该 Idempotency-Key 已用于另一个请求
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /api/v1/tasks/{task_id}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+
+    get:
+      tags: [任务]
+      operationId: getTask
+      summary: 获取任务
+      responses:
+        '200':
+          description: 任务详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    delete:
+      tags: [任务]
+      operationId: deleteTask
+      summary: 删除任务
+      description: |
+        软删除。任务不存在时同样返回 204，重复调用不报错。
+        需要物理删除时使用 `/purge` 命令，仅管理员可用。
+      responses:
+        '204':
+          description: 已删除，无响应体
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/retry:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+
+    post:
+      tags: [任务]
+      operationId: retryTask
+      summary: 重试任务
+      description: |
+        只允许对 `failed` 阶段的任务重试，其它阶段返回 409。
+        命令资源不接受请求体。
+      responses:
+        '202':
+          description: 已重新入队
+          headers:
+            Location:
+              description: 任务资源地址
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+
+    post:
+      tags: [任务]
+      operationId: cancelTask
+      summary: 取消任务
+      description: 已结束的任务返回 409；取消是幂等的，重复取消不报错。
+      responses:
+        '200':
+          description: 已取消
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/batch-create:
+    post:
+      tags: [组合操作]
+      operationId: batchCreateTasks
+      summary: 批量创建任务
+      description: |
+        上限 100 条。元素不得携带 `id`，`id` 一律由服务端生成。
+        每条独立计入限流，100 条就是 100 次调用。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    $ref: '#/components/schemas/TaskCreate'
+            examples:
+              twoTasks:
+                value:
+                  items:
+                    - title: 凡人修仙传
+                      episode: 10
+                      kind: anime
+                    - title: 三体
+                      kind: tv
+      responses:
+        '200':
+          $ref: '#/components/responses/BatchResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /api/v1/tasks/batch-update:
+    post:
+      tags: [组合操作]
+      operationId: batchUpdateTasks
+      summary: 批量修改任务
+      description: |
+        上限 100 条，元素必须带 `id`。每个元素可以给不同的 `fields`。
+        只允许修改白名单字段，未列入的字段返回 `field_not_batchable`。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    $ref: '#/components/schemas/BatchUpdateItem'
+            examples:
+              rename:
+                value:
+                  items:
+                    - id: '42'
+                      fields:
+                        title: 凡人修仙传
+                    - id: '43'
+                      fields:
+                        episode: 11
+      responses:
+        '200':
+          $ref: '#/components/responses/BatchResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /api/v1/tasks/batch-delete:
+    post:
+      tags: [组合操作]
+      operationId: batchDeleteTasks
+      summary: 批量删除任务
+      description: |
+        上限 100 条，元素必须带 `id`。软删除，与单条 `DELETE` 行为一致。
+        不存在的 `id` 记为 skipped，不报错。
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id:
+                        $ref: '#/components/schemas/TaskId'
+            examples:
+              threeTasks:
+                value:
+                  items:
+                    - id: '42'
+                    - id: '43'
+                    - id: '44'
+      responses:
+        '200':
+          $ref: '#/components/responses/BatchResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        认证信息只从 `Authorization` 头读取，不接受 query 参数传 token。
+
+  parameters:
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      description: 任务标识，对外表现为字符串。
+      schema:
+        $ref: '#/components/schemas/TaskId'
+
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: 每页条数上限。超过 100 按 100 处理，不报错。
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: 上一页返回的 `next_cursor`，原样回传。首页不传。
+      schema:
+        type: string
+
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 防重放的请求标识。24 小时内同键返回首次结果。
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    TaskCreated:
+      description: 已创建
+      headers:
+        Location:
+          description: 新任务资源地址
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Task'
+
+    InternalError:
+      description: 服务端自身故障。`error.code` 为 `internal_error`，不含堆栈与内部路径。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unexpected:
+              value:
+                error:
+                  code: internal_error
+                  message: 服务端处理失败
+
+    UpstreamUnavailable:
+      description: |
+        下游依赖不可用，例如网盘、搜索服务或 Jellyfin。`error.code` 为 `upstream_unavailable`，
+        带 `Retry-After` 时调用方应按建议等待后重试。
+      headers:
+        Retry-After:
+          description: 建议等待的秒数
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            down:
+              value:
+                error:
+                  code: upstream_unavailable
+                  message: 搜索服务暂时不可用
+
+    BadRequest:
+      description: 请求体不是合法 JSON，或必填字段缺失、类型错误。`error.code` 为 `invalid_json` 或 `invalid_field`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            invalidJson:
+              value:
+                error:
+                  code: invalid_json
+                  message: 请求体不是合法 JSON
+
+    Unauthorized:
+      description: 未认证。缺少 `Authorization` 头、token 无效或已过期。`error.code` 为 `unauthorized`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            missingToken:
+              value:
+                error:
+                  code: unauthorized
+                  message: 缺少 Authorization 头
+
+    Forbidden:
+      description: 已认证但无权限。`error.code` 为 `forbidden`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            forbidden:
+              value:
+                error:
+                  code: forbidden
+                  message: 没有该操作的权限
+
+    NotFound:
+      description: 资源不存在。`error.code` 形如 `task_not_found`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            missing:
+              value:
+                error:
+                  code: task_not_found
+                  message: 任务 42 不存在
+
+    Conflict:
+      description: 与当前状态冲突，例如任务运行中不能删除、状态机不允许的转换。`error.code` 形如 `task_running`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            running:
+              value:
+                error:
+                  code: task_running
+                  message: 任务运行中，不能删除
+
+    UnprocessableContent:
+      description: 请求格式正确但违反业务规则。`error.code` 形如 `batch_too_large`、`duplicate_id`、`id_not_allowed`、`field_not_batchable`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            tooLarge:
+              value:
+                error:
+                  code: batch_too_large
+                  message: 一次最多 100 条，请求包含 250 条
+
+    TooManyRequests:
+      description: 触发限流。`error.code` 为 `too_many_requests`，同时返回 `Retry-After`。
+      headers:
+        Retry-After:
+          description: 建议等待的秒数
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            throttled:
+              value:
+                error:
+                  code: too_many_requests
+                  message: 请求过于频繁
+
+    BatchResult:
+      description: |
+        整个请求可处理时返回 200，逐条结果在 `results` 里。
+        部分失败仍是 200，客户端必须读 `summary` 或 `results`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BatchResult'
+          examples:
+            mixed:
+              value:
+                results:
+                  - index: 0
+                    id: '42'
+                    status: 204
+                  - index: 1
+                    id: '43'
+                    status: 409
+                    error:
+                      code: task_running
+                      message: 任务运行中，不能删除
+                  - index: 2
+                    id: '44'
+                    status: 404
+                summary:
+                  succeeded: 1
+                  failed: 1
+                  skipped: 1
+
+  schemas:
+    TaskId:
+      type: string
+      description: 对外任务标识。内部主键不对外暴露。
+      examples: ['42']
+
+    TaskStage:
+      type: string
+      description: |
+        管线阶段。任务从 `queued` 开始，按声明顺序推进；`done`、`failed`、`cancelled`
+        是终态，到达后不再变化。`failed` 可以重试回到队尾，`cancelled` 不可恢复。
+      enum:
+        - queued
+        - searching
+        - validating
+        - deciding
+        - transferring
+        - downloading
+        - organizing
+        - notifying
+        - done
+        - failed
+        - cancelled
+      x-enum-descriptions:
+        queued: 已入队，等工作线程取走
+        searching: 搜索插件在找候选资源
+        validating: 校验链接有效性，按规则过滤与排序
+        deciding: 决策插件在选候选，可能等待用户点选
+        transferring: 转存插件把分享内容秒传到网盘中转目录
+        downloading: 下载插件拉取到暂存目录，并核对大小
+        organizing: 宿主内置整理，按命名规则落到媒体库
+        notifying: 通知插件触发 Jellyfin 扫描并验证已索引
+        done: 全部阶段完成
+        failed: 某一阶段失败，`error` 给出原因，可重试
+        cancelled: 用户或管理员取消，不可恢复
+
+    MediaKind:
+      type: string
+      description: |
+        媒体类型，影响转存时的网盘分类目录与整理时的命名规则。
+
+        只有三个值，**没有单独的 `donghua`**：国产动画同样归入 `anime`。
+        `anime` 在这里就是「动画类作品」的总称，不区分日番、国漫或泡面番——
+        三者的转存目录与命名规则完全一致，多一个值只会让调用方去猜该传哪个。
+      enum: [tv, movie, anime]
+      x-enum-descriptions:
+        tv: 剧集，真人连续剧；转存到「电视剧」目录
+        movie: 电影，单片；转存到「电影」目录，不带季集
+        anime: 动画类作品的统称，包含日番、国漫与国产动画；转存到「动画」目录
+
+    TaskCreate:
+      type: object
+      required: [title, kind]
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          description: 剧名或片名。
+          examples: ['凡人修仙传']
+        episode:
+          type: integer
+          minimum: 0
+          description: 指定集数；不传表示由决策阶段确定。可选字段缺失时省略，不返回 `null`。
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        decision_strategy:
+          type: string
+          description: 指定决策策略扩展名；缺省用默认 decider。
+        share_url:
+          type: string
+          format: uri
+          description: 直接提供分享链接，跳过搜索阶段。
+        decision_params:
+          type: string
+          description: 决策参数，JSON 字符串，由决策扩展自行解释。
+
+    BatchUpdateItem:
+      type: object
+      required: [id, fields]
+      additionalProperties: false
+      properties:
+        id:
+          $ref: '#/components/schemas/TaskId'
+        fields:
+          type: object
+          description: |
+            要写入的字段集合。白名单由接口文档维护，未列入的字段返回
+            `field_not_batchable`。状态机字段（`stage`）不在白名单内，
+            必须走 `/retry` 或 `/cancel` 命令。
+          additionalProperties: false
+          properties:
+            title:
+              type: string
+            episode:
+              type: integer
+              minimum: 0
+
+    Task:
+      type: object
+      required: [id, title, kind, stage, progress, created_at, updated_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/TaskId'
+        title:
+          type: string
+        episode:
+          type: integer
+          minimum: 0
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        stage:
+          $ref: '#/components/schemas/TaskStage'
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: 阶段内进度，百分比。
+        message:
+          type: string
+          description: 当前阶段的进度描述。
+        candidates:
+          type: array
+          description: 搜索阶段返回的候选，未到该阶段时省略。
+          items:
+            $ref: '#/components/schemas/Candidate'
+        chosen:
+          type: string
+          description: 最终选中的候选标识。
+        error:
+          type: string
+          description: 失败原因，仅在 `stage` 为 `failed` 时出现。
+        created_at:
+          type: integer
+          format: int64
+          description: 创建时间，Unix epoch 毫秒。
+          examples: [1796630700000]
+        updated_at:
+          type: integer
+          format: int64
+          description: 最近更新时间，Unix epoch 毫秒。
+          examples: [1796630760000]
+
+    Candidate:
+      type: object
+      required: [id, title, share_url, source]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        share_url:
+          type: string
+          format: uri
+        source:
+          type: string
+          description: 来源标识，例如 `pansou`。
+        size:
+          type: integer
+          format: int64
+          description: 字节数；未知时省略。
+        files:
+          type: array
+          items:
+            type: string
+        meta:
+          type: string
+          description: 附加元数据，JSON 字符串。
+
+    TaskList:
+      type: object
+      required: [items, limit, cursor, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Task'
+        limit:
+          type: integer
+          description: 本页实际生效的条数上限，不是请求里传的值。
+          examples: [20]
+        cursor:
+          type: [string, 'null']
+          description: 产生本页的游标，原样回显请求里的 `cursor`；首页为 `null`。
+        next_cursor:
+          type: [string, 'null']
+          description: 翻下一页用的游标；没有下一页时为 `null`。
+
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorObject'
+
+    ErrorCode:
+      type: string
+      description: |
+        错误码。调用方按它分支，不解析 `message`；发布后不改名、不复用。
+
+        一个状态码可能对应多个 `code`（例如 422 下既有 `batch_too_large`
+        也有 `duplicate_id`），调用方应先看状态码确定大类，再按 `code` 做具体处理。
+      enum:
+        - invalid_json
+        - invalid_field
+        - missing_field
+        - unauthorized
+        - forbidden
+        - task_not_found
+        - task_running
+        - task_finished
+        - idempotency_key_reused
+        - episode_out_of_range
+        - duplicate_id
+        - id_not_allowed
+        - field_not_batchable
+        - batch_too_large
+        - too_many_requests
+        - internal_error
+        - upstream_unavailable
+      x-enum-descriptions:
+        invalid_json: 请求体不是合法 JSON（400）
+        invalid_field: 字段类型错误或超出取值范围（400 / 422）
+        missing_field: 必填字段缺失（400）
+        unauthorized: 缺少 Authorization 头、token 无效或已过期（401）
+        forbidden: 已认证但没有该操作的权限（403）
+        task_not_found: 指定的任务不存在（404）
+        task_running: 任务正在执行，当前不允许该操作（409）
+        task_finished: 任务已结束（done / failed / cancelled），不能取消（409）
+        idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
+        episode_out_of_range: 集数超出该作品的有效范围（422）
+        duplicate_id: 同一批量请求内出现重复的 id（422）
+        id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）
+        field_not_batchable: fields 里出现不在批量白名单内的字段（422）
+        batch_too_large: 批量请求的元素数量超过上限 100（422）
+        too_many_requests: 触发限流，配合 Retry-After（429）
+        internal_error: 服务端自身故障，未预期异常（500）
+        upstream_unavailable: 下游依赖不可用，例如网盘或搜索服务（502 / 503）
+
+    ErrorObject:
+      type: object
+      required: [code, message]
+      additionalProperties: false
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+          description: 面向人的说明，可翻译，不承载程序判断逻辑。
+          examples: ['任务 42 不存在']
+        details:
+          type: object
+          additionalProperties: true
+          description: 字段级校验错误，键为字段名、值为原因；无内容时省略。
+
+    BatchItemResult:
+      type: object
+      required: [index, status]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: 对应请求 `items` 的下标，便于在批量创建这类还没有 `id` 的场景对齐。
+        id:
+          type: string
+          description: 该条操作的资源标识；批量创建时是服务端新生成的 `id`。
+        status:
+          type: integer
+          description: |
+            该条作为单条请求时会返回的 HTTP 状态码。
+            `201` 与 `204` 计为成功；`404` 计为 skipped；
+            `403`、`409`、`422`、`429`、`5xx` 计为失败。
+          examples: [409]
+        error:
+          $ref: '#/components/schemas/ErrorObject'
+          description: 该条失败时的错误对象，与单条接口 `error` 字段的形状完全相同。
+
+    BatchSummary:
+      type: object
+      required: [succeeded, failed, skipped]
+      properties:
+        succeeded:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        skipped:
+          type: integer
+          minimum: 0
+
+    BatchResult:
+      type: object
+      required: [results, summary]
+      additionalProperties: false
+      properties:
+        results:
+          type: array
+          description: 与请求的 `items` 一一对应且顺序一致。
+          items:
+            $ref: '#/components/schemas/BatchItemResult'
+        summary:
+          $ref: '#/components/schemas/BatchSummary'

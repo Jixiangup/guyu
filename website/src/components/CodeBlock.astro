@@ -1,0 +1,34 @@
+---
+import { codeToHtml, type ThemeRegistration } from 'shiki';
+import { guyuDark, guyuLight } from '../lib/shiki-theme.mjs';
+
+// shiki-theme.mjs 是不带类型声明的 .mjs（Astro 配置里也用它），
+// 这里的断言只是把推断出的宽泛结构收敛到 Shiki 的主题类型上。
+const lightTheme = guyuLight as unknown as ThemeRegistration;
+const darkTheme = guyuDark as unknown as ThemeRegistration;
+
+// API 页不是 Markdown，拿不到 markdown-plugins.mjs 里的 hast 插件，
+// 所以这里复刻同一套外壳：语言标签 + 复制按钮 + Shiki 双主题。
+// 两边 DOM 结构必须一致，否则 .code-block 的样式只能覆盖其中一边。
+interface Props {
+  code: string;
+  language?: string;
+  label?: string;
+}
+
+const { code, language = 'json', label } = Astro.props;
+
+const html = await codeToHtml(code.trimEnd(), {
+  lang: language,
+  themes: { light: lightTheme, dark: darkTheme },
+  defaultColor: false,
+});
+---
+
+<figure class="code-block">
+  <div class="code-head">
+    <span class={label ? 'code-file' : 'code-lang'}>{label ?? language}</span>
+    <button type="button" class="code-copy" data-copy aria-label="复制代码">复制</button>
+  </div>
+  <Fragment set:html={html} />
+</figure>

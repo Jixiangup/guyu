@@ -1,0 +1,33 @@
+[package]
+name = "guyu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 库入口与 crate 目录同名；main.rs 是 CLI 薄壳，逻辑都在库里便于测试
+[lib]
+name = "guyu_host"
+path = "src/guyu.rs"
+
+[[bin]]
+name = "guyu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+guyu-core = { path = "../core" }
+guyu-wasm-abi = { path = "../wasm-abi" }
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+wasmtime.workspace = true

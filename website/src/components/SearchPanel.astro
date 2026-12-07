@@ -1,0 +1,228 @@
+---
+// 搜索面板：内容由 Pagefind 在构建后索引，面板只负责 UI 与键盘交互。
+// Pagefind 的 WASM 与索引放在 dist/pagefind/，通过动态 import 按需加载——
+// 没打开搜索就不下载任何一个字节。
+---
+
+<div
+  class="search-panel fixed inset-x-4 top-20 z-40 mx-auto max-w-2xl overflow-hidden sm:top-24"
+  data-search-panel
+  hidden
+  role="dialog"
+  aria-modal="true"
+  aria-label="搜索文档"
+>
+  <div class="flex items-center gap-2 border-b border-offgray-100 px-3 dark:border-offgray-900">
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.7"
+      stroke-linecap="round"
+      class="shrink-0 text-offgray-400"
+      aria-hidden="true"
+    >
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m16 16 4.5 4.5" />
+    </svg>
+    <input
+      type="search"
+      data-search-input
+      class="h-11 w-full bg-transparent text-sm text-offgray-900 outline-none placeholder:text-offgray-400 dark:text-offgray-100"
+      placeholder="搜索文档与接口……"
+      aria-label="搜索关键词"
+      autocomplete="off"
+      spellcheck="false"
+    />
+    <kbd
+      class="shrink-0 rounded-sm border border-offgray-100 px-1.5 font-mono text-[0.625rem] text-offgray-400 dark:border-offgray-800"
+      >esc</kbd
+    >
+  </div>
+  <ul
+    class="max-h-[60vh] overflow-y-auto py-1"
+    data-search-results
+    role="listbox"
+    aria-label="搜索结果"
+  >
+  </ul>
+  <p class="px-3 py-2 font-mono text-[0.6875rem] text-offgray-500" data-search-hint>
+    ↑ ↓ 选择 · ↵ 打开 · esc 关闭
+  </p>
+</div>
+
+<div class="fixed inset-0 z-30 hidden bg-night/30" data-search-scrim aria-hidden="true"></div>
+
+<script>
+  interface PagefindHit {
+    url: string;
+    excerpt: string;
+    meta: { title?: string };
+    sub_results?: { title: string; url: string; excerpt: string }[];
+  }
+
+  interface PagefindResult {
+    results: { data: () => Promise<PagefindHit> }[];
+  }
+
+  interface PagefindModule {
+    search: (query: string) => Promise<PagefindResult>;
+  }
+
+  const panel = document.querySelector<HTMLElement>('[data-search-panel]');
+  const scrim = document.querySelector<HTMLElement>('[data-search-scrim]');
+  const input = document.querySelector<HTMLInputElement>('[data-search-input]');
+  const results = document.querySelector<HTMLElement>('[data-search-results]');
+  const hint = document.querySelector<HTMLElement>('[data-search-hint]');
+  const openers = document.querySelectorAll<HTMLElement>('[data-search-open]');
+
+  if (panel && scrim && input && results) {
+    let loading: Promise<PagefindModule | undefined> | undefined;
+    let cursor = -1;
+    let currentHits: { url: string; title: string; excerpt: string }[] = [];
+    let requestId = 0;
+
+    // 首次打开搜索时才拉取索引；路径带 base，部署到子目录也能用。
+    const load = () => {
+      // 路径是 pagefind 构建后才出现的产物，打包期不存在，因此用变量绕开静态分析。
+      const entry = '/pagefind/pagefind.js';
+      loading ??= import(/* @vite-ignore */ entry)
+        .then((module: PagefindModule) => module)
+        .catch(() => {
+          if (hint) hint.textContent = '搜索索引不可用：请先执行 bun run build';
+          return undefined;
+        });
+      return loading;
+    };
+
+    const render = async (query: string) => {
+      const needle = query.trim();
+      const current = ++requestId;
+      results.innerHTML = '';
+      cursor = -1;
+
+      if (!needle) {
+        currentHits = [];
+        if (hint) hint.textContent = '↑ ↓ 选择 · ↵ 打开 · esc 关闭';
+        return;
+      }
+
+      const engine = await load();
+      if (!engine || current !== requestId) return;
+
+      const found = await engine.search(needle);
+      if (current !== requestId) return;
+
+      const hits = await Promise.all(found.results.slice(0, 8).map((hit) => hit.data()));
+      if (current !== requestId) return;
+
+      currentHits = hits.map((hit) => ({
+        url: hit.url,
+        title: hit.meta.title ?? hit.url,
+        excerpt: hit.excerpt,
+      }));
+
+      if (currentHits.length === 0) {
+        results.innerHTML =
+          '<li class="px-3 py-6 text-center text-sm text-offgray-500">没有匹配的内容。</li>';
+        if (hint) hint.textContent = '换个关键词试试';
+        return;
+      }
+
+      // excerpt 里 Pagefind 已经用 <mark> 标好命中词，直接插入；
+      // 标题走 textContent 赋值，避免索引出来的内容被当成 HTML 执行。
+      results.innerHTML = currentHits
+        .map(
+          (hit, position) => `
+            <li>
+              <a
+                href="${hit.url}"
+                class="search-hit block px-3 py-2.5 transition-colors hover:bg-accent/5 dark:hover:bg-blue-400/10"
+                role="option"
+                aria-selected="${position === 0 ? 'true' : 'false'}"
+                data-index="${position}"
+              >
+                <span class="block text-sm text-offgray-950 dark:text-offgray-100" data-hit-title></span>
+                <span class="mt-0.5 block text-xs leading-relaxed text-offgray-500">${hit.excerpt}</span>
+              </a>
+            </li>`,
+        )
+        .join('');
+
+      for (const [index, anchor] of Array.from(
+        results.querySelectorAll<HTMLElement>('[data-hit-title]'),
+      ).entries()) {
+        anchor.textContent = currentHits[index]?.title ?? '';
+      }
+
+      cursor = 0;
+      if (hint) hint.textContent = `${currentHits.length} 条结果 · ↑ ↓ 选择 · ↵ 打开`;
+    };
+
+    const move = (step: number) => {
+      const hits = Array.from(results.querySelectorAll<HTMLElement>('.search-hit'));
+      if (hits.length === 0) return;
+
+      cursor = (cursor + step + hits.length) % hits.length;
+      hits.forEach((hit, index) => {
+        const selected = index === cursor;
+        hit.setAttribute('aria-selected', String(selected));
+        if (selected) hit.scrollIntoView({ block: 'nearest' });
+      });
+    };
+
+    const open = () => {
+      panel.hidden = false;
+      scrim.classList.remove('hidden');
+      document.body.style.overflow = 'hidden';
+      input.value = '';
+      render('');
+      input.focus();
+    };
+
+    const close = () => {
+      panel.hidden = true;
+      scrim.classList.add('hidden');
+      document.body.style.overflow = '';
+    };
+
+    for (const opener of openers) opener.addEventListener('click', open);
+    scrim.addEventListener('click', close);
+    input.addEventListener('input', () => void render(input.value));
+
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        move(1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        move(-1);
+      } else if (event.key === 'Enter') {
+        const target = currentHits[cursor];
+        if (target) window.location.href = target.url;
+      }
+    });
+
+    document.addEventListener('keydown', (event) => {
+      const typing =
+        event.target instanceof HTMLElement &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName);
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        panel.hidden ? open() : close();
+        return;
+      }
+
+      if (event.key === '/' && !typing) {
+        event.preventDefault();
+        open();
+        return;
+      }
+
+      if (event.key === 'Escape') close();
+    });
+  }
+</script>

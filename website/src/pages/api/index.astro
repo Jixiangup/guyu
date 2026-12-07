@@ -1,0 +1,404 @@
+---
+import Site from '../../layouts/Site.astro';
+import CodeBlock from '../../components/CodeBlock.astro';
+import EnumTable from '../../components/EnumTable.astro';
+import ResponseTabs from '../../components/ResponseTabs.astro';
+import ApiSidebar from '../../components/ApiSidebar.astro';
+import { renderInlineMarkdown } from '../../lib/inline-markdown';
+import {
+  anchorOf,
+  exampleOf,
+  fieldsOf,
+  getOperationsByTag,
+  info,
+  resolveRef,
+  schemaNames,
+  schemaOf,
+  servers,
+} from '../../lib/openapi';
+
+// 这一页不写 Markdown：接口形状全部来自 src/openapi/openapi.yaml。
+// 改接口只改 YAML，页面、/openapi.json、/openapi.yaml 一起变。
+
+const groups = getOperationsByTag();
+
+const methodTone: Record<string, string> = {
+  get: 'text-blue-700 dark:text-blue-300',
+  post: 'text-emerald-700 dark:text-emerald-300',
+  put: 'text-amber-700 dark:text-amber-300',
+  patch: 'text-amber-700 dark:text-amber-300',
+  delete: 'text-rose-700 dark:text-rose-300',
+};
+
+const bodyClass =
+  'prose prose-offgray mt-8 max-w-none dark:prose-invert prose-headings:font-sans prose-headings:font-semibold prose-headings:text-offgray-950 prose-h2:mt-12 prose-h2:text-xl prose-h2:tracking-tight prose-h3:mt-10 prose-h3:text-base prose-h4:mt-6 prose-h4:text-sm prose-h4:font-mono prose-h4:uppercase prose-h4:tracking-wider prose-h4:text-offgray-500 prose-a:text-accent prose-a:decoration-accent/30 prose-a:underline-offset-4 prose-code:font-normal prose-code:before:content-none prose-code:after:content-none prose-pre:rounded-none prose-li:marker:text-offgray-300 dark:prose-headings:text-offgray-50 dark:prose-a:text-blue-300 dark:prose-li:marker:text-offgray-600';
+
+const schemas = schemaNames.map((name) => {
+  const schema = resolveRef(`#/components/schemas/${name}`) ?? {};
+  return { name, schema, fields: schemasFieldsFor(schema) };
+});
+
+function schemasFieldsFor(schema: Record<string, any>) {
+  if (schema.type === 'string' || schema.enum) return [];
+  return fieldsOf(schema);
+}
+
+const draft = info.version as string;
+---
+
+<Site title="API 参考" description="谷雨的 HTTP 接口：任务、组合操作与元信息，形状来自 openapi.yaml。">
+  <div class="mx-auto flex max-w-7xl px-4 sm:px-6">
+    <aside
+      id="doc-sidebar"
+      class="fixed inset-y-0 left-0 z-30 w-72 -translate-x-full overflow-y-auto border-r border-offgray-100 bg-cream p-5 transition-transform duration-200 lg:sticky lg:top-16 lg:z-0 lg:block lg:h-[calc(100vh-4rem)] lg:w-52 lg:shrink-0 lg:translate-x-0 lg:border-r lg:border-dashed lg:bg-transparent lg:pr-5 lg:pl-0 lg:py-10 dark:border-offgray-900 dark:bg-night lg:dark:bg-transparent"
+      data-sidebar
+    >
+      <div class="mb-4 flex items-center justify-between lg:hidden">
+        <span class="font-mono text-xs tracking-wider text-offgray-500 uppercase">目录</span>
+        <button
+          type="button"
+          class="grid size-8 place-items-center rounded-sm text-offgray-600 hover:text-accent dark:text-offgray-400 dark:hover:text-blue-300"
+          data-sidebar-close
+          aria-label="关闭目录"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="m6 6 12 12M18 6 6 18" />
+          </svg>
+        </button>
+      </div>
+
+      <ApiSidebar />
+    </aside>
+
+    <div
+      class="fixed inset-0 z-20 hidden bg-night/30 lg:hidden"
+      data-sidebar-scrim
+      aria-hidden="true"
+    >
+    </div>
+
+    <main id="main" tabindex="-1" class="min-w-0 flex-1 py-10 pl-6 sm:py-12 lg:pl-8">
+      <article class="max-w-[60rem]">
+        <nav aria-label="面包屑" class="font-mono text-xs text-offgray-500">
+          <ol class="flex flex-wrap items-center gap-1.5" role="list">
+            <li>
+              <a href="/" class="transition-colors hover:text-accent dark:hover:text-blue-300"
+                >文档</a
+              >
+            </li>
+            <li class="opacity-40" aria-hidden="true">›</li>
+            <li><span aria-current="page">API 参考</span></li>
+          </ol>
+        </nav>
+
+        <header class="mt-5 border-b border-dashed border-offgray-100 pb-8 dark:border-offgray-900">
+          <h1
+            class="font-serif text-3xl leading-snug text-balance text-offgray-950 sm:text-4xl dark:text-offgray-50"
+          >
+            API 参考
+          </h1>
+          <p class="mt-4 text-pretty leading-relaxed text-offgray-600 dark:text-offgray-400">
+            {info.summary}
+          </p>
+          <div
+            class="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-offgray-500"
+          >
+            <span>版本 {draft}</span>
+            <span class="opacity-40">|</span>
+            <a
+              href="/openapi.json"
+              class="transition-colors hover:text-accent dark:hover:text-blue-300"
+              >openapi.json ↗</a
+            >
+            <span class="opacity-40">|</span>
+            <a
+              href="/openapi.yaml"
+              class="transition-colors hover:text-accent dark:hover:text-blue-300"
+              >openapi.yaml ↗</a
+            >
+          </div>
+        </header>
+
+        <div class={bodyClass} data-pagefind-body>
+          <div
+            class="not-prose rounded-sm border border-amber-200 bg-amber-50/60 p-4 text-sm leading-relaxed text-amber-900 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-200"
+          >
+            <strong class="font-medium">草案</strong>：服务端尚未实现 HTTP 监听，本页固定的是对外形状。
+            实现落地前不对外承诺可用性。
+          </div>
+
+          <h2 id="overview">概述</h2>
+          <p>所有接口遵循下面的公共约定。</p>
+          <ul>
+            <li>认证：<code>Authorization: Bearer &lt;token&gt;</code>，不接受 query 参数传 token。</li>
+            <li>
+              时间：Unix epoch 毫秒整数，字段名以 <code>_at</code> 结尾，时区换算由客户端负责。
+            </li>
+            <li>字段名：<code>snake_case</code>；可选字段缺失时省略，不返回 <code>null</code>。</li>
+            <li>列表：游标分页，<code>next_cursor</code> 为 <code>null</code> 表示末页。</li>
+            <li>过滤：可选过滤参数不传或传空字符串，都表示该条件不参与过滤，也就是不做限制。</li>
+            <li>
+              错误：<code>{'{"error": {"code", "message", "details"}}'}</code>，按 <code>code</code>
+              分支，不解析 <code>message</code>。全部错误码见
+              <a href="#schema-ErrorCode">ErrorCode</a>。
+            </li>
+            <li>
+              批量：<code>POST</code> 到 <code>/batch-*</code> 命令资源，逐条返回结果，不做整体回滚。
+            </li>
+          </ul>
+
+          <h2 id="servers">服务地址</h2>
+          <ul>
+            {
+              servers.map((server) => (
+                <li>
+                  <code>{server.url}</code> — {server.description}
+                </li>
+              ))
+            }
+          </ul>
+
+          {
+            groups.map((group) => (
+              <section>
+                <h2 id={`tag-${group.tag.name}`}>{group.tag.name}</h2>
+                {group.tag.description && (
+                  <p set:html={renderInlineMarkdown(group.tag.description)} />
+                )}
+
+                {group.operations.map((entry) => {
+                  const { operation } = entry;
+
+                  const parameters = (operation.parameters ?? []).map((raw: any) => {
+                    if (raw.$ref) {
+                      const name = raw.$ref.split('/').at(-1) as string;
+                      const resolved = resolveRef(raw.$ref) ?? {};
+                      return {
+                        name: resolved.name ?? name,
+                        location: resolved.in ?? '—',
+                        description: resolved.description ?? '—',
+                      };
+                    }
+
+                    return {
+                      name: raw.name,
+                      location: raw.in,
+                      description: raw.description ?? '—',
+                    };
+                  });
+
+                  const requestSchema = schemaOf(operation.requestBody);
+                  const requestExample = exampleOf(operation.requestBody);
+
+                  return (
+                    <section id={anchorOf(operation)} class="scroll-mt-24">
+                      <h3>
+                        {operation.summary ?? entry.path}
+                      </h3>
+                      <p class="not-prose mt-2 flex flex-wrap items-baseline gap-2 font-mono text-xs">
+                        <span
+                          class:list={[
+                            'rounded-sm border px-1.5 py-0.5 uppercase',
+                            methodTone[entry.method],
+                          ]}
+                        >
+                          {entry.method}
+                        </span>
+                        <code class="text-offgray-600 dark:text-offgray-400">{entry.path}</code>
+                      </p>
+                      <p set:html={renderInlineMarkdown(operation.description)} />
+
+                      {parameters.length > 0 && (
+                        <>
+                          <h4>参数</h4>
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>名称</th>
+                                <th>位置</th>
+                                <th>说明</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {parameters.map((parameter: { name: string; location: string; description: string }) => (
+                                <tr>
+                                  <td>
+                                    <code>{parameter.name}</code>
+                                  </td>
+                                  <td>{parameter.location}</td>
+                                  <td set:html={renderInlineMarkdown(parameter.description)} />
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </>
+                      )}
+
+                      {requestSchema && (
+                        <>
+                          <h4>请求体</h4>
+                          {requestExample && <CodeBlock code={requestExample} language="json" />}
+                        </>
+                      )}
+
+                      <h4>响应</h4>
+                      <ResponseTabs statuses={Object.entries(operation.responses ?? {})} />
+                    </section>
+                  );
+                })}
+              </section>
+            ))
+          }
+
+          <h2 id="schemas">数据模型</h2>
+          {
+            schemas.map(({ name, schema, fields }) => (
+              <section id={`schema-${name}`} class="scroll-mt-24">
+                <h3>
+                  <code>{name}</code>
+                </h3>
+                {schema.description && <p set:html={renderInlineMarkdown(schema.description)} />}
+
+                {schema.enum ? (
+                  <EnumTable
+                    values={schema.enum as string[]}
+                    descriptions={(schema['x-enum-descriptions'] ?? {}) as Record<string, string>}
+                  />
+                ) : fields.length > 0 ? (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>字段</th>
+                        <th>类型</th>
+                        <th>必填</th>
+                        <th>说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {fields.map((field) => (
+                        <tr>
+                          <td>
+                            <code>{field.name}</code>
+                          </td>
+                          <td>
+                            <code>{field.type}</code>
+                          </td>
+                          <td>{field.required ? '是' : '否'}</td>
+                          <td set:html={renderInlineMarkdown(field.description ?? '—')} />
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <p>
+                    <code>{schema.type ?? 'object'}</code>
+                  </p>
+                )}
+              </section>
+            ))
+          }
+        </div>
+
+        <nav
+          aria-label="返回"
+          class="mt-14 border-t border-dashed border-offgray-100 pt-8 dark:border-offgray-900"
+        >
+          <a
+            href="/docs/"
+            class="group flex flex-col gap-1.5 rounded-sm border border-offgray-100 bg-white/50 p-4 transition-[border-color,box-shadow] hover:border-blue-300 hover:shadow-[5px_5px_0_#365ba10f] dark:border-offgray-900 dark:bg-white/2 dark:hover:border-blue-300/20"
+          >
+            <span class="font-mono text-[0.6875rem] text-offgray-500">← 返回</span>
+            <span
+              class="text-sm text-offgray-950 group-hover:text-accent dark:text-offgray-100 dark:group-hover:text-blue-300"
+            >
+              全部文档
+            </span>
+          </a>
+        </nav>
+      </article>
+    </main>
+  </div>
+</Site>
+
+<script>
+  // 侧栏开合与滚动高亮。API 页没有走 DocsLayout，这套行为在这里独立实现一份，
+  // 选择器和 DocsLayout 保持一致，样式与交互才不会两边分叉。
+  const sidebar = document.querySelector<HTMLElement>('[data-sidebar]');
+  const scrim = document.querySelector<HTMLElement>('[data-sidebar-scrim]');
+  const toggle = document.querySelector<HTMLButtonElement>('[data-sidebar-toggle]');
+  const close = document.querySelector<HTMLElement>('[data-sidebar-close]');
+
+  const setOpen = (open: boolean) => {
+    if (!sidebar || !scrim || !toggle) return;
+    sidebar.classList.toggle('-translate-x-full', !open);
+    scrim.classList.toggle('hidden', !open);
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+
+  toggle?.addEventListener('click', () => {
+    setOpen(toggle.getAttribute('aria-expanded') !== 'true');
+  });
+  close?.addEventListener('click', () => setOpen(false));
+  scrim?.addEventListener('click', () => setOpen(false));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') setOpen(false);
+  });
+
+  // 目录滚动高亮：视口上方最近的那个标题就是当前位置。
+  const links = Array.from(
+    document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="API 目录"] a[href^="#"]'),
+  );
+
+  if (links.length > 0) {
+    const targets: HTMLElement[] = [];
+
+    for (const link of links) {
+      const href = link.getAttribute('href');
+      if (!href) continue;
+      const target = document.getElementById(href.slice(1));
+      if (target && !targets.includes(target)) targets.push(target);
+    }
+
+    if (targets.length > 0) {
+      let active: HTMLElement | null = null;
+
+      const mark = (target: HTMLElement | null) => {
+        if (target === active) return;
+        active = target;
+
+        for (const link of links) {
+          const href = link.getAttribute('href');
+          if (target && href === '#' + target.id) {
+            link.setAttribute('aria-current', 'location');
+          } else {
+            link.removeAttribute('aria-current');
+          }
+        }
+      };
+
+      const update = () => {
+        let current: HTMLElement | null = null;
+        for (const target of targets) {
+          if (target.getBoundingClientRect().top <= 96) current = target;
+          else break;
+        }
+        mark(current);
+      };
+
+      update();
+      window.addEventListener('scroll', () => window.requestAnimationFrame(update), {
+        passive: true,
+      });
+      window.addEventListener('resize', update);
+    }
+  }
+</script>

@@ -1,7 +1,0 @@
-package media-bot:abi;
-
-interface kv {
-  get: func(k: string) -> option<string>;
-  set: func(k: string, v: string) -> result<_, string>;
-  delete: func(k: string) -> result<_, string>;
-}

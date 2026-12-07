@@ -1,8 +1,0 @@
-name: decider-auto
-kind: decider
-abi: media-bot:abi@0.1.0
-default: false
-config:
-  description: "决策策略：自动选择（追更场景，按偏好排序选第一条）"
-  env_keys: []
-  http_allowlist: []

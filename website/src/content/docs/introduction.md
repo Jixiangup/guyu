@@ -1,0 +1,63 @@
+---
+title: 项目介绍
+description: 谷雨是什么、一次点播会发生什么、由哪些部分组成，以及现在到什么程度。
+group: 入门
+groupOrder: 1
+order: 1
+updated: 2026.12.07
+---
+
+给一个剧名，自动走完：**搜索 → 校验 → 决策 → 转存 → 下载 → 整理 → Jellyfin 入库**。可以交互点选，也可以订阅追更。
+
+仓库名 `guyu` 取自二十四节气，工程与二进制仍名 `guyu`。代码、插件和文档都在仓库根，没有再套一层子目录。
+
+## 一次点播会发生什么
+
+```text
+/OnDemand 凡人修仙传 203
+  → search-pansou 搜出候选（夸克分享）
+  → validator-pansou 校验链接有效性，按规则过滤、排序
+  → decider 选出候选（用户点选 / 追更自动 / LLM）
+  → transfer-quark 秒传到自己的夸克中转目录
+  → downloader-openlist 直链下载到暂存目录，核对大小
+  → 宿主按累计集数命名，落到媒体库
+  → notifier-jellyfin 触发扫描，验证已入库
+```
+
+全程只有 HTTPS 下行和云内秒传，不碰 BT/PT，没有上传做种。
+
+## 组成：宿主只做编排，业务全是插件
+
+宿主是一个**纯编排引擎**：任务状态机、SQLite、WASM 运行时、聊天传输适配器。业务能力一律是 WASM 组件插件，按 `kind` 注册：
+
+| kind | 默认插件 | 职责 |
+| --- | --- | --- |
+| `search` | `search-pansou` | 调 PanSou 搜资源 |
+| `validator` | `validator-pansou` | 链接有效性 + 规则过滤 + 排序 |
+| `decider` | `decider-user-choice` / `decider-auto` / `decider-ai` | 点选 / 追更自动 / LLM 决策 |
+| `transfer` | `transfer-quark` | 夸克 Cookie 转存（分享 → 中转目录） |
+| `downloader` | `downloader-openlist` | OpenList 下载 + 大小核对 |
+| `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
+| `frontend` | `frontend-telegram` | 消息 → 动作（传输器在宿主原生） |
+
+新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 丢进 `dist/extensions/`，宿主重启即生效，不改宿主代码。细节见[插件开发](/docs/plugins/)。
+
+## 当前状态
+
+| 里程碑 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | workspace、WIT ABI、9 个插件、宿主骨架 | 已完成 |
+| M1 | 本地全链路 e2e（真实凭据） | 进行中 |
+| M2 | Telegram 回环：点选交互 + 进度推送 | 未开始 |
+| M3 | 追更订阅、缺集检测、断点恢复 | 未开始 |
+| M4 | 服务器部署 + 代理方案 | 未开始 |
+
+已经实测过的：workspace 构建、9 个插件编译成组件、`doctor` 加载全部插件、xuwe-250 上 Jellyfin / PanSou / OpenList 三件套健康。
+
+**未实测**的是完整点播链路——它需要真实的 PanSou、夸克、OpenList、Jellyfin 凭据。本文档里凡是写「未实测」的地方，都是这个含义，不是谦虚。
+
+## 不能做的事
+
+- 不做 BT/PT，没有做种、没有公网可信的上传；
+- 不提供资源，只处理你自己能访问的网盘分享；
+- 不托管账号：所有凭据都留在你自己的 `.env` 里。

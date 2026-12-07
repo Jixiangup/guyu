@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/wasm-abi",
+    "crates/guyu",
+    "extensions/search-pansou",
+    "extensions/validator-pansou",
+    "extensions/decider-user-choice",
+    "extensions/decider-auto",
+    "extensions/decider-ai",
+    "extensions/transfer-quark",
+    "extensions/downloader-openlist",
+    "extensions/notifier-jellyfin",
+    "extensions/frontend-telegram",
+]
+
+# 扩展是 wasm32-unknown-unknown 组件，宿主机上只编译它们的纯逻辑测试。
+# 日常 cargo build / cargo run 只碰宿主三件套，扩展由 scripts/build-extensions.sh 单独构建。
+default-members = [
+    "crates/core",
+    "crates/wasm-abi",
+    "crates/guyu",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dotenvy = "0.15"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "socks"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+wasmtime = "51"
+wit-bindgen = "0.64"
+
+[profile.release]
+lto = "thin"

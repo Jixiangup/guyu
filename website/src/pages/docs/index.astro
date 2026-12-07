@@ -1,0 +1,47 @@
+---
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import { getDocGroups } from '../../lib/docs';
+
+const groups = await getDocGroups();
+const entries = groups.flatMap((group) => group.entries);
+---
+
+<DocsLayout
+  title="文档"
+  description="谷雨的全部文档：从架构到插件 ABI，从本地跑通到服务器部署。"
+  id=""
+  headings={[]}
+>
+  {
+    entries.length > 0 ? (
+      <div class="space-y-10">
+        {groups.map((group) => (
+          <section>
+            {groups.length > 1 && (
+              <h2 class="mb-3 font-mono text-xs tracking-wider text-offgray-500 uppercase">
+                {group.title}
+              </h2>
+            )}
+            <ul class="-mx-2 flex flex-col" role="list">
+              {group.entries.map((entry) => (
+                <li>
+                  <a
+                    href={`/docs/${entry.id}/`}
+                    class="group flex flex-col gap-1 rounded-sm border border-transparent px-2 py-2.5 transition-[background-color,border-color,box-shadow] hover:border-blue-300 hover:bg-blue-50/50 hover:shadow-[5px_5px_0_#365ba10f] sm:flex-row sm:items-center sm:justify-between sm:gap-6 dark:hover:border-blue-300/20 dark:hover:bg-blue-700/5"
+                  >
+                    <span class="text-[0.9375rem] text-offgray-950 underline decoration-accent/20 underline-offset-4 group-hover:decoration-accent/80 dark:text-offgray-100 dark:decoration-blue-300/20 dark:group-hover:decoration-blue-300/80">
+                      {entry.data.title}
+                    </span>
+                    <span class="text-sm text-offgray-500">{entry.data.description}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
+      </div>
+    ) : (
+      <p class="text-sm text-offgray-500">这一页还没写。</p>
+    )
+  }
+</DocsLayout>

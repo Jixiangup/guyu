@@ -1,0 +1,113 @@
+---
+import { getDocGroups, docUrl } from '../lib/docs';
+
+const groups = await getDocGroups();
+const entries = groups.flatMap((group) => group.entries);
+
+// 首页要的是「先读哪几篇」，不是把侧边栏再抄一遍。
+const featured = ['introduction', 'quickstart', 'plugins', 'deployment'];
+const startHere = featured
+  .map((id) => entries.find((entry) => entry.id === id))
+  .filter((entry) => entry !== undefined);
+---
+
+<section class="max-w-[46rem]">
+  <p class="font-mono text-xs text-offgray-500">
+    Rust 全自动点播引擎 · 媒体流水线 + wasm 插件 ABI
+  </p>
+  <h1
+    class="mt-4 font-serif text-4xl leading-tight text-balance text-offgray-950 sm:text-5xl dark:text-offgray-50"
+  >
+    GuYu 文档
+  </h1>
+  <p class="mt-5 text-pretty leading-relaxed text-offgray-700 dark:text-offgray-400">
+    给一个剧名，自动走完搜索、校验、决策、转存、下载、整理到 Jellyfin 入库。宿主只做编排，业务能力全部是
+    WASM 插件。这里写它怎么搭起来、插件 ABI 怎么定义、部署要注意什么。
+  </p>
+  <div class="mt-8 flex flex-wrap gap-2">
+    <a
+      href={docUrl('quickstart')}
+      class="inline-flex h-8 items-center gap-1.5 rounded-sm border border-offgray-100 bg-white/60 px-3 text-sm text-offgray-800 transition-colors hover:border-blue-300 hover:text-accent dark:border-offgray-900 dark:bg-white/2 dark:text-offgray-200 dark:hover:border-blue-300/30 dark:hover:text-blue-300"
+      >快速开始 <span class="text-offgray-400">→</span></a
+    >
+    <a
+      href={docUrl('introduction')}
+      class="inline-flex h-8 items-center gap-1.5 rounded-sm border border-offgray-100 bg-white/60 px-3 text-sm text-offgray-800 transition-colors hover:border-blue-300 hover:text-accent dark:border-offgray-900 dark:bg-white/2 dark:text-offgray-200 dark:hover:border-blue-300/30 dark:hover:text-blue-300"
+      >项目介绍 <span class="text-offgray-400">→</span></a
+    >
+    <a
+      href="/api/"
+      class="inline-flex h-8 items-center gap-1.5 rounded-sm border border-offgray-100 bg-white/60 px-3 text-sm text-offgray-800 transition-colors hover:border-blue-300 hover:text-accent dark:border-offgray-900 dark:bg-white/2 dark:text-offgray-200 dark:hover:border-blue-300/30 dark:hover:text-blue-300"
+      >API 参考 <span class="text-offgray-400">→</span></a
+    >
+  </div>
+</section>
+
+<section class="mt-16" aria-labelledby="start">
+  <h2 id="start" class="mb-4 font-mono text-xs tracking-wider text-offgray-500 uppercase">
+    从这里开始
+  </h2>
+  <ul class="grid gap-3 sm:grid-cols-2" role="list">
+    {
+      startHere.map((entry) => (
+        <li>
+          <a
+            href={docUrl(entry.id)}
+            class="group flex h-full flex-col rounded-sm border border-offgray-100 bg-white/50 p-4 transition-[border-color,box-shadow] hover:border-blue-300 hover:shadow-[5px_5px_0_#365ba10f] dark:border-offgray-900 dark:bg-white/2 dark:hover:border-blue-300/20"
+          >
+            <span class="flex items-center justify-between font-mono text-sm text-offgray-950 group-hover:text-accent dark:text-offgray-100 dark:group-hover:text-blue-300">
+              {entry.data.title}
+              <span
+                class="text-offgray-300 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 dark:text-offgray-700"
+                aria-hidden="true"
+              >
+                →
+              </span>
+            </span>
+            <span class="mt-2 flex-1 text-sm leading-relaxed text-offgray-600 dark:text-offgray-400">
+              {entry.data.description}
+            </span>
+          </a>
+        </li>
+      ))
+    }
+  </ul>
+</section>
+
+{
+  groups.length > 0 && (
+    <section class="mt-16" aria-labelledby="all">
+      <h2 id="all" class="mb-4 font-mono text-xs tracking-wider text-offgray-500 uppercase">
+        全部文档
+      </h2>
+      <div class="space-y-8">
+        {groups.map((group) => (
+          <div>
+            <p class="mb-2 font-mono text-[0.6875rem] text-offgray-500">{group.title}</p>
+            <ul class="-mx-2 flex flex-col" role="list">
+              {group.entries.map((entry) => (
+                <li>
+                  <a
+                    href={docUrl(entry.id)}
+                    class="group flex flex-col gap-1 rounded-sm border border-transparent px-2 py-2.5 transition-[background-color,border-color,box-shadow] hover:border-blue-300 hover:bg-blue-50/50 hover:shadow-[5px_5px_0_#365ba10f] sm:flex-row sm:items-center sm:justify-between sm:gap-6 dark:hover:border-blue-300/20 dark:hover:bg-blue-700/5"
+                  >
+                    <span class="text-[0.9375rem] text-offgray-950 underline decoration-accent/20 underline-offset-4 group-hover:decoration-accent/80 dark:text-offgray-100 dark:decoration-blue-300/20 dark:group-hover:decoration-blue-300/80">
+                      {entry.data.title}
+                    </span>
+                    <span class="flex shrink-0 items-center gap-2 font-mono text-[0.6875rem] text-offgray-500">
+                      {entry.data.version && <span>abi {entry.data.version}</span>}
+                      {entry.data.version && entry.data.updated && (
+                        <span class="opacity-40">|</span>
+                      )}
+                      {entry.data.updated && <span>{entry.data.updated}</span>}
+                    </span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}

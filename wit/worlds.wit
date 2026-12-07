@@ -1,0 +1,69 @@
+package guyu:abi;
+
+world search-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  use types.{search-query, candidate};
+  export perform-search: func(q: search-query) -> result<list<candidate>, string>;
+}
+
+world validator-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  use types.{search-query, candidate};
+  export validate: func(q: search-query, candidates: list<candidate>) -> result<list<candidate>, string>;
+}
+
+world decider-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  use types.{decision-context, decision};
+  export decide: func(ctx: decision-context) -> result<decision, string>;
+}
+
+world transfer-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  import filesystem;
+  use types.{candidate, transfer-result};
+  export transfer: func(c: candidate, dest: string, params: string) -> result<transfer-result, string>;
+}
+
+world downloader-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  import filesystem;
+  use types.{cloud-file, downloaded-file};
+  export download: func(files: list<cloud-file>, staging: string, params: string) -> result<list<downloaded-file>, string>;
+}
+
+world notifier-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  export notify-scan: func(lib: string, params: string) -> result<_, string>;
+  export verify-indexed: func(path: string, params: string) -> result<bool, string>;
+}
+
+world frontend-extension {
+  import types;
+  import pipeline;
+  import kv;
+  import http;
+  import log;
+  use types.{message-event, task-event, action};
+  export init: func(config-json: string) -> result<_, string>;
+  export handle-message: func(ev: message-event) -> list<action>;
+  export handle-task-event: func(ev: task-event) -> list<action>;
+}

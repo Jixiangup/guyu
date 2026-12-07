@@ -1,0 +1,9 @@
+[package]
+name = "guyu-wasm-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+guyu-core = { path = "../core" }
+wasmtime.workspace = true

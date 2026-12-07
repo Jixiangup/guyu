@@ -1,0 +1,8 @@
+name: decider-ai
+kind: decider
+abi: guyu:abi@0.1.0
+default: false
+config:
+  description: "决策策略：AI 智能（OpenAI 兼容 LLM，需 AI_BASE_URL/AI_API_KEY/AI_MODEL）"
+  env_keys: [AI_BASE_URL, AI_API_KEY, AI_MODEL]
+  http_allowlist: []

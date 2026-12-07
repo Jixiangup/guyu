@@ -1,0 +1,268 @@
+---
+import type { MarkdownHeading } from 'astro';
+import Site from '../layouts/Site.astro';
+import DocSidebar from '../components/DocSidebar.astro';
+import TableOfContents from '../components/TableOfContents.astro';
+import { docUrl, getDocGroups, getDocNeighbours } from '../lib/docs';
+
+interface Props {
+  title: string;
+  description: string;
+  id: string;
+  group?: string;
+  version?: string;
+  updated?: string;
+  headings: MarkdownHeading[];
+}
+
+const { title, description, id, group, version, updated, headings } = Astro.props;
+const { previous, next } = await getDocNeighbours(id);
+const groups = await getDocGroups();
+const toc = headings.filter(({ depth }) => depth === 2 || depth === 3);
+const hasToc = toc.length > 1;
+
+// 面包屑只到分组层：文档页没有中间层级，多了就是噪音。
+const crumbs = [
+  { label: '文档', href: '/docs/' },
+  ...(group ? [{ label: group }] : []),
+  { label: title },
+];
+---
+
+<Site title={title} description={description}>
+  <div class="mx-auto flex max-w-7xl px-4 sm:px-6">
+    <aside
+      id="doc-sidebar"
+      class="fixed inset-y-0 left-0 z-30 w-72 -translate-x-full overflow-y-auto border-r border-offgray-100 bg-cream p-5 transition-transform duration-200 lg:sticky lg:top-16 lg:z-0 lg:block lg:h-[calc(100vh-4rem)] lg:w-52 lg:shrink-0 lg:translate-x-0 lg:border-r lg:border-dashed lg:bg-transparent lg:pr-5 lg:pl-0 lg:py-10 dark:border-offgray-900 dark:bg-night lg:dark:bg-transparent"
+      data-sidebar
+    >
+      <div class="mb-4 flex items-center justify-between lg:hidden">
+        <span class="font-mono text-xs tracking-wider text-offgray-500 uppercase">目录</span>
+        <button
+          type="button"
+          class="grid size-8 place-items-center rounded-sm text-offgray-600 hover:text-accent dark:text-offgray-400 dark:hover:text-blue-300"
+          data-sidebar-close
+          aria-label="关闭文档目录"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="m6 6 12 12M18 6 6 18" />
+          </svg>
+        </button>
+      </div>
+      <DocSidebar currentId={id} />
+      {groups.length === 0 && <p class="text-sm text-offgray-500">还没有文档。</p>}
+    </aside>
+
+    <div
+      class="fixed inset-0 z-20 hidden bg-night/30 lg:hidden"
+      data-sidebar-scrim
+      aria-hidden="true"
+    >
+    </div>
+
+    <main id="main" tabindex="-1" class="min-w-0 flex-1 py-10 pl-6 sm:py-12 lg:pl-8">
+      <article class="max-w-[60rem]">
+        <nav aria-label="面包屑" class="font-mono text-xs text-offgray-500">
+          <ol class="flex flex-wrap items-center gap-1.5" role="list">
+            {
+              crumbs.map((crumb, index) => (
+                <li class="flex items-center gap-1.5">
+                  {index > 0 && (
+                    <span aria-hidden="true" class="opacity-40">
+                      ›
+                    </span>
+                  )}
+                  {crumb.href ? (
+                    <a
+                      href={crumb.href}
+                      class="transition-colors hover:text-accent dark:hover:text-blue-300"
+                    >
+                      {crumb.label}
+                    </a>
+                  ) : (
+                    <span aria-current="page">{crumb.label}</span>
+                  )}
+                </li>
+              ))
+            }
+          </ol>
+        </nav>
+
+        <header class="mt-5 border-b border-dashed border-offgray-100 pb-8 dark:border-offgray-900">
+          <h1
+            class="font-serif text-3xl leading-snug text-balance text-offgray-950 sm:text-4xl dark:text-offgray-50"
+          >
+            {title}
+          </h1>
+          <p class="mt-4 text-pretty leading-relaxed text-offgray-600 dark:text-offgray-400">
+            {description}
+          </p>
+          {
+            (version || updated) && (
+              <div class="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-offgray-500">
+                {version && <span>abi {version}</span>}
+                {version && updated && <span class="opacity-40">|</span>}
+                {updated && (
+                  <time datetime={updated.replaceAll('.', '-')}>更新于 {updated}</time>
+                )}
+              </div>
+            )
+          }
+
+          {
+            hasToc && (
+              <details class="group mt-6 xl:hidden">
+                <summary class="flex w-fit cursor-pointer list-none items-center gap-1.5 font-mono text-xs text-offgray-600 transition-colors hover:text-accent [&::-webkit-details-marker]:hidden dark:text-offgray-400 dark:hover:text-blue-300">
+                  本页目录
+                  <span
+                    aria-hidden="true"
+                    class="transition-transform duration-200 group-open:rotate-90"
+                  >
+                    ›
+                  </span>
+                </summary>
+                <div class="mt-4">
+                  <TableOfContents headings={toc} />
+                </div>
+              </details>
+            )
+          }
+        </header>
+
+        <div
+          data-pagefind-body
+          data-pagefind-filter={group ? `group:${group}` : undefined}
+          class="prose prose-offgray mt-8 max-w-none dark:prose-invert prose-headings:font-sans prose-headings:font-semibold prose-headings:text-offgray-950 prose-h2:mt-10 prose-h2:text-xl prose-h2:tracking-tight prose-h3:text-base prose-a:text-accent prose-a:decoration-accent/30 prose-a:underline-offset-4 prose-code:font-normal prose-code:before:content-none prose-code:after:content-none prose-pre:rounded-none prose-li:marker:text-offgray-300 dark:prose-headings:text-offgray-50 dark:prose-a:text-blue-300 dark:prose-li:marker:text-offgray-600"
+        >
+          <slot />
+        </div>
+
+        {
+          (previous || next) && (
+            <nav
+              aria-label="上一篇与下一篇"
+              class="mt-14 grid gap-3 border-t border-dashed border-offgray-100 pt-8 sm:grid-cols-2 dark:border-offgray-900"
+            >
+              {previous ? (
+                <a
+                  href={docUrl(previous.id)}
+                  class="group flex flex-col gap-1.5 rounded-sm border border-offgray-100 bg-white/50 p-4 transition-[border-color,box-shadow] hover:border-blue-300 hover:shadow-[5px_5px_0_#365ba10f] dark:border-offgray-900 dark:bg-white/2 dark:hover:border-blue-300/20"
+                >
+                  <span class="font-mono text-[0.6875rem] text-offgray-500">← 上一篇</span>
+                  <span class="text-sm text-offgray-950 group-hover:text-accent dark:text-offgray-100 dark:group-hover:text-blue-300">
+                    {previous.data.title}
+                  </span>
+                </a>
+              ) : (
+                <div class="hidden sm:block" />
+              )}
+              {next && (
+                <a
+                  href={docUrl(next.id)}
+                  class="group flex flex-col gap-1.5 rounded-sm border border-offgray-100 bg-white/50 p-4 text-right transition-[border-color,box-shadow] hover:border-blue-300 hover:shadow-[5px_5px_0_#365ba10f] sm:col-start-2 dark:border-offgray-900 dark:bg-white/2 dark:hover:border-blue-300/20"
+                >
+                  <span class="font-mono text-[0.6875rem] text-offgray-500">下一篇 →</span>
+                  <span class="text-sm text-offgray-950 group-hover:text-accent dark:text-offgray-100 dark:group-hover:text-blue-300">
+                    {next.data.title}
+                  </span>
+                </a>
+              )}
+            </nav>
+          )
+        }
+      </article>
+    </main>
+
+    {
+      hasToc && (
+        <aside class="hidden w-44 shrink-0 border-l border-dashed border-offgray-100 pt-12 pl-5 xl:block dark:border-offgray-900">
+          <div class="sticky top-24">
+            <p class="mb-3 font-mono text-xs tracking-wider text-offgray-500 uppercase">
+              本页目录
+            </p>
+            <TableOfContents headings={toc} />
+          </div>
+        </aside>
+      )
+    }
+  </div>
+</Site>
+
+<script>
+  const sidebar = document.querySelector<HTMLElement>('[data-sidebar]');
+  const scrim = document.querySelector<HTMLElement>('[data-sidebar-scrim]');
+  const toggle = document.querySelector<HTMLButtonElement>('[data-sidebar-toggle]');
+  const close = document.querySelector<HTMLButtonElement>('[data-sidebar-close]');
+
+  const setOpen = (open: boolean) => {
+    if (!sidebar || !scrim || !toggle) return;
+    sidebar.classList.toggle('-translate-x-full', !open);
+    scrim.classList.toggle('hidden', !open);
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+
+  toggle?.addEventListener('click', () => {
+    setOpen(toggle.getAttribute('aria-expanded') !== 'true');
+  });
+  close?.addEventListener('click', () => setOpen(false));
+  scrim?.addEventListener('click', () => setOpen(false));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') setOpen(false);
+  });
+
+  // 目录滚动高亮：视口上方最近的那个标题就是当前位置。
+  const tocLinks = Array.from(
+    document.querySelectorAll<HTMLAnchorElement>('[data-toc] a[href^="#"]'),
+  );
+
+  if (tocLinks.length > 1) {
+    const targets: HTMLElement[] = [];
+
+    for (const link of tocLinks) {
+      const href = link.getAttribute('href');
+      if (!href) continue;
+      const target = document.getElementById(href.slice(1));
+      if (target && !targets.includes(target)) targets.push(target);
+    }
+
+    if (targets.length) {
+      let active: HTMLElement | null = null;
+
+      const mark = (target: HTMLElement | null) => {
+        if (target === active) return;
+        active = target;
+        for (const link of tocLinks) {
+          if (target && link.getAttribute('href') === '#' + target.id) {
+            link.setAttribute('aria-current', 'location');
+          } else {
+            link.removeAttribute('aria-current');
+          }
+        }
+      };
+
+      const update = () => {
+        let current: HTMLElement | null = null;
+        for (const target of targets) {
+          if (target.getBoundingClientRect().top <= 96) current = target;
+          else break;
+        }
+        mark(current);
+      };
+
+      update();
+      window.addEventListener('scroll', () => window.requestAnimationFrame(update), {
+        passive: true,
+      });
+      window.addEventListener('resize', update);
+    }
+  }
+</script>
