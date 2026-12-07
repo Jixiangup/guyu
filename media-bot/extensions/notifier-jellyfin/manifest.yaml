@@ -1,0 +1,8 @@
+name: notifier-jellyfin
+kind: notifier
+abi: media-bot:abi@0.1.0
+default: true
+config:
+  description: "Jellyfin 扫描与索引验证"
+  env_keys: [JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_MEDIA_ROOT]
+  http_allowlist: []

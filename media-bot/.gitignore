@@ -1,0 +1,8 @@
+/target
+/state
+.env
+extensions/**/*.wasm
+*.wasm
+
+# cargo-component 生成的绑定(构建产物)
+plugins/*/src/bindings.rs

@@ -1,18 +1,119 @@
-# ImmortalWrt 软路由运维记录
+# guyu · 全自动点播引擎
 
-记录这台软路由的系统安装、网络配置、服务部署和故障恢复。固件以 ImmortalWrt 项目发布的稳定版为基线。选择安装镜像前，核对硬件型号、目标架构、镜像类型和校验和，并记录实际装机版本。
+> 谷雨，雨生百谷。资源像雨一样落下来，媒体库自己长起来。
 
-## 现有资料
+给一个剧名，自动走完：**搜索 → 校验 → 决策 → 转存 → 下载 → 整理 → Jellyfin 入库**。可以交互点选，也可以订阅追更。
 
-- [家庭 NAS 装机配置](NAS.md)
-- [IPv6、WireGuard 和 ddns-go 部署与排障](IPv6_WireGuard_ddns-go_完整部署与排障笔记.md)
-- [Traefik 部署记录](traefik/README.md)
-- [Jellyfin Compose 配置](docker-compose.yaml)
-- [Telegram 补集与追更服务](media-bot/README.md)
-- [设备操作约定和维护记录](AGENTS.md)
+仓库名 `guyu` 取自二十四节气，工程与二进制仍名 `media-bot`（见 [`media-bot/`](media-bot/)）。
 
-## 装机与恢复记录
+```
+/OnDemand 凡人修仙传
+  → PanSou 搜出候选（夸克分享）
+  → 校验链接有效性、按规则过滤排序
+  → 用户点选 / 自动选 / AI 选
+  → 夸克秒传到自己网盘的中转目录
+  → OpenList 直链下载到暂存目录（大小核对）
+  → 按累计集数命名，落到 /data/media/jellyfin
+  → Jellyfin 扫描 + 验证已入库，回消息附播放入口
+```
 
-记录硬件型号和磁盘布局、固件版本和镜像校验和、首次启动后的管理入口，以及恢复网络、防火墙和各项服务的顺序。每次重要变更记录日期、验证结果和回退方法。
+全程只有 HTTPS 下行和云内秒传，不碰 BT/PT，没有上传做种。
 
-Git 中保存脱敏后的操作笔记和配置。设备凭据、WireGuard 私钥和含凭据的系统备份保存在本地。
+## 架构：宿主只做编排，业务全是插件
+
+```text
+Tg/钉钉消息 ──> 宿主传输器（原生，带代理）
+                    │
+                    ▼
+             ┌──────────────┐
+             │  wasm_host   │ 状态机 / SQLite / 事件分发 / 插件注册
+             └──────┬───────┘
+                    │ WIT ABI（wasmtime 组件模型）
+   ┌────────┬───────┼────────┬─────────┬──────────┬──────────┐
+ search  validator decider transfer downloader notifier  frontend
+ pansou   pansou   3 种策略  夸克      OpenList   Jellyfin  Telegram
+```
+
+| kind | 默认插件 | 职责 |
+| --- | --- | --- |
+| `search` | `search-pansou` | 调 PanSou 搜资源 |
+| `validator` | `validator-pansou` | 链接有效性 + 规则过滤 + 排序 |
+| `decider` | `decider-user-choice` / `-auto` / `-ai` | 点选 / 追更自动 / LLM 决策 |
+| `transfer` | `transfer-quark` | 夸克 Cookie 转存（分享 → 中转目录） |
+| `downloader` | `downloader-openlist` | OpenList 下载 + 大小核对 |
+| `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
+| `frontend` | `frontend-telegram` | 消息 → 动作（传输器在宿主原生） |
+
+新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 丢进 `extensions/`，宿主重启即生效，不改宿主代码。
+
+## 目录
+
+```
+media-bot/
+  Cargo.toml          Rust workspace
+  crates/core         领域类型、流水线状态机、插件注册表、整理规则
+  crates/wasm-abi     WIT 绑定（宿主编译期生成）
+  crates/host         编排引擎、SQLite、wasmtime、传输器、CLI
+  plugins/            9 个默认插件（各含 manifest.yaml）
+  wit/                插件 ABI（宿主与插件共享，语义化版本）
+  extensions/         安装目录：构建产物 .wasm + manifest
+  media-bot-legacy/   旧实现归档（转存/OpenList/命名/Jellyfin 验证的参考）
+  DESIGN.md           架构设计与里程碑
+docs/on-demand.md     方案选型、组件对比、风险与实施步骤
+deploy/xuwe-250/      Jellyfin / PanSou / OpenList 的 Compose 副本
+```
+
+## 快速开始
+
+```sh
+rustup target add wasm32-wasip2
+cargo install cargo-component
+
+cd media-bot
+./scripts/build-plugins.sh          # 插件 → extensions/
+cargo run -p media-bot-host -- doctor        # 配置 + 插件加载自检
+cargo run -p media-bot-host -- on-demand "凡人修仙传" 203 --strategy auto
+cargo run -p media-bot-host -- serve         # 聊天模式
+```
+
+配置复制 `media-bot/.env.example` 为 `.env`，填 PanSou / 夸克 Cookie / OpenList / Jellyfin / Telegram 凭据。**`.env` 永不进 git。**
+
+### Telegram 出站
+
+宿主传输器原生支持 `TELEGRAM_PROXY_URL`（http/https/socks5）。本地直连不填；部署到服务器时填可用代理——这是 xuwe-250 上跑通 TG 的前置条件。
+
+## 部署
+
+目标是 `xuwe-250`（Ubuntu，48C/62G，媒体盘 `/data`）。Jellyfin、PanSou、OpenList 三件套已在跑，Compose 副本在 [`deploy/xuwe-250/`](deploy/xuwe-250/README.md)；引擎本体待 M4 落地。
+
+## 路线图
+
+| 里程碑 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | 仓库重组、workspace 骨架、WIT 定稿、9 个插件、宿主骨架 | ✅ 2026-12-07 |
+| M1 | 本地全链路 e2e（真实凭据） | 进行中 |
+| M2 | Telegram 回环：点选交互 + 进度推送 | 待开始 |
+| M3 | 追更订阅、缺集检测、断点恢复、失效换链 | 待开始 |
+| M4 | xuwe-250 部署 + 代理方案 | 待开始 |
+| M5 | 文档收尾、旧代码清理 | 待开始 |
+
+## 文档
+
+- [设计方案 v2（插件化、WIT、决策策略）](media-bot/DESIGN.md)
+- [点播方案与组件选型](docs/on-demand.md)
+- [xuwe-250 部署记录](deploy/xuwe-250/README.md)
+- [旧实现说明](media-bot/media-bot-legacy/README.md)
+- [工程与运维约定](AGENTS.md)
+
+## 运维知识库
+
+软路由、WireGuard、ddns-go、Traefik、NAS 装机的部署与排障笔记已迁到个人站点，按标签归档：
+
+- [家庭网络](https://jixiangup.github.io/blog/tags/家庭网络/) — 系列索引
+- [WireGuard + IPv6 组网](https://jixiangup.github.io/blog/wireguard-ipv6/)
+- [ddns-go + 阿里云动态解析](https://jixiangup.github.io/blog/ddns-go-aliyun/)
+- [Traefik 内网 HTTPS 网关](https://jixiangup.github.io/blog/traefik-internal-https/)
+- [排障清单](https://jixiangup.github.io/blog/home-net-troubleshooting/)
+- [家庭 NAS 装机](https://jixiangup.github.io/blog/home-nas-build/)
+
+这些设备仍是本项目的运行时依赖：软路由的 HomeProxy 提供 Telegram 出站代理，WireGuard 提供外网播放入口。

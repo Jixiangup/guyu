@@ -1,0 +1,17 @@
+name: openlist
+
+# OpenList：AList 社区分支，夸克挂载 + 签名直链/WebDAV 下载中间层。
+# 初始管理员密码设置方法见 部署笔记（admin set / admin random）。
+
+services:
+  openlist:
+    image: m.daocloud.io/docker.io/openlistteam/openlist:latest-lite
+    container_name: openlist
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - UMASK=022
+    ports:
+      - "0.0.0.0:5244:5244/tcp"
+    volumes:
+      - /opt/docker/openlist/data:/opt/openlist/data

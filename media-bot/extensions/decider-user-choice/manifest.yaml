@@ -1,0 +1,8 @@
+name: decider-user-choice
+kind: decider
+abi: media-bot:abi@0.1.0
+default: true
+config:
+  description: "决策策略：用户点选（超时后交 fallback 策略）"
+  env_keys: []
+  http_allowlist: []

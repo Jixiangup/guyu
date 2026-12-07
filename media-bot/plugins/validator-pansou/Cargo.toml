@@ -1,0 +1,22 @@
+[package]
+name = "media-bot-validator-pansou"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+url.workspace = true
+wit-bindgen.workspace = true
+
+[package.metadata.component]
+package = "media-bot:abi"
+
+[package.metadata.component.target]
+path = "../../wit"
+world = "validator-plugin"
