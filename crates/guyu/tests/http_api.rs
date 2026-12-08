@@ -822,37 +822,26 @@ async fn unknown_paths_return_json_404() {
             .as_str()
             .expect("message 是字符串")
             .to_string();
-        assert!(
-            message.contains(uri),
-            "消息要带上出错路径（{uri}）：{message}"
-        );
+        assert_eq!(message, format!("资源不存在：GET {uri}"));
     }
 }
 
 #[tokio::test]
-async fn route_not_found_hints_at_available_entry_points() {
+async fn route_not_found_uses_conventional_wording() {
     let h = harness();
 
-    let root = get(&h.app, "/").await;
-    let message = root.json()["error"]["message"]
-        .as_str()
-        .expect("message 是字符串")
-        .to_string();
-    assert!(message.contains("GET /"), "{message}");
-    assert!(
-        message.contains("/healthz"),
-        "根路径要说清没有网页界面：{message}"
-    );
-
-    let wrong_prefix = get(&h.app, "/api/tasks").await;
-    let message = wrong_prefix.json()["error"]["message"]
-        .as_str()
-        .expect("message 是字符串")
-        .to_string();
-    assert!(
-        message.contains("/api/v1"),
-        "前缀写错要指出正确前缀：{message}"
-    );
+    for uri in ["/", "/api/tasks"] {
+        let reply = get(&h.app, uri).await;
+        let message = reply.json()["error"]["message"]
+            .as_str()
+            .expect("message 是字符串")
+            .to_string();
+        assert_eq!(message, format!("资源不存在：GET {uri}"));
+        assert!(
+            !message.contains("网页"),
+            "不要在错误里解释产品形态：{message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -866,10 +855,7 @@ async fn unsupported_methods_return_405_with_allow() {
         .as_str()
         .expect("message 是字符串")
         .to_string();
-    assert!(
-        message.contains("DELETE /api/v1/tasks"),
-        "消息要带上方法和路径：{message}"
-    );
+    assert_eq!(message, "方法不允许：DELETE /api/v1/tasks");
     let allow = reply.header("allow");
     assert!(
         allow.contains("GET") && allow.contains("POST"),

@@ -283,34 +283,18 @@ impl From<BytesRejection> for ApiError {
     }
 }
 
-/// 未知路径的兜底 handler：消息里写清请求行和可用入口，光说「没有这个接口」没法排查。
+/// 未知路径的兜底 handler：按 HTTP 的常规说法回「资源不存在」，带上请求行便于定位。
 pub async fn route_not_found(request: Request) -> ApiError {
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
-    ApiError::route_not_found(format!(
-        "接口不存在：{method} {path}。{}",
-        entry_hint(&path)
-    ))
+    ApiError::route_not_found(format!("资源不存在：{method} {path}"))
 }
 
 /// 方法不支持的兜底 handler；响应经过 axum 路由层时会自动补 `Allow` 头。
 pub async fn method_not_allowed(request: Request) -> ApiError {
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
-    ApiError::method_not_allowed(format!(
-        "{method} {path} 不支持这个 HTTP 方法；允许的方法见 Allow 响应头"
-    ))
-}
-
-/// 按请求路径给出最相关的一句入口提示。
-fn entry_hint(path: &str) -> &'static str {
-    if path == "/" {
-        return "这是 HTTP API 服务，没有网页界面：健康检查 GET /healthz，任务 GET /api/v1/tasks，事件 GET /api/v1/events";
-    }
-    if path.starts_with("/api/") && !path.starts_with("/api/v1/") {
-        return "接口都挂在 /api/v1 下，例如 /api/v1/tasks；健康检查是 /healthz";
-    }
-    "可用入口：GET /healthz、/api/v1/tasks、/api/v1/events；完整接口见 docs 站或仓库的 openapi.yaml"
+    ApiError::method_not_allowed(format!("方法不允许：{method} {path}"))
 }
 
 /// 把 serde_json 的反序列化错误分成 400 的三类。

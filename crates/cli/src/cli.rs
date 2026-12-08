@@ -234,7 +234,7 @@ fn decode<T: serde::de::DeserializeOwned>(
         .with_context(|| format!("响应不是预期的 JSON：{}", truncate(&body, 200)))
 }
 
-/// 非 2xx：优先用 server 的错误结构；404 说明目标地址根本不是 guyu server。
+/// 非 2xx：优先用 server 的错误结构；拿不到结构化错误时说明目标可能不是宿主。
 fn failure(base: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     let message = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -246,24 +246,13 @@ fn failure(base: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error
                 .map(str::to_string)
         });
 
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return match message {
-            Some(message) => anyhow!(
-                "{base} 上没有 guyu 的接口（HTTP 404：{message}）：--url 或 GUYU_LISTEN_ADDR 指向的可能不是宿主端口"
-            ),
-            None => anyhow!(
-                "{base} 上没有 guyu 的接口（HTTP 404，响应不是 guyu 的 JSON 错误结构）：--url 或 GUYU_LISTEN_ADDR 指向的可能不是宿主端口"
-            ),
-        };
-    }
-
     tracing::debug!(%status, body = %truncate(body, 300), "响应不是 guyu 的 JSON 错误结构");
 
     match message {
         Some(message) => anyhow!("server 返回 {status}：{message}"),
-        None => anyhow!(
-            "server 返回 {status}，响应不是 guyu 的 JSON 错误结构：--url 或 GUYU_LISTEN_ADDR 指向的可能不是宿主端口"
-        ),
+        None => {
+            anyhow!("server 返回 {status}：响应不是 guyu 的 JSON 错误结构，{base} 可能不是宿主端口")
+        }
     }
 }
 
