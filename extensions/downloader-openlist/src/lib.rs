@@ -143,7 +143,8 @@ fn refresh_ancestors(base: &str, token: &str, root: &str, parent: &str) -> Resul
     };
     list_dir(base, token, &current)?;
     for part in ancestors {
-        current = filesystem::join(&current, part);
+        // 同样保持 `/` 分隔,不能走 filesystem::join(Windows 上会变成 `\`)。
+        current = format!("{}/{}", current.trim_end_matches('/'), part);
         list_dir(base, token, &current)?;
     }
     Ok(())
@@ -200,8 +201,12 @@ fn download_one(
     if file.id.is_empty() {
         return Err("云内路径为空".to_string());
     }
-    // 挂载下路径 = OPENLIST_ROOT + 云内路径(去掉前导 /,避免 join 因绝对路径替换掉根)。
-    let mounted = filesystem::join(root, file.id.trim_start_matches('/'));
+    // 挂载下路径 = OPENLIST_ROOT + 云内路径。
+    // 这是 OpenList 的 API 路径,必须用 `/` 分隔:宿主的 filesystem::join 在 Windows
+    // 上会输出 `\`,OpenList 解析不了会报 500。云内路径也先把 `\` 归一化为 `/`。
+    let relative = file.id.replace('\\', "/");
+    let relative = relative.trim_start_matches('/');
+    let mounted = format!("{}/{}", root.trim_end_matches('/'), relative);
     // 列出父目录,按文件名匹配条目拿到 size 与 sign。
     let parent = match mounted.rfind('/') {
         Some(0) => "/".to_string(),
@@ -284,10 +289,10 @@ impl Guest for Component {
         _params: String,
     ) -> Result<Vec<DownloadedFile>, String> {
         let cfg = config();
-        let base = env_value(&cfg, "OPENLIST_URL")
-            .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
-        let token = env_value(&cfg, "OPENLIST_TOKEN")
-            .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
+        let base =
+            env_value(&cfg, "OPENLIST_URL").ok_or_else(|| "未配置 OPENLIST_URL".to_string())?;
+        // OpenList 未开启 API 认证时没有令牌，留空即可：Authorization 头带空值不影响无认证实例。
+        let token = env_value(&cfg, "OPENLIST_TOKEN").unwrap_or_default();
         let root = env_value(&cfg, "OPENLIST_ROOT").unwrap_or_else(|| "/quark-tv".to_string());
         let root = root.trim_end_matches('/').to_string();
         if !root.starts_with('/') {

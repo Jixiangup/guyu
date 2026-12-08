@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
-use guyu_core::{Candidate, MediaKind, TaskRequest, TaskStage};
+use guyu_core::{Candidate, MediaKind, TaskRequest, TaskStage, local_episodes};
 
 use crate::{
     config::Config,
@@ -208,6 +208,8 @@ struct TaskCreate {
     decision_strategy: Option<String>,
     share_url: Option<String>,
     decision_params: Option<String>,
+    /// 强制重新下载并替换媒体库里已有的集；缺省 false（已存在直接跳过）
+    force: Option<bool>,
 }
 
 fn validate_title(title: &str) -> Result<String, ApiError> {
@@ -242,6 +244,23 @@ fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, A
     let title = validate_title(&create.title)?;
     let episode = create.episode.map(validate_episode).transpose()?;
     let kind = create.kind.unwrap_or_else(|| config.media_kind_for(&title));
+    let force = create.force.unwrap_or(false);
+
+    // 已有集跳过：指定集号的剧集/动画任务，媒体库里已经有该集就不再重复下载，
+    // 除非 force 强制重新下载替换。补全任务（不带集号）由引擎自己算缺集，不走这里。
+    if !force
+        && kind != MediaKind::Movie
+        && let Some(episode) = episode
+    {
+        let have = local_episodes(&config.media_root, &title)
+            .map_err(|error| ApiError::internal(format!("读取媒体库失败:{error:#}")))?;
+        if have.contains_key(&(episode as u16)) {
+            return Err(ApiError::conflict(
+                "episode_exists",
+                format!("第 {episode} 集已在媒体库，跳过下载（要替换请带 force）"),
+            ));
+        }
+    }
 
     if let Some(url) = &create.share_url {
         let valid = url::Url::parse(url)
@@ -281,6 +300,7 @@ fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, A
         decision_strategy: create.decision_strategy,
         share_url: create.share_url,
         decision_params: create.decision_params,
+        force,
     })
 }
 
@@ -292,7 +312,15 @@ pub async fn create_task(
 ) -> Result<Response, ApiError> {
     let key = idempotency_key(&headers)?;
     idempotent(&app, "POST /api/v1/tasks", key, &body, || async {
-        let request = validate_create(parse_json(&body)?, &app.engine.config)?;
+        // 读锁在块内释放：RwLockReadGuard 不 Send，不能跨 .await 存活。
+        let request = {
+            let config = app
+                .engine
+                .config
+                .read()
+                .map_err(|_| ApiError::internal("读取生效配置失败"))?;
+            validate_create(parse_json(&body)?, &config)?
+        };
         let record = app
             .blocking(move |engine| engine.submit_task(request).map_err(ApiError::from))
             .await?;
@@ -720,7 +748,11 @@ fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> Bat
     let outcome = charge_element(app).and_then(|()| {
         let create: TaskCreate = serde_json::from_value(item)
             .map_err(|error| ApiError::unprocessable("invalid_field", error.to_string()))?;
-        let request = validate_create(create, &engine.config)?;
+        let config = engine
+            .config
+            .read()
+            .map_err(|_| ApiError::internal("读取生效配置失败"))?;
+        let request = validate_create(create, &config)?;
         engine.submit_task(request).map_err(ApiError::from)
     });
     match outcome {

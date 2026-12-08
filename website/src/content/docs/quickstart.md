@@ -55,23 +55,23 @@ media root:   media
 extensions:   dist/extensions
 state dir:    state
 staging dir:  staging
-listen addr:  127.0.0.1:8080
-api token:    未配置（server 将拒绝启动）
+listen addr:  127.0.0.1:5266
+api key:      未配置（使用默认值 guyu，仅建议本机回环使用）
 == 插件检查 ==
   [ok] search-pansou  kind=search (default)
   ...
 doctor 完成:10 个插件已加载
 ```
 
-看到 `10 个插件已加载` 就算过了这一关。`api token` 一行显示「未配置」只是提示：`doctor` 不强制，但 server 必须有它（第 5 节）。配置项都在仓库根的 `.env.example`，一项项说明见[配置参考](/docs/configuration/)。
+看到 `10 个插件已加载` 就算过了这一关。`api key` 一行显示「未配置」只是提示：默认值 `guyu` 只建议本机回环使用，正式使用前在设置页改掉（第 4 节）。配置项见[配置参考](/docs/configuration/)。
 
 ## 4. 填配置
 
-```sh
-cp .env.example .env
-```
+启动 server 后用设置页填，不需要手写 `.env`：
 
-按需填写，最少要填搜索、转存、下载、通知四段，点播才走得下去：
+1. `cargo run` 启动 server（默认 `127.0.0.1:5266`）；
+2. 浏览器打开 `http://127.0.0.1:5266/settings`，输 API Key 登录（未改过就是 `guyu`）；
+3. 按分组填写凭据，最少要填搜索、转存、下载、通知四段，点播才走得下去：
 
 | 变量 | 用途 |
 | --- | --- |
@@ -80,20 +80,21 @@ cp .env.example .env
 | `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | 下载 |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | 入库验证 |
 
-`.env` 永不进 git，也不会被插件直接读到——插件只能拿到自己 `manifest.yaml` 里 `env_keys` 声明过的变量。
+4. 保存后**重启 server** 生效；`GUYU_API_KEY` 也在这里换成随机长串。
+
+想继续用环境变量也可以：复制 `.env.example` 为 `.env` 填写。`.env` 永不进 git，也不会被插件直接读到——插件只能拿到自己 `manifest.yaml` 里 `env_keys` 声明过的变量。
 
 ## 5. 启动 server
 
 ```sh
-export GUYU_API_TOKEN="$(openssl rand -hex 16)"   # 写进 .env 也可以
 cargo run
 ```
 
-默认监听 `127.0.0.1:8080`，可用 `GUYU_LISTEN_ADDR` 修改；未配置 `GUYU_API_TOKEN` 时拒绝启动。保持它运行，另开一个终端做下一步。
+默认监听 `127.0.0.1:5266`、API Key 为 `guyu`，可用 `GUYU_LISTEN_ADDR` / `GUYU_API_KEY` 修改。保持它运行，另开一个终端做下一步。
 
 ## 6. 提交一次点播
 
-`guyu-cli` 是 server 的 HTTP 客户端，和 curl、聊天 bot 用同一套接口。令牌与监听地址从同一份 `.env` 读取，所以不用额外传参；server 在别的机器时加 `--url http://<host>:8080`：
+`guyu-cli` 是 server 的 HTTP 客户端，和 curl、聊天 bot 用同一套接口。Key 与监听地址从同一份配置读取，所以不用额外传参；server 在别的机器时加 `--url http://<host>:5266`：
 
 ```sh
 cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto
@@ -102,7 +103,7 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto
 常用参数：
 
 ```text
-on-demand <剧名> [集号]
+on-demand <剧名> [集号或区间，如 203 / 1-5]
   --strategy <user-choice|auto|ai>   决策策略插件，缺省用默认 decider
   --link <分享链接>                  跳过搜索，直接处理这个链接
   --kind <tv|movie|anime>            媒体类型，缺省由 server 按 ANIME_TITLES 判断
@@ -112,15 +113,15 @@ on-demand <剧名> [集号]
 不想用 CLI 也可以直接调接口：
 
 ```sh
-curl -s http://127.0.0.1:8080/healthz          # 健康检查，不需要 token
+curl -s http://127.0.0.1:5266/healthz          # 健康检查，不需要 Key
 
-curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
-  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+curl -s -X POST http://127.0.0.1:5266/api/v1/tasks \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"title":"凡人修仙传","episode":203}'
 
 # 查询任务（把 42 换成上一步返回的 id）
-curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" http://127.0.0.1:8080/api/v1/tasks/42
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" http://127.0.0.1:5266/api/v1/tasks/42
 ```
 
 缺少 token 或 token 不对返回 401。任务能否一路走到 `done` 取决于第 4 节的凭据，没填的话会在对应阶段进入 `failed`，这是预期行为。事件订阅、Webhook、幂等与错误处理见[接入方开发指南](/docs/integration/)，全部接口见 [API 参考](/api/)。

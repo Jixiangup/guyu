@@ -1,7 +1,10 @@
-//! 宿主配置：.env + 环境变量。
+//! 宿主配置：内置默认值 + 设置页保存值 + `.env` + 环境变量。
 //!
-//! 每个字段的对外名字是环境变量，`.env` 文件只是它们的来源之一；同名环境变量优先于 `.env`。
-//! 逐项说明（默认值、是否必填）见各字段文档，用户向的说明在网站「配置参考」。
+//! 优先级从高到低：**真实环境变量 > 设置页保存值（SQLite）> `.env` > 内置默认值**。
+//! 默认情况下 `.env` 完全不需要：监听 `127.0.0.1:5266`、API Key 为 `guyu`，
+//! 业务凭据用设置页 `/settings` 填写（保存到 `state/guyu.db` 的 config 表）。
+//! 每个字段的对外名字是环境变量；逐项说明（默认值、是否必填）见各字段文档，
+//! 用户向的说明在网站「配置参考」。
 
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
@@ -14,7 +17,39 @@ pub const DEFAULT_COMPLETE_LIMIT: usize = 10;
 pub const MAX_COMPLETE_LIMIT: usize = 100;
 
 /// 监听地址的默认值：只绑本机回环，管理接口默认不对外开放。
-pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
+pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:5266";
+
+/// `GUYU_API_KEY` 的默认值：只允许默认监听地址（本机回环）时使用。
+/// 监听 `0.0.0.0` 或公网可达时启动会警告，请在设置页换成随机长串。
+pub const DEFAULT_API_KEY: &str = "guyu";
+
+/// 允许在设置页编辑、并允许合并进宿主配置的键。路径与监听地址这类启动期
+/// 配置不在其中，仍只走环境变量；其余凭据与业务参数都从设置页管理。
+pub const SETTABLE_KEYS: &[&str] = &[
+    "GUYU_API_KEY",
+    "GUYU_WEBHOOK_URL",
+    "GUYU_WEBHOOK_SECRET",
+    "GUYU_COMPLETE_LIMIT",
+    "ANIME_TITLES",
+    "PANSOU_BASE_URL",
+    "PANSOU_USER",
+    "PANSOU_PASSWORD",
+    "QUARK_COOKIE",
+    "QUARK_STAGE_FID",
+    "OPENLIST_URL",
+    "OPENLIST_TOKEN",
+    "OPENLIST_ROOT",
+    "TMDB_API_KEY",
+    "TMDB_BASE_URL",
+    "TMDB_LANGUAGE",
+    "PUBLISH_OPENLIST_ROOT",
+    "JELLYFIN_URL",
+    "JELLYFIN_API_KEY",
+    "JELLYFIN_MEDIA_ROOT",
+    "AI_BASE_URL",
+    "AI_API_KEY",
+    "AI_MODEL",
+];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -27,13 +62,12 @@ pub struct Config {
     /// 下载暂存目录。环境变量 `STAGING_DIR`；默认 `staging`；可选。
     pub staging_dir: PathBuf,
     /// HTTP 服务监听地址，`host:port` 形式的 IP 地址。环境变量 `GUYU_LISTEN_ADDR`；
-    /// 默认 [`DEFAULT_LISTEN_ADDR`]；可选。要让其他机器访问才改成 `0.0.0.0:8080`，
-    /// 此时务必配好 `GUYU_API_TOKEN` 并放在反向代理或内网之后。
+    /// 默认 [`DEFAULT_LISTEN_ADDR`]；可选。要让其他机器访问才改成 `0.0.0.0:5266`，
+    /// 此时务必修改 `GUYU_API_KEY` 并放在反向代理或内网之后。
     pub listen_addr: SocketAddr,
-    /// `/api/v1/*` 的 Bearer 鉴权令牌。环境变量 `GUYU_API_TOKEN`；无默认值；
-    /// server 必填（缺失时拒绝启动），`guyu-cli on-demand` 也必须带同一个令牌；`doctor` 不强制。
-    /// 建议至少 16 位随机字符。
-    pub api_token: Option<String>,
+    /// `/api/v1/*` 的 Bearer 鉴权密钥。环境变量 `GUYU_API_KEY`；也可在设置页修改；
+    /// 全部未配置时使用默认值 [`DEFAULT_API_KEY`]，只建议在默认监听地址（本机回环）下使用。
+    pub api_key: Option<String>,
     /// 全局 webhook 回调地址。环境变量 `GUYU_WEBHOOK_URL`；无默认值；可选，
     /// 配置时必须同时配置 `GUYU_WEBHOOK_SECRET`。
     pub webhook_url: Option<String>,
@@ -44,30 +78,47 @@ pub struct Config {
     /// 默认 [`DEFAULT_COMPLETE_LIMIT`]；可选；取值 1 到 [`MAX_COMPLETE_LIMIT`]。每一集约 1 到 2 GB，
     /// 缺得多就多跑几次任务，而不是一次全拉。
     pub complete_limit: usize,
-    /// 全部环境变量（按 manifest env_keys 注入扩展）
+    /// 全部有效环境变量（按 manifest env_keys 注入扩展），已按优先级合并设置页保存值。
     pub envs: HashMap<String, String>,
+    /// 加载 `.env` 之前就存在的环境变量：优先级最高，合并时不被设置页保存值覆盖。
+    env_overrides: HashMap<String, String>,
 }
 
 impl Config {
-    /// 读取 `.env` 与环境变量。
+    /// 读取 `.env` 与环境变量，记录「加载 `.env` 前就存在的变量」用于后续优先级合并。
     ///
     /// # Errors
     ///
-    /// `.env` 存在但无法解析，或 `GUYU_LISTEN_ADDR` 不是合法的 `ip:port` 时返回错误，并带上当前取值与示例。
+    /// `.env` 存在但无法解析，或 `GUYU_LISTEN_ADDR` 不是合法的 `ip:port` 时返回错误，
+    /// 并带上当前取值与示例。
     pub fn load() -> Result<Self> {
+        let env_overrides: HashMap<String, String> = std::env::vars().collect();
         match dotenvy::dotenv() {
             Ok(_) => {}
             Err(error) if error.not_found() => {}
             Err(error) => bail!(".env 解析失败:{error}"),
         }
-        Self::from_envs(std::env::vars().collect())
+        Self::from_envs_with_overrides(std::env::vars().collect(), env_overrides)
+    }
+
+    /// [`Config::load`] 与测试共用：同时提供「真实环境变量」表，
+    /// 这些变量在合并设置页保存值时保持最高优先级。
+    #[doc(hidden)]
+    pub fn from_envs_with_overrides(
+        envs: HashMap<String, String>,
+        env_overrides: HashMap<String, String>,
+    ) -> Result<Self> {
+        let mut config = Self::from_envs(envs)?;
+        config.env_overrides = env_overrides;
+        Ok(config)
     }
 
     /// 从给定的环境变量表构造配置，`load` 与测试共用。
     ///
     /// # Errors
     ///
-    /// `GUYU_LISTEN_ADDR` 不是合法的 `ip:port` 时返回错误。
+    /// `GUYU_LISTEN_ADDR` 不是合法的 `ip:port`，或 `GUYU_COMPLETE_LIMIT` 超出 1 到
+    /// [`MAX_COMPLETE_LIMIT`] 时返回错误。
     pub fn from_envs(envs: HashMap<String, String>) -> Result<Self> {
         let dir = |k: &str, default: &str| -> PathBuf {
             envs.get(k)
@@ -101,39 +152,66 @@ impl Config {
             state_dir: dir("STATE_DIR", "state"),
             staging_dir: dir("STAGING_DIR", "staging"),
             listen_addr,
-            api_token: opt("GUYU_API_TOKEN"),
+            api_key: opt("GUYU_API_KEY"),
             webhook_url: opt("GUYU_WEBHOOK_URL"),
             webhook_secret: opt("GUYU_WEBHOOK_SECRET"),
             complete_limit,
             envs,
+            env_overrides: HashMap::new(),
         })
     }
 
-    /// 取 `serve` 必需的 API 令牌。
+    /// 合并设置页保存的配置并重建自身：`stored` 覆盖 `.env` 里的同名值，
+    /// 但**不覆盖**真实环境变量（[`Config::load`] 记录的 `env_overrides`）。
+    ///
+    /// 只有 [`SETTABLE_KEYS`] 白名单内的键参与合并；保存值里的非法配置
+    /// （如越界的 `GUYU_COMPLETE_LIMIT`）会像环境变量一样在启动时报错。
     ///
     /// # Errors
     ///
-    /// 未配置时返回错误：宁可拒绝启动，也不在没有鉴权的情况下对外提供接口。
-    pub fn require_api_token(&self) -> Result<&str> {
-        self.api_token.as_deref().with_context(|| {
-            "缺少 GUYU_API_TOKEN：serve 要求所有 /api/v1 请求带 Bearer 令牌，拒绝在无鉴权下启动。\
-             请在 .env 或环境变量里设置一个随机串，例如 GUYU_API_TOKEN=$(openssl rand -hex 24)"
-        })
+    /// 合并后的配置无法通过校验时返回错误（错误信息指向对应的环境变量名）。
+    pub fn apply_stored(&mut self, stored: &HashMap<String, String>) -> Result<()> {
+        let mut merged = self.envs.clone();
+        for key in SETTABLE_KEYS {
+            let Some(value) = stored.get(*key) else {
+                continue;
+            };
+            if value.is_empty() {
+                merged.remove(*key);
+            } else if !self.env_overrides.contains_key(*key) {
+                merged.insert((*key).to_string(), value.clone());
+            }
+        }
+        *self = Self::from_envs(merged)?;
+        Ok(())
     }
 
-    /// 建任务时省略 `kind` 的默认判定：片名在 `ANIME_TITLES` 里就是动画，其余按剧集处理。
+    /// 基于当前生效配置合并新的保存值，生成下一份生效配置（保留 [`Config::load`] 记录的
+    /// 「真实环境变量」优先级表）。设置页保存后用它热更新，不必重启。
     ///
-    /// `ANIME_TITLES` 是逗号分隔的片名列表，按整串精确匹配，不做模糊或大小写归一。
-    pub fn media_kind_for(&self, title: &str) -> MediaKind {
-        let is_anime = self
-            .envs
-            .get("ANIME_TITLES")
-            .is_some_and(|list| list.split(',').any(|entry| entry.trim() == title));
-        if is_anime {
-            MediaKind::Anime
-        } else {
-            MediaKind::Tv
-        }
+    /// # Errors
+    ///
+    /// 合并后的配置无法通过校验时返回错误。
+    pub fn with_stored(&self, stored: &HashMap<String, String>) -> Result<Self> {
+        let mut next = self.clone();
+        next.apply_stored(stored)?;
+        Ok(next)
+    }
+
+    /// 生效的 API Key：环境变量/设置页保存值，都没有时用 [`DEFAULT_API_KEY`]。
+    pub fn effective_api_key(&self) -> &str {
+        self.api_key.as_deref().unwrap_or(DEFAULT_API_KEY)
+    }
+
+    /// 取优先级最高的「真实环境变量」值（加载 `.env` 之前就存在的变量）；
+    /// 没有时返回 `None`，调用方因此知道该键未被环境变量覆盖，设置页可以编辑。
+    pub fn env_override(&self, key: &str) -> Option<&str> {
+        self.env_overrides.get(key).map(String::as_str)
+    }
+
+    /// 监听地址是否是回环地址（默认值保证只本机可达）。
+    pub fn is_loopback(&self) -> bool {
+        self.listen_addr.ip().is_loopback()
     }
 
     /// 取全局 webhook 目标 `(url, secret)`。
@@ -149,6 +227,21 @@ impl Config {
                 bail!("配置了 GUYU_WEBHOOK_URL 但缺少 GUYU_WEBHOOK_SECRET：webhook 必须签名")
             }
             (None, Some(_)) => bail!("配置了 GUYU_WEBHOOK_SECRET 但缺少 GUYU_WEBHOOK_URL"),
+        }
+    }
+
+    /// 建任务时省略 `kind` 的默认判定：片名在 `ANIME_TITLES` 里就是动画，其余按剧集处理。
+    ///
+    /// `ANIME_TITLES` 是逗号分隔的片名列表，按整串精确匹配，不做模糊或大小写归一。
+    pub fn media_kind_for(&self, title: &str) -> MediaKind {
+        let is_anime = self
+            .envs
+            .get("ANIME_TITLES")
+            .is_some_and(|list| list.split(',').any(|entry| entry.trim() == title));
+        if is_anime {
+            MediaKind::Anime
+        } else {
+            MediaKind::Tv
         }
     }
 

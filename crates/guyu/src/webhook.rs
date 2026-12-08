@@ -70,7 +70,8 @@ impl Default for WebhookOptions {
 }
 
 /// 启动分发器：订阅总线，对每条「阶段变更或终态」事件向所有目标投递。
-/// 目标 = 配置里的全局目标 + 运行时注册（每条事件重新读库，注册后立即生效）。
+/// 目标 = 配置里的全局目标（每次事件读共享槽位，设置页修改后立即生效）+ 运行时注册
+/// （每条事件重新读库，注册后立即生效）。
 ///
 /// # Errors
 ///
@@ -78,7 +79,7 @@ impl Default for WebhookOptions {
 pub fn spawn_dispatcher(
     bus: &EventBus,
     state: Arc<State>,
-    global_target: Option<WebhookTarget>,
+    global_target: Arc<tokio::sync::RwLock<Option<WebhookTarget>>>,
     options: WebhookOptions,
 ) -> Result<JoinHandle<()>> {
     let client = reqwest::Client::builder()
@@ -103,7 +104,8 @@ pub fn spawn_dispatcher(
                 continue;
             }
 
-            let mut targets: Vec<WebhookTarget> = global_target.iter().cloned().collect();
+            let mut targets: Vec<WebhookTarget> =
+                global_target.read().await.iter().cloned().collect();
             let registered = {
                 let state = state.clone();
                 tokio::task::spawn_blocking(move || state.webhook_list()).await

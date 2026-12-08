@@ -54,7 +54,7 @@ updated: 2026.12.07
 | --- | --- | --- |
 | M0 | workspace、WIT ABI、默认插件、宿主骨架 | 已完成 |
 | M1 | 本地全链路 e2e（真实凭据） | 已完成（第 201、202 集） |
-| M2 | HTTP/WS 事件边界 + 外部 Telegram bot 示例 | 进行中 |
+| M2 | HTTP/WS 事件边界 + 官方 Telegram bot crate | 进行中 |
 | M3 | 追更订阅、缺集检测、断点恢复 | 未开始 |
 | M4 | 服务器部署 | 未开始 |
 

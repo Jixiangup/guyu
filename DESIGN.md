@@ -147,7 +147,7 @@ world notifier-extension  { import types; import kv; import http; import log;
 ### 4.4 安全与隔离
 
 - 插件默认无直连网络（仅 manifest 白名单 `http.fetch`）；kv 按插件前缀隔离；wasmtime 资源限额（内存/燃料）；插件崩溃不影响宿主,可单独重启。
-- 接入方鉴权在宿主 HTTP 层：`GUYU_API_TOKEN` Bearer token + 限流；用户身份、谁能触发动作由接入方自己判断（例如 bot 的管理员白名单）。manifest 声明的 env_keys 注入配置，未声明的 env 对插件不可见。
+- 接入方鉴权在宿主 HTTP 层：`GUYU_API_KEY` Bearer token + 限流；用户身份、谁能触发动作由接入方自己判断（例如 bot 的管理员白名单）。manifest 声明的 env_keys 注入配置，未声明的 env 对插件不可见。
 
 ## 5. 决策策略（decider 插件）
 
@@ -172,17 +172,28 @@ world notifier-extension  { import types; import kv; import http; import log;
 | `GUYU_COMPLETE_LIMIT` | 一次补全任务最多补几集，默认 10 | 可选 |
 | `PUBLISH_OPENLIST_ROOT` | publisher-openlist（可选） | OpenList 里媒体库目录的挂载路径 |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin | Jellyfin 控制台 |
-| `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:8080` | 可选 |
-| `GUYU_API_TOKEN` | `/api/v1/*` Bearer token，`serve` 必填 | 自行生成 |
+| `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:5266` | 可选 |
+| `GUYU_API_KEY` | `/api/v1/*` 与设置页的 Bearer Key，默认 `guyu`，可在设置页修改 | 自行生成 |
 | `GUYU_WEBHOOK_URL` / `GUYU_WEBHOOK_SECRET` | 事件 Webhook 目标与签名密钥，可选，必须成对 | 自行生成 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | decider-ai（可选） | 用户自备 |
 | `MEDIA_ROOT` | 媒体库根（部署容器内 `/library`） | `/data/media/jellyfin` |
-| `STATE_DIR` | SQLite 状态目录 | 本地 `./state` / 部署卷 |
+| `STATE_DIR` | SQLite 状态目录（config 表也在 `guyu.db` 里） | 本地 `./state` / 部署卷 |
+
+### 设置页与配置目录
+
+默认情况下不需要 `.env`：监听 `127.0.0.1:5266`、API Key 为 `guyu`。业务凭据用宿主内置的
+设置页管理——浏览器打开 `/settings`，输 API Key 登录（cookie 会话），按 搜索/转存/下载/
+元数据/发布/通知/决策 分组填写约 23 项配置并逐块保存（`PATCH /api/v1/config`），每组带
+「测试连通性」（宿主代发轻量请求验证凭据，Jellyfin 测试还会自动回填媒体根）。
+**保存即生效**：落库到 SQLite 的 config 表后立刻热更新生效配置（API Key、补全上限等
+下一次读取即新值），并把变更的键重新注入扩展 kv 与白名单。优先级：真实环境变量 >
+设置页保存值 > `.env` > 默认值；路径与端口（`MEDIA_ROOT`/`STATE_DIR`/`STAGING_DIR`/
+`EXTENSIONS_DIR`/`GUYU_LISTEN_ADDR`）不在设置页内，仍只走环境变量。
 
 ### 接入方负责出网
 
 - 宿主**不再有任何聊天平台相关的配置**，也不负责任何聊天平台的出站代理。Telegram bot 等接入方是外部客户端进程，访问外部平台需要代理时，代理配在接入方进程上。
-- 宿主只需让接入方访问到 `GUYU_LISTEN_ADDR`。默认 `127.0.0.1:8080` 只接受本机连接；跨机器时放在内网或隧道内，需要公网时前置反向代理做 TLS 与访问控制，不要直接暴露。
+- 宿主只需让接入方访问到 `GUYU_LISTEN_ADDR`。默认 `127.0.0.1:5266` 只接受本机连接；跨机器时放在内网或隧道内，需要公网时前置反向代理做 TLS 与访问控制，不要直接暴露。
 - 本地开发：宿主与接入方都在本机，接入方直连宿主即可，不依赖 xuwe-250。
 
 ## 7. 工程布局（workspace）
@@ -196,6 +207,7 @@ crates/
   core/                        # 领域类型、管道状态机、插件注册表、整理规则（无 IO 重活）
   guyu/                        # 宿主：引擎、SQLite、wasmtime 运行时、HTTP 服务与事件（bin guyu = server）
   cli/                         # 命令行工具（bin guyu-cli）：on-demand 调试、doctor 自检；独立于 server 进程
+  telegram-bot/                # 官方 Telegram bot：HTTP 接入方 crate（jingzhe 长轮询），独立于 server 进程
 extensions/                    # 每个扩展 = 组件 crate + manifest.yaml（构建产物 .wasm 落 dist/extensions）
   search-pansou/
   validator-pansou/
@@ -207,8 +219,6 @@ extensions/                    # 每个扩展 = 组件 crate + manifest.yaml（�
   metadata-tmdb/
   publisher-openlist/
   notifier-jellyfin/
-examples/
-  telegram-bot/                # 外部 Telegram bot 示例：HTTP 接入方，不是宿主扩展
 dist/extensions/               # 安装目录（wasm-tools 打的组件 + manifest，部署时为卷）
 scripts/                       # build-extensions.sh 构建、test.sh 跑测试
 /              # 旧 Rust 实现归档（参考实现：转存/OpenList/命名规则/Jellyfin 验证）
@@ -229,16 +239,16 @@ deploy/xuwe-250/               # 三件套 Compose 副本
 
 - **M0（本轮）** 仓库重组 + workspace 骨架 + WIT 定稿 + 全部默认插件实现（含真实业务逻辑，迁自旧实现）+ host 骨架（配置/manifest 扫描/运行时）。本地验证：workspace 构建通过、插件编译出组件、`guyu-cli doctor`（插件加载自检）。
 - **M1** 管道全通本地 e2e（凭据由用户本地 .env 提供）：`guyu-cli on-demand 凡人修仙传` 走完 搜索→校验→决策→转存→下载→整理→通知。
-- **M2** HTTP/WS 事件边界 + 外部 Telegram bot 示例：REST、WebSocket/SSE/Webhook 事件、点选交互经 confirm 接口；Telegram 部分是 `examples/telegram-bot/` 里的外部进程（用户本地直连 TG 实测）。
+- **M2** HTTP/WS 事件边界 + 官方 Telegram bot：REST、WebSocket/SSE/Webhook 事件、点选交互经 confirm 接口；Telegram 部分是 `crates/telegram-bot/` 里的外部进程（jingzhe 长轮询 + `/xz` 区间下载 + 按钮交互，用户本地直连 TG 实测）。
 - **M3** 追更订阅（缺集检测、定时、断点恢复）+ 异常链路（失效换链、Cookie 告警）。
 - **M4** 250 部署（compose + HTTP 端口的网络边界）；钉钉等其它聊天平台作为外部接入方，后置可选。
 - **M5** 文档收尾、旧代码清理。
 
 ## 10. 开放决策（均有默认值）
 
-1. 聊天平台接入：留在宿主之外，作为 HTTP 客户端进程，宿主不内置任何传输器。
+1. 聊天平台接入：留在宿主之外，作为 HTTP 客户端进程，宿主不内置任何传输器。官方 Telegram 接入方是 `crates/telegram-bot/`，其余平台按同一套 HTTP 边界自行实现。
 2. organizer（整理规则）插件化：首版宿主内置（命名规则已在旧实现里验证过），后置可拆。
-3. 多集打包资源：首版只处理"单集文件"与"按文件名识别的多集目录"；压缩包依赖夸克会员云解压,后置。
+3. 多集打包资源：zip 单集压缩包已支持（整理阶段解压出视频再入库，见 `guyu-core::organizer`）；rar/7z 需要外部工具，仍未支持。
 4. 旧 `media-bot-legacy` 实现已删除：业务逻辑全部迁进 `extensions/` 下的插件，仓库里不再保留旧代码。
 5. decider-ai 的 LLM 端点/密钥由用户自备,未配置时该插件仅注册不启用。
 

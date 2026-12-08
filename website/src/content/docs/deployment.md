@@ -80,15 +80,15 @@ services:
     image: guyu:0.1.0
     container_name: guyu
     restart: unless-stopped
-    env_file: .env          # 含 GUYU_API_TOKEN，权限 600
+    env_file: .env          # 含 GUYU_API_KEY，权限 600
     environment:
       MEDIA_ROOT: /library
       STATE_DIR: /state
       STAGING_DIR: /staging
       EXTENSIONS_DIR: /extensions
-      GUYU_LISTEN_ADDR: 0.0.0.0:8080
+      GUYU_LISTEN_ADDR: 0.0.0.0:5266
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:5266:5266"
     volumes:
       - /data/media/jellyfin:/library
       - ./state:/state
@@ -98,7 +98,7 @@ services:
 
 注意四点：
 
-- `GUYU_API_TOKEN` 必须配置（放在 `.env` 里），否则宿主拒绝启动。容器内要监听 `0.0.0.0` 才能被端口映射访问，所以把 `GUYU_LISTEN_ADDR` 设成 `0.0.0.0:8080`；对外的范围由 `ports` 左边的地址决定，上面只映射到宿主机本机；
+- `GUYU_API_KEY` 有默认值 `guyu`，但容器监听的是 `0.0.0.0`，**必须换成随机长串**（放在 `.env` 里，或首次启动后进设置页修改再重启）。容器内要监听 `0.0.0.0` 才能被端口映射访问，所以把 `GUYU_LISTEN_ADDR` 设成 `0.0.0.0:5266`；对外的范围由 `ports` 左边的地址决定，上面只映射到宿主机本机；
 - `/library` 要**读写**（整理阶段写入）；Jellyfin 那边挂同一个目录但只读；
 - `EXTENSIONS_DIR` 里放构建好的插件目录，每个插件一个子目录，含 `.wasm` 和 `manifest.yaml`；
 - 容器内路径和 `JELLYFIN_MEDIA_ROOT` 必须对得上：Jellyfin 看到的是 `/media/tv/...`，而谷雨写的是 `/library/tv/...`，所以 `JELLYFIN_MEDIA_ROOT=/media`、`MEDIA_ROOT=/library`。
@@ -113,11 +113,11 @@ services:
 
 **接入方自己负责出网。** Telegram bot、社区前端这类接入方是独立进程，宿主不内置任何聊天平台，也不替它们代理流量。如果接入方所在网络访问 `api.telegram.org` 这类外部服务需要代理，把代理配在接入方进程上，不要配给宿主。接入方怎么调用宿主，见[接入方开发指南](/docs/integration/)。
 
-**别把宿主直接暴露到公网。** HTTP 接口只靠 `GUYU_API_TOKEN` 一道认证，也没有 TLS，默认的 `127.0.0.1:8080` 只接受本机连接。接入方和宿主不在同一台机器时：
+**别把宿主直接暴露到公网。** HTTP 接口只靠 `GUYU_API_KEY` 一道认证，也没有 TLS，默认的 `127.0.0.1:5266` 只接受本机连接。接入方和宿主不在同一台机器时：
 
 - 优先放在内网或 WireGuard 隧道里，只让接入方所在的网段访问；
 - 必须经过公网时，前面放反向代理，由它终止 TLS、做额外的访问控制，再转发到宿主；
-- 浏览器页面要访问宿主，也只能经过这样的反向代理，因为接口不启用 CORS，浏览器的 WebSocket 也设不了 `Authorization` 头。
+- 浏览器页面（设置页 `/settings`）要访问宿主，也只能经过这样的反向代理：设置页用「输 API Key 登录 → 会话 Cookie」认证，不依赖 `Authorization` 头。
 
 如果注册了 Webhook，宿主会向调用方指定的地址发请求，容器的出站网络范围就是它的网络边界，按需限制。
 

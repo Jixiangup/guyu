@@ -59,8 +59,8 @@ crates/core           领域类型、流水线状态机、插件注册表、整�
 crates/wasm-abi       WIT 绑定（宿主编译期生成）
 crates/guyu           编排引擎、SQLite、wasmtime、HTTP 服务与事件（二进制名 guyu，库名 guyu_host）
 crates/cli            命令行工具（二进制名 guyu-cli）：on-demand 调试与 doctor 自检
+crates/telegram-bot   官方 Telegram 机器人（HTTP 接入方，jingzhe 长轮询）
 extensions/           8 个默认插件（各含 manifest.yaml）
-examples/telegram-bot/ 外部 Telegram bot 示例（HTTP 接入方）
 wit/                  插件 ABI（宿主与插件共享，语义化版本）
 dist/extensions/      安装目录：构建产物 .wasm + manifest
 scripts/              build-extensions.sh 构建、test.sh 跑测试
@@ -78,8 +78,8 @@ cargo install wasm-tools
 ./scripts/build-extensions.sh                  # 插件 → dist/extensions/
 cargo run -p guyu-cli -- doctor                # 配置 + 插件加载自检
 
-export GUYU_API_TOKEN="$(openssl rand -hex 16)"   # 必填，否则拒绝启动
-cargo run                                     # 启动 HTTP 服务，默认 127.0.0.1:8080
+export GUYU_API_KEY="$(openssl rand -hex 16)"   # 可选：默认 guyu，建议正式使用前在设置页修改
+cargo run                                     # 启动 HTTP 服务，默认 127.0.0.1:5266
 ```
 
 另开终端，CLI 与 curl 都是 server 的客户端：
@@ -87,17 +87,17 @@ cargo run                                     # 启动 HTTP 服务，默认 127.
 ```sh
 cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto   # 提交任务并跟踪到终态
 
-curl -s http://127.0.0.1:8080/healthz          # {"status":"ok"}
+curl -s http://127.0.0.1:5266/healthz          # {"status":"ok"}
 
-curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
-  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+curl -s -X POST http://127.0.0.1:5266/api/v1/tasks \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
 ```
 
 插件以 `wasm32-unknown-unknown` 编译后由 `wasm-tools component new` 打成组件，**不要**换成 `cargo-component`：它带的 WASI 适配器会让 wasmtime 实例化报 `get-environment has the wrong type`。
 
-配置复制 `.env.example` 为 `.env`，填 PanSou / 夸克 Cookie / OpenList / Jellyfin 凭据与 `GUYU_API_TOKEN`。**`.env` 永不进 git。**
+配置默认即可跑起来：监听 `127.0.0.1:5266`、API Key 为 `guyu`，`.env` 不是必需的。业务凭据（PanSou / 夸克 Cookie / OpenList / Jellyfin / TMDb / AI 等）打开浏览器访问 `/settings`，输 API Key 登录后按分组填写，**保存即生效**（写入 `state/guyu.db`，修改 API Key 后需用新 Key 重新登录）。路径与端口仍走 `.env` 或环境变量（模板见 `.env.example`）。**`.env` 永不进 git。**
 
 插件在 `manifest.yaml` 里声明 `env_keys`，宿主只注入声明过的变量；HTTP 出站只放行 `http_allowlist` 里的域名。
 
@@ -105,19 +105,21 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
 
 | 变量 | 用途 |
 | --- | --- |
-| `MEDIA_ROOT` / `STATE_DIR` / `STAGING_DIR` / `EXTENSIONS_DIR` | 媒体库、SQLite 状态、下载暂存、插件安装目录 |
-| `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | search-pansou 与 validator-pansou |
-| `QUARK_COOKIE` / `QUARK_STAGE_FID` | transfer-quark 的凭证与中转目录 |
-| `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | downloader-openlist |
-| `TMDB_API_KEY` | metadata-tmdb（补全缺集必需；可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`） |
-| `GUYU_COMPLETE_LIMIT` | 一次补全任务最多补几集，默认 10 |
-| `PUBLISH_OPENLIST_ROOT` | publisher-openlist（可选，宿主与媒体库不在同一台机器时填） |
-| `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin |
-| `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:8080`，可选 |
-| `GUYU_API_TOKEN` | `/api/v1/*` 的 Bearer token，`serve` 必填 |
-| `GUYU_WEBHOOK_URL` / `GUYU_WEBHOOK_SECRET` | 事件 Webhook 目标与签名密钥，可选，必须成对 |
-| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | decider-ai（可选，不填只注册不启用） |
-| `ANIME_TITLES` | 逗号分隔片名，建任务时自动归为 `anime` |
+| `MEDIA_ROOT` / `STATE_DIR` / `STAGING_DIR` / `EXTENSIONS_DIR` | 媒体库、SQLite 状态、下载暂存、插件安装目录（只走环境变量） |
+| `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | search-pansou 与 validator-pansou（可在设置页填） |
+| `QUARK_COOKIE` / `QUARK_STAGE_FID` | transfer-quark 的凭证与中转目录（可在设置页填） |
+| `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | downloader-openlist（可在设置页填） |
+| `TMDB_API_KEY` | metadata-tmdb（补全缺集必需；可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`；可在设置页填） |
+| `GUYU_COMPLETE_LIMIT` | 一次补全任务最多补几集，默认 10（可在设置页填） |
+| `PUBLISH_OPENLIST_ROOT` | publisher-openlist（可选，宿主与媒体库不在同一台机器时填；可在设置页填） |
+| `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin（可在设置页填） |
+| `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:5266`，可选（只走环境变量） |
+| `GUYU_API_KEY` | `/api/v1/*` 与设置页的 Bearer Key，默认 `guyu`，可在设置页修改 |
+| `GUYU_WEBHOOK_URL` / `GUYU_WEBHOOK_SECRET` | 事件 Webhook 目标与签名密钥，可选，必须成对（可在设置页填） |
+| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | decider-ai（可选，不填只注册不启用；可在设置页填） |
+| `ANIME_TITLES` | 逗号分隔片名，建任务时自动归为 `anime`（可在设置页填） |
+
+优先级：真实环境变量 > 设置页保存值 > `.env` > 默认值。设置页见 `/settings`（先输 API Key 登录）。
 
 ### 任务管线
 
@@ -133,6 +135,8 @@ Queued → Searching → Validating → Deciding → Transferring
 
 宿主不再内置 Telegram。机器人、前端等都是外部进程：用 HTTP 创建任务，用 WebSocket / SSE / Webhook 收事件，出网与代理由接入方自己负责。宿主只需暴露 `GUYU_LISTEN_ADDR`，**不要直接对公网**。
 
+现成的 Telegram 机器人是 [`crates/telegram-bot/`](crates/telegram-bot/README.md)：`/xz 凡人修仙传 1-5` 一次下载一个区间，候选点选、取消、重试都用按钮，`cargo run -p telegram-bot` 即可启动。
+
 ## 部署
 
 目标是 `xuwe-250`（Ubuntu，48C/62G，媒体盘 `/data`）。Jellyfin、PanSou、OpenList 三件套已在跑，Compose 副本在 [`deploy/xuwe-250/`](deploy/xuwe-250/README.md)；引擎本体待 M4 落地。
@@ -143,7 +147,7 @@ Queued → Searching → Validating → Deciding → Transferring
 | --- | --- | --- |
 | M0 | 仓库重组、workspace 骨架、WIT 定稿、默认插件、宿主骨架 | ✅ 2026-12-07 |
 | M1 | 本地全链路 e2e（真实凭据） | 进行中 |
-| M2 | HTTP/WS 事件边界 + 外部 Telegram bot 示例 | 进行中 |
+| M2 | HTTP/WS 事件边界 + 官方 Telegram bot crate | 进行中 |
 | M3 | 追更订阅、缺集检测、断点恢复、失效换链 | 待开始 |
 | M4 | xuwe-250 部署 | 待开始 |
 | M5 | 文档收尾、旧代码清理 | 待开始 |

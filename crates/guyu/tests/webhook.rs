@@ -93,10 +93,10 @@ async fn pushes_stage_changes_and_terminal_but_not_progress() {
     spawn_dispatcher(
         &h.bus,
         h.engine.state.clone(),
-        Some(WebhookTarget {
+        Arc::new(tokio::sync::RwLock::new(Some(WebhookTarget {
             url,
             secret: SECRET.into(),
-        }),
+        }))),
         fast_options(),
     )
     .expect("启动分发器");
@@ -138,10 +138,10 @@ async fn retries_with_backoff_then_succeeds() {
     spawn_dispatcher(
         &h.bus,
         h.engine.state.clone(),
-        Some(WebhookTarget {
+        Arc::new(tokio::sync::RwLock::new(Some(WebhookTarget {
             url,
             secret: SECRET.into(),
-        }),
+        }))),
         fast_options(),
     )
     .expect("启动分发器");
@@ -163,10 +163,10 @@ async fn gives_up_after_three_retries_without_affecting_others() {
     spawn_dispatcher(
         &h.bus,
         h.engine.state.clone(),
-        Some(WebhookTarget {
+        Arc::new(tokio::sync::RwLock::new(Some(WebhookTarget {
             url,
             secret: SECRET.into(),
-        }),
+        }))),
         fast_options(),
     )
     .expect("启动分发器");
@@ -186,7 +186,13 @@ async fn registered_webhooks_receive_events_with_their_own_secret() {
     let h = harness_with(Default::default(), None);
     let (url, received) = receiver(0).await;
     h.engine.state.webhook_add(&url, SECRET).expect("注册");
-    spawn_dispatcher(&h.bus, h.engine.state.clone(), None, fast_options()).expect("启动分发器");
+    spawn_dispatcher(
+        &h.bus,
+        h.engine.state.clone(),
+        Arc::new(tokio::sync::RwLock::new(None)),
+        fast_options(),
+    )
+    .expect("启动分发器");
     seed_task(&h, "占位", TaskStage::Queued);
 
     h.bus.publish(event(TaskStage::Done, 100));

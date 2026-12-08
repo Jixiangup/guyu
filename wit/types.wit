@@ -42,6 +42,8 @@ interface types {
     share-url: option<string>,
     /// 决策参数 JSON
     decision-params: option<string>,
+    /// 强制重新下载并替换媒体库里已有的集
+    force: bool,
   }
 
   /// 任务阶段

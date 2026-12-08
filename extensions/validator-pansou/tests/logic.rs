@@ -245,3 +245,79 @@ fn episode_files_returns_only_matching_videos() {
     );
     assert!(episode_files(&items, 201).is_empty());
 }
+
+#[test]
+fn episode_files_matches_zip_archives_too() {
+    // 夸克分享常把单集压成 zip：同样要按集号命中，交给宿主解压入库
+    let items = vec![
+        item("Renegade.Immortal.S01E169.2160p.PanWEB.zip", false),
+        item("Renegade.Immortal.S01E170.2160p.PanWEB.mkv", false),
+    ];
+    assert_eq!(
+        episode_files(&items, 169),
+        vec!["Renegade.Immortal.S01E169.2160p.PanWEB.zip".to_string()]
+    );
+}
+
+#[test]
+fn local_filter_drops_non_quark_and_wrong_episode_candidates() {
+    use guyu_validator_pansou::local_episode_filter;
+
+    let quark_201 = candidate(
+        "c1",
+        "凡人修仙传",
+        "https://pan.quark.cn/s/aaa",
+        None,
+        &["凡人修仙传.S01E201.mkv"],
+        "{}",
+    );
+    let quark_200 = candidate(
+        "c2",
+        "凡人修仙传",
+        "https://pan.quark.cn/s/bbb",
+        None,
+        &["凡人修仙传.S01E200.mkv"],
+        "{}",
+    );
+    let non_quark = candidate(
+        "c3",
+        "凡人修仙传(115网盘)",
+        "https://115cdn.com/s/abc",
+        None,
+        &[],
+        "{}",
+    );
+    let full_pack = candidate(
+        "c4",
+        "凡人修仙传 全集合集",
+        "https://pan.quark.cn/s/ddd",
+        None,
+        &[],
+        r#"{"full":true}"#,
+    );
+    let title_episode = candidate(
+        "c5",
+        "凡人修仙传 第201集",
+        "https://pan.quark.cn/s/eee",
+        None,
+        &[],
+        "{}",
+    );
+
+    let kept = local_episode_filter(
+        vec![
+            quark_201.clone(),
+            quark_200.clone(),
+            non_quark.clone(),
+            full_pack.clone(),
+            title_episode.clone(),
+        ],
+        201,
+    );
+    let ids: Vec<String> = kept.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(
+        ids,
+        vec!["c1", "c4", "c5"],
+        "保留含 201 集与无法判断的全集包；剔除 200 集与非夸克候选"
+    );
+}

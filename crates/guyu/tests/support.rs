@@ -36,10 +36,15 @@ pub fn harness_with(options: BusOptions, rate_limit: Option<(u32, Duration)>) ->
 }
 
 pub fn harness_from_config(
-    config: Config,
+    mut config: Config,
     options: BusOptions,
     rate_limit: Option<(u32, Duration)>,
 ) -> Harness {
+    // 鉴权从引擎的生效配置读 Key：测试装配统一注入 TOKEN，让 Bearer 断言继续成立。
+    config.api_key = Some(TOKEN.to_string());
+    config
+        .envs
+        .insert("GUYU_API_KEY".to_string(), TOKEN.to_string());
     let state = Arc::new(State::open_in_memory().expect("内存状态库应能打开"));
     let engine = Arc::new(Engine::new(
         config,
@@ -52,7 +57,11 @@ pub fn harness_from_config(
         Arc::new(move |event| bus.publish(event))
     });
 
-    let mut app_state = AppState::new(engine.clone(), bus.clone(), TOKEN);
+    let mut app_state = AppState::new(
+        engine.clone(),
+        bus.clone(),
+        Arc::new(tokio::sync::RwLock::new(None)),
+    );
     if let Some((limit, window)) = rate_limit {
         app_state = app_state.with_rate_limit(limit, window);
     }
@@ -144,6 +153,7 @@ pub fn task_request(title: &str) -> TaskRequest {
         decision_strategy: None,
         share_url: None,
         decision_params: None,
+        force: false,
     }
 }
 

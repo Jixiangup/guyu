@@ -49,11 +49,11 @@ sqlite3 state/guyu.db \
 
 `stage` 是当前/最后停留的阶段，`error` 是失败原因。查完就退出，别顺手 `delete`——断点恢复（M3）要用这张表。
 
-server 在跑的时候也可以直接问 HTTP 接口，字段和上面一致（需要 `GUYU_API_TOKEN`）：
+server 在跑的时候也可以直接问 HTTP 接口，字段和上面一致（需要 `GUYU_API_KEY`）：
 
 ```sh
-curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
-  "http://127.0.0.1:8080/api/v1/tasks?stage=failed&limit=5"
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
+  "http://127.0.0.1:5266/api/v1/tasks?stage=failed&limit=5"
 ```
 
 ## 常见问题
@@ -68,7 +68,7 @@ curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
 
 ### 转存一直失败
 
-九成是 `QUARK_COOKIE` 过期。重新登录夸克网页版取 Cookie，换到 `.env` 里，重跑。Cookie 是短命的凭据，不要指望它长期有效。
+九成是 `QUARK_COOKIE` 过期。重新登录夸克网页版取 Cookie，在设置页 `/settings`（或 `.env`）里换掉，重启 server 后重跑。Cookie 是短命的凭据，不要指望它长期有效。
 
 ### 下载的文件大小对不上
 
@@ -85,28 +85,29 @@ curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
 
 ### HTTP 接入：请求返回 401
 
-缺少 `Authorization` 头、token 不对，都会得到 `unauthorized`。
+缺少 `Authorization` 头、Key 不对，都会得到 `unauthorized`。
 
-1. 请求头写成 `Authorization: Bearer <token>`，不是 `Token xxx`，也不能放进 query 参数；
-2. 客户端的 token 和启动 server 时的 `GUYU_API_TOKEN` 完全一致，注意首尾空格和换行；
-3. 修改 `GUYU_API_TOKEN` 后要重启 server，旧进程仍在用旧值；
-4. 经过反向代理时，确认代理确实把 `Authorization` 头转发过来了。
+1. 请求头写成 `Authorization: Bearer <key>`，不是 `Key xxx`，也不能放进 query 参数；
+2. 客户端的 Key 和 server 的生效 Key 完全一致（环境变量、设置页保存值或默认 `guyu`），注意首尾空格和换行；
+3. 在设置页修改 `GUYU_API_KEY` 后要重启 server，旧进程仍在用旧值；
+4. 浏览器场景（设置页）用登录后的会话 Cookie，不经 `Authorization` 头；
+5. 经过反向代理时，确认代理确实把 `Authorization` 头转发过来了。
 
 `GET /healthz` 不需要认证，可以用它先确认服务本身是通的：
 
 ```sh
-curl -i http://127.0.0.1:8080/healthz
+curl -i http://127.0.0.1:5266/healthz
 ```
 
 ### server 启动就退出
 
 server 会在启动时校验配置，下面几种情况会直接拒绝启动，错误信息里有具体原因：
 
-- 没有配置 `GUYU_API_TOKEN`；
 - `GUYU_WEBHOOK_URL` 和 `GUYU_WEBHOOK_SECRET` 只配了其中一个，二者必须成对；
+- `GUYU_COMPLETE_LIMIT` 越界（环境变量或设置页保存值同样校验）；
 - `GUYU_LISTEN_ADDR` 格式不对，或端口已被占用。
 
-`guyu doctor` 会在 `listen addr`、`api token` 两行提示当前配置，先跑它。
+`guyu doctor` 会在 `listen addr`、`api key` 两行提示当前配置，先跑它。
 
 ### 连不上 WebSocket 或 SSE
 

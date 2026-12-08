@@ -23,6 +23,16 @@ impl MediaKind {
             MediaKind::Anime => "anime",
         }
     }
+
+    /// 与 [`MediaKind::as_str`] 互逆；未知字符串返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "tv" => Some(MediaKind::Tv),
+            "movie" => Some(MediaKind::Movie),
+            "anime" => Some(MediaKind::Anime),
+            _ => None,
+        }
+    }
 }
 
 /// 任务阶段（管线状态机）
@@ -131,6 +141,9 @@ pub struct TaskRequest {
     pub share_url: Option<String>,
     /// 决策参数 JSON
     pub decision_params: Option<String>,
+    /// 强制重新下载并替换媒体库里已有的集；默认 false（已存在的集直接跳过）
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// 任务状态快照

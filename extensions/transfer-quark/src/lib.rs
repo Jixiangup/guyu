@@ -110,9 +110,10 @@ pub fn is_video(name: &str) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    // zip 是单集压缩包：宿主整理阶段会解压出视频再入库
     matches!(
         ext.as_str(),
-        "mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm"
+        "mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm" | "zip"
     )
 }
 
@@ -172,7 +173,13 @@ fn http_json(method: &str, url: &str, cookie: &str, body: Option<Value>) -> Resu
     };
     let resp = http::fetch(&req).map_err(|e| format!("HTTP 请求失败:{e:?}"))?;
     if resp.status != 200 {
-        return Err(format!("夸克接口 HTTP {}:{}", resp.status, url));
+        // 401/403 基本都是登录态失效：分享接口本身匿名可用，带过期 Cookie 才会被风控拒绝。
+        let hint = if resp.status == 401 || resp.status == 403 {
+            "（Cookie 可能已过期，请重新登录 pan.quark.cn 更新 QUARK_COOKIE）"
+        } else {
+            ""
+        };
+        return Err(format!("夸克接口 HTTP {}{hint}:{}", resp.status, url));
     }
     let v: Value =
         serde_json::from_slice(&resp.body).map_err(|e| format!("夸克响应解析失败:{e}"))?;

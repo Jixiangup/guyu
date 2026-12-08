@@ -129,6 +129,7 @@ macro_rules! define_conversions {
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
                     decision_params: v.decision_params,
+                    force: v.force,
                 }
             }
         }
@@ -141,6 +142,7 @@ macro_rules! define_conversions {
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
                     decision_params: v.decision_params,
+                    force: v.force,
                 }
             }
         }

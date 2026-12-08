@@ -81,6 +81,42 @@ pub fn video_extension(name: &str) -> Option<String> {
     .then_some(ext)
 }
 
+/// 是否是可以本地解压的压缩包（当前只支持 zip；rar/7z 需要外部工具，暂不支持）。
+pub fn is_archive(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+/// 从 zip 压缩包中解出第一个视频文件到 `dest_dir`，返回解压后的路径。
+///
+/// 夸克分享常把单集压成 zip；解压后由 [`install`] 按视频真实扩展名归档。
+/// 压缩包内的条目只用文件名落到 `dest_dir`，路径穿越防护由 `file_name` 保证。
+pub fn extract_archive_video(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    let file = fs::File::open(archive).context("无法打开压缩包")?;
+    let mut zip = zip::ZipArchive::new(file).context("无法解析 zip 压缩包")?;
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).context("读取压缩包条目失败")?;
+        let name = entry
+            .name()
+            .map_err(|error| anyhow!("读取压缩包条目名失败:{error}"))?
+            .to_string();
+        if entry.is_dir() || video_extension(&name).is_none() {
+            continue;
+        }
+        let file_name = Path::new(&name)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .ok_or_else(|| anyhow!("压缩包内文件名无效:{name}"))?;
+        let target = dest_dir.join(file_name);
+        let mut out = fs::File::create(&target).context("创建解压文件失败")?;
+        std::io::copy(&mut entry, &mut out).context("解压视频失败")?;
+        return Ok(target);
+    }
+    bail!("压缩包内没有视频文件")
+}
+
 /// 从文件名解析累计集号（无法识别返回 None）
 pub fn episode_number(name: &str) -> Option<u16> {
     let stem = Path::new(name).file_stem()?.to_str()?;
@@ -227,10 +263,15 @@ pub fn install(
     source: &Path,
     extension: &str,
     size: u64,
+    replace: bool,
 ) -> Result<PathBuf> {
     check_download(source, size)?;
     if let Some(path) = local_episodes(root, title)?.remove(&episode) {
-        return Ok(path);
+        if !replace {
+            return Ok(path);
+        }
+        // 强制替换：先移除媒体库里已有的集文件，再归档新文件。
+        fs::remove_file(&path).context("无法移除已有剧集文件")?;
     }
     let directory = season_dir(root, title);
     fs::create_dir_all(&directory).context("无法创建剧集目录")?;
@@ -294,11 +335,32 @@ mod tests {
         fs::write(folder.join("凡人修仙传 S01E202.mkv"), b"old")?;
         let temp = root.join("stage.mp4");
         fs::write(&temp, b"new")?;
-        assert!(install(root, "凡人修仙传", 201, &temp, "mp4", 4).is_err());
-        let imported = install(root, "凡人修仙传", 201, &temp, "mp4", 3)?;
+        assert!(install(root, "凡人修仙传", 201, &temp, "mp4", 4, false).is_err());
+        let imported = install(root, "凡人修仙传", 201, &temp, "mp4", 3, false)?;
         assert_eq!(fs::read(imported)?, b"new");
-        let existing = install(root, "凡人修仙传", 202, &temp, "mp4", 3)?;
+        let existing = install(root, "凡人修仙传", 202, &temp, "mp4", 3, false)?;
         assert_eq!(fs::read(existing)?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn force_replace_overwrites_existing_episode() -> Result<()> {
+        let tree = tempfile::tempdir()?;
+        let root = tree.path();
+        let folder = season_dir(root, "凡人修仙传");
+        fs::create_dir_all(&folder)?;
+        let old = folder.join("凡人修仙传 S01E201.mkv");
+        fs::write(&old, b"old")?;
+        let temp = root.join("stage.mkv");
+        fs::write(&temp, b"new")?;
+
+        // 默认：保留旧文件
+        let kept = install(root, "凡人修仙传", 201, &temp, "mkv", 3, false)?;
+        assert_eq!(fs::read(kept)?, b"old");
+
+        // 强制替换：换成新文件
+        let replaced = install(root, "凡人修仙传", 201, &temp, "mkv", 3, true)?;
+        assert_eq!(fs::read(replaced)?, b"new");
         Ok(())
     }
 }

@@ -2,7 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     time::Duration,
 };
 
@@ -36,10 +36,35 @@ pub fn is_completion(req: &TaskRequest) -> bool {
     req.episode.is_none() && req.kind != MediaKind::Movie
 }
 
+/// 下载进度消息，例如 `下载 1.93/2.37 GiB · 18.6 MB/s`；总量未知时只显示已下字节。
+fn download_progress_message(bytes: u64, total: u64, speed: f64) -> String {
+    fn size(n: u64) -> String {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const MIB: f64 = 1024.0 * 1024.0;
+        if n as f64 >= GIB {
+            format!("{:.2} GiB", n as f64 / GIB)
+        } else {
+            format!("{:.1} MiB", n as f64 / MIB)
+        }
+    }
+    let speed_text = if speed >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", speed / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB/s", speed / 1024.0)
+    };
+    if total > 0 {
+        format!("下载 {}/{} · {speed_text}", size(bytes), size(total))
+    } else {
+        format!("下载 {} · {speed_text}", size(bytes))
+    }
+}
+
 type EventSink = Arc<dyn Fn(TaskEvent) + Send + Sync>;
 
 pub struct Engine {
-    pub config: Config,
+    /// 生效配置。设置页保存后由配置接口热更新，读取处按调用时点取当前值；
+    /// 引擎方法在阻塞线程执行，用同步读写锁即可。
+    pub config: RwLock<Config>,
     pub state: Arc<State>,
     pub registry: Arc<ExtensionRegistry>,
     pub handle: Arc<EngineHandle>,
@@ -54,12 +79,17 @@ impl Engine {
     pub fn new(config: Config, state: Arc<State>, registry: Arc<ExtensionRegistry>) -> Self {
         let handle = Arc::new(EngineHandle::new());
         Self {
-            config,
+            config: RwLock::new(config),
             state,
             registry,
             handle,
             event_sink: Mutex::new(None),
         }
+    }
+
+    /// 取当前生效配置的读锁。
+    fn config(&self) -> RwLockReadGuard<'_, Config> {
+        self.config.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// serve 模式把任务事件接到事件总线。sink 在 worker 的阻塞线程里同步调用，不能阻塞。
@@ -309,7 +339,7 @@ impl Engine {
             let transfer = self.registry.require(ExtensionKind::Transfer, None)?;
             // dest = 夸克中转根目录 fid（空 = 扩展在网盘根下自动创建 guyu-staging）
             let dest = self
-                .config
+                .config()
                 .envs
                 .get("QUARK_STAGE_FID")
                 .cloned()
@@ -351,15 +381,56 @@ impl Engine {
 
             // 5. Downloading
             let downloader = self.registry.require(ExtensionKind::Downloader, None)?;
-            let dparams = self.config.extension_config(&downloader.manifest);
-            std::fs::create_dir_all(&self.config.staging_dir).with_context(|| {
+            let dparams = self.config().extension_config(&downloader.manifest);
+            std::fs::create_dir_all(&self.config().staging_dir).with_context(|| {
                 format!(
                     "无法创建下载暂存目录 {}（STAGING_DIR）",
-                    self.config.staging_dir.display()
+                    self.config().staging_dir.display()
                 )
             })?;
-            let staging = self.config.staging_dir.to_string_lossy().into_owned();
-            let downloaded = downloader.call_download(files, &staging, &dparams)?;
+            let staging = self.config().staging_dir.to_string_lossy().into_owned();
+            // 下载进度回调：宿主流式下载时周期上报，把字节进度写入任务记录并广播事件。
+            let progress_state = self.state.clone();
+            let progress_sink = self
+                .event_sink
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let progress_id = id.to_string();
+            let download_progress = move |bytes: u64, total: u64, speed: f64| {
+                // 下载阶段占据 60–79 的进度带；总量未知时停留在 60。
+                let percent = if total > 0 {
+                    (60.0 + 19.0 * (bytes as f64 / total as f64))
+                        .round()
+                        .clamp(60.0, 79.0) as u8
+                } else {
+                    60
+                };
+                let message = download_progress_message(bytes, total, speed);
+                if let Err(error) = progress_state.update_task(
+                    &progress_id,
+                    TaskStage::Downloading,
+                    percent,
+                    Some(&message),
+                    None,
+                    None,
+                    None,
+                ) {
+                    warn!("任务 {progress_id} 下载进度写入失败:{error:#}");
+                    return;
+                }
+                if let Some(sink) = &progress_sink
+                    && let Ok(Some(record)) = progress_state.get_task(&progress_id)
+                {
+                    sink(event_of(&record, now_ms()));
+                }
+            };
+            let downloaded = downloader.call_download(
+                files,
+                &staging,
+                &dparams,
+                Some(Box::new(download_progress)),
+            )?;
             if downloaded.is_empty() {
                 let msg = "下载结果为空";
                 self.mark_failed(id, msg)?;
@@ -399,7 +470,7 @@ impl Engine {
                     None,
                 )?;
                 for publisher in publishers {
-                    let pparams = self.config.extension_config(&publisher.manifest);
+                    let pparams = self.config().extension_config(&publisher.manifest);
                     info!(
                         "任务 {id} 由 {} 发布 {} 个文件",
                         publisher.manifest.name,
@@ -424,12 +495,12 @@ impl Engine {
 
             // 7. Notifying
             let notifier = self.registry.require(ExtensionKind::Notifier, None)?;
-            let nparams = self.config.extension_config(&notifier.manifest);
+            let nparams = self.config().extension_config(&notifier.manifest);
             let lib = self.library_dir(&req);
             notifier.call_notify_scan(&lib, &nparams)?;
             let first = installed
                 .first()
-                .and_then(|path| path.strip_prefix(&self.config.media_root).ok())
+                .and_then(|path| path.strip_prefix(&self.config().media_root).ok())
                 .map(|relative| {
                     relative
                         .components()
@@ -440,7 +511,7 @@ impl Engine {
                 .ok_or_else(|| {
                     anyhow!(
                         "入库路径不在 MEDIA_ROOT {} 之下",
-                        self.config.media_root.display()
+                        self.config().media_root.display()
                     )
                 })?;
             let indexed = self.wait_indexed(notifier, &first, &nparams)?;
@@ -468,12 +539,12 @@ impl Engine {
             .zip(installed)
             .map(|(file, target)| {
                 let relative = target
-                    .strip_prefix(&self.config.media_root)
+                    .strip_prefix(&self.config().media_root)
                     .with_context(|| {
                         format!(
                             "入库路径 {} 不在 MEDIA_ROOT {} 之下",
                             target.display(),
-                            self.config.media_root.display()
+                            self.config().media_root.display()
                         )
                     })?;
                 Ok(PublishedFile {
@@ -512,7 +583,7 @@ impl Engine {
                 bail!(msg);
             }
         };
-        let have = local_episodes(&self.config.media_root, &req.title)?;
+        let have = local_episodes(&self.config().media_root, &req.title)?;
         let missing = missing_episodes(&info.aired, &have);
         info!(
             "任务 {id} 补全《{}》:已播出 {} 集，最新第 {} 集，缺 {} 集",
@@ -534,7 +605,7 @@ impl Engine {
         let batch: Vec<u32> = missing
             .iter()
             .copied()
-            .take(self.config.complete_limit)
+            .take(self.config().complete_limit)
             .collect();
         let mut succeeded = 0usize;
         let mut failed: Vec<u32> = Vec::new();
@@ -562,7 +633,7 @@ impl Engine {
             }
         }
 
-        let have = local_episodes(&self.config.media_root, &req.title)?;
+        let have = local_episodes(&self.config().media_root, &req.title)?;
         let remaining = missing_episodes(&info.aired, &have);
         let mut msg = if remaining.is_empty() {
             format!(
@@ -582,7 +653,7 @@ impl Engine {
         if missing.len() > batch.len() {
             msg.push_str(&format!(
                 "；本次最多处理 {} 集（GUYU_COMPLETE_LIMIT），可再提交一次继续补",
-                self.config.complete_limit
+                self.config().complete_limit
             ));
         }
         self.update(id, TaskStage::Done, 100, Some(&msg), None, None, None)?;
@@ -672,10 +743,10 @@ impl Engine {
 
     /// 下载文件 → 媒体库（大小核对 + 命名对齐）
     fn organize(&self, req: &TaskRequest, downloaded: &[DownloadedFile]) -> Result<Vec<PathBuf>> {
-        let root = &self.config.media_root;
+        let root = &self.config().media_root;
         let mut out = Vec::new();
         for df in downloaded {
-            let src = self.config.staging_dir.join(&df.path);
+            let src = self.config().staging_dir.join(&df.path);
             let name = PathBuf::from(&df.path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -703,9 +774,30 @@ impl Engine {
                         .map(|e| e as u16)
                         .or_else(|| episode_number(&name))
                         .ok_or_else(|| anyhow!("无法识别集号:{name}"))?;
-                    let ext = video_extension(&name).unwrap_or_else(|| "mkv".into());
-                    let target = install(root, &req.title, ep, &src, &ext, df.size)?;
-                    out.push(target);
+                    // zip 压缩包：先解出视频再归档；裸视频走原路径。
+                    if is_archive(&name) {
+                        let unzip_dir = self.config().staging_dir.join(".unzip");
+                        std::fs::create_dir_all(&unzip_dir).context("无法创建解压目录")?;
+                        let video = extract_archive_video(&src, &unzip_dir)?;
+                        let video_name = video
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let ext = video_extension(&video_name).unwrap_or_else(|| "mkv".into());
+                        let video_size = std::fs::metadata(&video)
+                            .map(|meta| meta.len())
+                            .unwrap_or(0);
+                        let target =
+                            install(root, &req.title, ep, &video, &ext, video_size, req.force)?;
+                        if let Err(error) = std::fs::remove_file(&video) {
+                            debug!("清理解压临时文件失败:{error}");
+                        }
+                        out.push(target);
+                    } else {
+                        let ext = video_extension(&name).unwrap_or_else(|| "mkv".into());
+                        let target = install(root, &req.title, ep, &src, &ext, df.size, req.force)?;
+                        out.push(target);
+                    }
                 }
             }
         }

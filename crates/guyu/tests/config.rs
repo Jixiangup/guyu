@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use guyu_host::Config;
+use guyu_host::{Config, DEFAULT_API_KEY, DEFAULT_LISTEN_ADDR};
 
 fn envs(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
@@ -9,22 +9,30 @@ fn envs(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
+fn stored(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    envs(pairs)
+}
+
 #[test]
-fn defaults_bind_loopback_and_have_no_credentials() {
+fn defaults_bind_loopback_with_default_api_key() {
     let config = Config::from_envs(envs(&[])).expect("默认配置应有效");
 
-    assert_eq!(config.listen_addr.to_string(), "127.0.0.1:8080");
-    assert!(config.api_token.is_none());
+    assert_eq!(config.listen_addr.to_string(), DEFAULT_LISTEN_ADDR);
+    assert_eq!(config.listen_addr.to_string(), "127.0.0.1:5266");
+    assert!(config.api_key.is_none());
+    assert_eq!(config.effective_api_key(), DEFAULT_API_KEY);
+    assert!(config.is_loopback());
     assert!(config.webhook_url.is_none() && config.webhook_secret.is_none());
 }
 
 #[test]
 fn empty_values_count_as_unset() {
-    let config = Config::from_envs(envs(&[("GUYU_LISTEN_ADDR", ""), ("GUYU_API_TOKEN", "")]))
+    let config = Config::from_envs(envs(&[("GUYU_LISTEN_ADDR", ""), ("GUYU_API_KEY", "")]))
         .expect("空字符串应按未设置处理");
 
-    assert_eq!(config.listen_addr.to_string(), "127.0.0.1:8080");
-    assert!(config.api_token.is_none());
+    assert_eq!(config.listen_addr.to_string(), DEFAULT_LISTEN_ADDR);
+    assert!(config.api_key.is_none());
+    assert_eq!(config.effective_api_key(), DEFAULT_API_KEY);
 }
 
 #[test]
@@ -40,13 +48,86 @@ fn listen_addr_is_read_and_validated() {
 }
 
 #[test]
-fn serve_refuses_to_start_without_api_token() {
-    let config = Config::from_envs(envs(&[])).expect("默认配置应有效");
-    let error = config.require_api_token().expect_err("缺令牌必须报错");
-    assert!(format!("{error:#}").contains("GUYU_API_TOKEN"));
+fn api_key_reads_env_and_falls_back_to_default() {
+    let config =
+        Config::from_envs(envs(&[("GUYU_API_KEY", "secret-key-1234567890")])).expect("有效");
+    assert_eq!(config.effective_api_key(), "secret-key-1234567890");
 
-    let config = Config::from_envs(envs(&[("GUYU_API_TOKEN", "secret-token")])).expect("有效");
-    assert_eq!(config.require_api_token().ok(), Some("secret-token"));
+    let config = Config::from_envs(envs(&[])).expect("有效");
+    assert_eq!(config.effective_api_key(), DEFAULT_API_KEY);
+}
+
+#[test]
+fn stored_config_overrides_dotenv_but_not_real_env() {
+    // envs 模拟「.env 加载后的变量」（真实环境变量不会被 dotenv 覆盖，所以这里的
+    // GUYU_API_KEY 已经是真实值），overrides 记录哪些变量加载 .env 前就存在。
+    let mut config = Config::from_envs_with_overrides(
+        envs(&[
+            ("QUARK_COOKIE", "dotenv-cookie"),
+            ("GUYU_API_KEY", "real-env-key"),
+        ]),
+        envs(&[("GUYU_API_KEY", "real-env-key")]),
+    )
+    .expect("有效");
+    config
+        .apply_stored(&stored(&[
+            ("QUARK_COOKIE", "stored-cookie"),
+            ("GUYU_API_KEY", "stored-key"),
+        ]))
+        .expect("合并成功");
+
+    assert_eq!(
+        config.envs.get("QUARK_COOKIE").map(String::as_str),
+        Some("stored-cookie"),
+        "设置页保存值应压过 .env"
+    );
+    assert_eq!(
+        config.envs.get("GUYU_API_KEY").map(String::as_str),
+        Some("real-env-key"),
+        "真实环境变量优先级最高，不被设置页覆盖"
+    );
+    assert_eq!(config.effective_api_key(), "real-env-key");
+}
+
+#[test]
+fn stored_config_empty_value_clears_the_key() {
+    let mut config = Config::from_envs_with_overrides(
+        envs(&[("QUARK_COOKIE", "dotenv-cookie")]),
+        HashMap::new(),
+    )
+    .expect("有效");
+    config
+        .apply_stored(&stored(&[("QUARK_COOKIE", "")]))
+        .expect("合并成功");
+    assert!(
+        !config.envs.contains_key("QUARK_COOKIE"),
+        "空值应回到未配置"
+    );
+}
+
+#[test]
+fn stored_config_invalid_values_fail_at_startup() {
+    let mut config = Config::from_envs(envs(&[])).expect("有效");
+    let error = config
+        .apply_stored(&stored(&[("GUYU_COMPLETE_LIMIT", "0")]))
+        .expect_err("越界的保存值必须报错");
+    assert!(error.to_string().contains("GUYU_COMPLETE_LIMIT"), "{error}");
+
+    // webhook 成对校验在合并之后由启动流程做（与 serve 一致）。
+    let mut config = Config::from_envs(envs(&[])).expect("有效");
+    config
+        .apply_stored(&stored(&[(
+            "GUYU_WEBHOOK_URL",
+            "https://hooks.example/guyu",
+        )]))
+        .expect("合并本身成功");
+    let error = config
+        .webhook_target()
+        .expect_err("不成对的 webhook 必须报错");
+    assert!(
+        format!("{error:#}").contains("GUYU_WEBHOOK_URL"),
+        "{error:#}"
+    );
 }
 
 #[test]

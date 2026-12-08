@@ -5,6 +5,7 @@ members = [
     "crates/wasm-abi",
     "crates/guyu",
     "crates/cli",
+    "crates/telegram-bot",
     "extensions/search-pansou",
     "extensions/validator-pansou",
     "extensions/decider-user-choice",
@@ -34,7 +35,8 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-axum = { version = "0.8", features = ["ws", "macros"] }
+askama = { version = "0.16", features = ["derive"] }
+axum = { version = "0.8", features = ["ws", "macros", "form"] }
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
 fastrand = "2"
@@ -54,6 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 wasmtime = "51"
 wit-bindgen = "0.64"
+zip = "9"
 
 [profile.release]
 lto = "thin"

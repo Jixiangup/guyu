@@ -1,7 +1,7 @@
 //! WASM 运行时：组件加载、宿主能力（kv/http/log/filesystem）实现、按 kind 调用扩展。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -16,8 +16,18 @@ use crate::config::Config;
 use crate::manifests::load_manifests;
 use crate::state::State;
 
-/// 每次扩展调用的燃料预算（防死循环）
-const FUEL_PER_CALL: u64 = 200_000_000;
+/// 每次扩展调用的燃料预算（防死循环）。
+/// 校验扩展要解析多个夸克分享目录（每个可达数百 KB 的 JSON），
+/// 预算太小会在 serde_json 解析中途耗尽燃料而 trap，所以给足一个数量级。
+const FUEL_PER_CALL: u64 = 1_000_000_000;
+
+/// 扩展单次 HTTP 响应允许读取的最大字节数：超出返回传输错误，
+/// 而不是把超大响应塞进 wasm 内存（既保护内存，也避免解析中途耗尽燃料 trap）。
+const MAX_EXTENSION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// 下载进度回调：已下字节数、总量（未知为 0）、平均速率（字节/秒）。
+/// 由引擎在调用下载扩展前注入，宿主流式下载时周期上报；同线程同步调用，不能阻塞。
+pub type DownloadProgressFn = Box<dyn Fn(u64, u64, f64) + Send + Sync>;
 
 /// 扩展调用时可见的宿主状态（实现各 world 的 Host trait）
 #[derive(Clone)]
@@ -26,9 +36,12 @@ pub struct HostState {
     pub config: Config,
     pub state: Arc<State>,
     pub http: Arc<reqwest::blocking::Client>,
-    pub allowlist: Arc<[String]>,
+    /// HTTP 白名单域名；设置页改了配置里的 URL 后热更新。
+    pub allowlist: Arc<std::sync::RwLock<Arc<[String]>>>,
     /// 扩展可访问的本地暂存目录（文件系统操作被限制在其中）
     pub staging_root: std::path::PathBuf,
+    /// 本次调用的下载进度回调（每个调用共享同一个槽，调用结束即失效）。
+    pub download_progress: Arc<Mutex<Option<DownloadProgressFn>>>,
 }
 
 impl HostState {
@@ -41,6 +54,8 @@ impl HostState {
             return false;
         };
         self.allowlist
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|a| host == a || host.ends_with(&format!(".{a}")))
     }
@@ -84,6 +99,8 @@ macro_rules! impl_host_traits {
                     .map_err(|e| e.to_string())
             }
         }
+
+        // ---------- 扩展出站 HTTP：白名单 + 大小上限 ----------
 
         impl abi::$m::guyu::abi::http::Host for HostState {
             fn fetch(
@@ -131,11 +148,17 @@ macro_rules! impl_host_traits {
                             })
                             .collect();
                         match resp.bytes() {
-                            Ok(body) => Ok(HttpResponse {
-                                status,
-                                headers,
-                                body: body.to_vec(),
-                            }),
+                            Ok(body) if body.len() <= MAX_EXTENSION_RESPONSE_BYTES => {
+                                Ok(HttpResponse {
+                                    status,
+                                    headers,
+                                    body: body.to_vec(),
+                                })
+                            }
+                            Ok(_) => Err(HttpError::Transport(format!(
+                                "响应超过 {} MiB 上限",
+                                MAX_EXTENSION_RESPONSE_BYTES / (1024 * 1024)
+                            ))),
                             Err(e) => Err(HttpError::Transport(e.to_string())),
                         }
                     }
@@ -212,8 +235,40 @@ macro_rules! define_fs_host {
                     return Err(format!("下载失败:HTTP {}", resp.status()));
                 }
                 let mut file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
-                let total = std::io::copy(&mut resp, &mut file).map_err(|e| e.to_string())?;
-                Ok(total)
+                // 分块拷贝并周期上报下载进度（字节数/总量/平均速率），供引擎更新任务进度。
+                let total_len = resp.content_length().unwrap_or(0);
+                let progress = self
+                    .download_progress
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let started = std::time::Instant::now();
+                let mut last_report = std::time::Instant::now();
+                let mut done: u64 = 0;
+                let mut buffer = vec![0u8; 256 * 1024];
+                loop {
+                    let read = std::io::Read::read(&mut resp, &mut buffer)
+                        .map_err(|e| e.to_string())?;
+                    if read == 0 {
+                        break;
+                    }
+                    std::io::Write::write_all(&mut file, &buffer[..read])
+                        .map_err(|e| e.to_string())?;
+                    done += read as u64;
+                    if last_report.elapsed().as_secs_f64() >= 1.0 {
+                        last_report = std::time::Instant::now();
+                        if let Some(callback) = progress.as_ref() {
+                            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                            callback(done, total_len, done as f64 / elapsed);
+                        }
+                    }
+                }
+                // 收尾上报一次完整进度，避免最后不足 1 秒的片段丢失。
+                if let Some(callback) = progress.as_ref() {
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    callback(done, total_len, done as f64 / elapsed);
+                }
+                drop(progress);
+                Ok(done)
             }
 
             fn upload(
@@ -432,8 +487,16 @@ impl LoadedExtension {
         files: Vec<CloudFile>,
         staging: &str,
         params: &str,
+        progress: Option<DownloadProgressFn>,
     ) -> Result<Vec<DownloadedFile>> {
         let mut store = Store::new(&self.engine, self.state.clone());
+        if let Some(callback) = progress {
+            *store
+                .data_mut()
+                .download_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(callback);
+        }
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
         abi::downloader::DownloaderExtension::add_to_linker::<
@@ -565,8 +628,9 @@ impl ExtensionRegistry {
                 config: config.clone(),
                 state: state.clone(),
                 http: http.clone(),
-                allowlist: allowlist.into(),
+                allowlist: Arc::new(std::sync::RwLock::new(allowlist.into())),
                 staging_root: config.staging_dir.clone(),
+                download_progress: Arc::new(Mutex::new(None)),
             };
             let extension =
                 LoadedExtension::load(&loaded.component_path, loaded.manifest, host_state)?;
@@ -580,6 +644,50 @@ impl ExtensionRegistry {
             extensions,
             defaults,
         })
+    }
+
+    /// 设置页保存后热更新：把变更的键重新注入所有已加载扩展的 kv（`config` 与 `env/<KEY>`），
+    /// 并同步白名单域名。扩展每次调用都重新读 kv，因此下一次调用即用上新值，无需重启。
+    pub fn reinject_config(&self, config: &Config, changed: &HashSet<String>) -> Result<()> {
+        for (name, loaded) in &self.extensions {
+            let manifest = &loaded.manifest;
+            if !manifest
+                .config
+                .env_keys
+                .iter()
+                .any(|key| changed.contains(key.as_str()))
+            {
+                continue;
+            }
+
+            loaded.state.state.kv_set(
+                &format!("{name}/config"),
+                &config.extension_config(manifest),
+            )?;
+            for key in &manifest.config.env_keys {
+                let env_key = format!("{name}/env/{key}");
+                match config.envs.get(key) {
+                    Some(value) => loaded.state.state.kv_set(&env_key, value)?,
+                    None => loaded.state.state.kv_delete(&env_key)?,
+                }
+            }
+
+            let mut allowlist: Vec<String> = manifest.config.http_allowlist.clone();
+            for key in &manifest.config.env_keys {
+                if let Some(value) = config.envs.get(key)
+                    && let Ok(parsed) = url::Url::parse(value)
+                    && let Some(host) = parsed.host_str()
+                {
+                    allowlist.push(host.to_string());
+                }
+            }
+            *loaded
+                .state
+                .allowlist
+                .write()
+                .map_err(|_| anyhow!("扩展 {name} 白名单写锁中毒"))? = allowlist.into();
+        }
+        Ok(())
     }
 
     /// 不含任何扩展的注册表，用于只验证 HTTP 层的测试与示例。

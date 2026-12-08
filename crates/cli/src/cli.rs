@@ -1,25 +1,29 @@
 //! guyu CLI —— 宿主的 HTTP 客户端，与 server 进程分开的运维与排查工具。
 //!
 //! 主体是 server：`cargo run -p guyu` 启动 HTTP 服务，接入方一律走 HTTP API。
-//! 这里不启动引擎、也不直接跑流水线：`on-demand` 调 `POST /api/v1/tasks` 提交任务并跟踪到终态，
-//! `doctor` 做本地配置与扩展加载自检。
+//! 这里不启动引擎、也不直接跑流水线：`on-demand` 调 `POST /api/v1/tasks/batch-create`
+//! 提交任务（单集或 `1-5` 这样的区间）并跟踪到终态，`doctor` 做本地配置与扩展加载自检。
 //!
 //! 使用：
 //! ```sh
 //! cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto
+//! cargo run -p guyu-cli -- on-demand "凡人修仙传" 1-5
 //! cargo run -p guyu-cli -- doctor
 //! ```
 
-use std::{net::SocketAddr, thread::sleep, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, thread::sleep, time::Duration};
 
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
-use guyu_core::{MediaKind, TaskStage};
-use guyu_host::Config;
+use guyu_core::{EpisodeSet, MediaKind, TaskStage};
+use guyu_host::{Config, State};
 use serde::Deserialize;
 
 /// 任务查询的轮询间隔。进度由事件驱动，CLI 只是没有长连接时的兜底。
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 列表轮询一次读取的任务数，与 `batch-create` 的单次上限（100 条）一致。
+const LIST_LIMIT: usize = 100;
 
 /// guyu-cli —— 宿主的命令行客户端
 #[derive(Parser)]
@@ -31,12 +35,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 提交一次点播任务并跟踪到终态（需要先启动 server，且令牌一致）
+    /// 提交一次点播任务并跟踪到终态（需要先启动 server，且 Key 一致）
     OnDemand {
         /// 剧名/片名
         title: String,
-        /// 集号（缺省 = 补缺集，需要安装 metadata 插件）
-        episode: Option<u32>,
+        /// 集号或区间，如 203、1-5、1-3,7；缺省 = 补缺集（需要 metadata 插件）
+        episodes: Option<String>,
         /// 决策策略（user-choice / auto / ai；缺省用默认 decider）
         #[arg(long)]
         strategy: Option<String>,
@@ -46,7 +50,10 @@ enum Command {
         /// 媒体类型（tv / movie / anime；缺省由 server 按 ANIME_TITLES 判定）
         #[arg(long)]
         kind: Option<String>,
-        /// server 地址，如 http://191.168.0.250:8080；缺省用 GUYU_LISTEN_ADDR
+        /// 强制重新下载并替换媒体库里已有的集（默认跳过已存在的集）
+        #[arg(long)]
+        force: bool,
+        /// server 地址，如 http://191.168.0.250:5266；缺省用 GUYU_LISTEN_ADDR
         #[arg(long)]
         url: Option<String>,
     },
@@ -65,27 +72,30 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::OnDemand {
             title,
-            episode,
+            episodes,
             strategy,
             link,
             kind,
+            force,
             url,
         } => on_demand(
             &title,
-            episode,
+            episodes.as_deref(),
             strategy.as_deref(),
             link.as_deref(),
             kind.as_deref(),
+            force,
             url.as_deref(),
         ),
         Command::Doctor => guyu_host::doctor(),
     }
 }
 
-/// server 返回的任务视图，只取 CLI 用得到的字段。
-#[derive(Deserialize)]
+/// server 返回的任务视图，只取 CLI 用得到的字段；集号用创建时的区间信息，不读这里。
+#[derive(Debug, Clone, Deserialize)]
 struct TaskView {
     id: String,
+    title: String,
     stage: TaskStage,
     progress: u8,
     #[serde(default)]
@@ -94,22 +104,57 @@ struct TaskView {
     error: Option<String>,
 }
 
-/// 通过 HTTP 提交一次点播任务，然后轮询到终态。
+/// `GET /api/v1/tasks` 的游标分页结构，其余字段用不到。
+#[derive(Deserialize)]
+struct TaskPage {
+    items: Vec<TaskView>,
+}
+
+/// `batch-create` 的单条结果。
+#[derive(Debug, Deserialize)]
+struct BatchItemView {
+    #[serde(default)]
+    id: Option<String>,
+    status: u16,
+    #[serde(default)]
+    error: Option<ErrorObject>,
+}
+
+/// batch-create 的响应体。
+#[derive(Deserialize)]
+struct BatchCreateView {
+    results: Vec<BatchItemView>,
+}
+
+/// 统一错误结构里用得到的字段。
+#[derive(Debug, Deserialize)]
+struct ErrorObject {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// 通过 HTTP 提交一次点播任务（单集或区间），然后跟踪到终态。
 ///
-/// 令牌与监听地址都从 `.env` 读取，与 server 共用同一份配置；跨机器时用 `--url` 指向 server。
+/// API Key 与监听地址都从 `.env`/环境变量/设置页读取，与 server 共用同一份配置；
+/// 跨机器时用 `--url` 指向 server（此时读不到设置页，需要环境变量或默认值）。
 fn on_demand(
     title: &str,
-    episode: Option<u32>,
+    episodes: Option<&str>,
     strategy: Option<&str>,
     link: Option<&str>,
     kind: Option<&str>,
+    force: bool,
     url: Option<&str>,
 ) -> anyhow::Result<()> {
-    let config = Config::load()?;
-    let token = config
-        .api_token
-        .clone()
-        .context("缺少 GUYU_API_TOKEN：CLI 通过 HTTP 调 server，令牌必须与 server 的配置一致")?;
+    let mut config = Config::load()?;
+    // 连本机 server 时，API Key 可能保存在设置页（SQLite）里：合并一次再取生效值。
+    if config.api_key.is_none() && url.is_none() {
+        let state = State::open(&config.state_dir).context("打开本地状态库失败")?;
+        config.apply_stored(&state.config_all()?)?;
+    }
+    let api_key = config.effective_api_key().to_string();
     let base = match url {
         Some(url) => url.trim_end_matches('/').to_string(),
         None => format!("http://{}", client_addr(config.listen_addr)),
@@ -119,79 +164,193 @@ fn on_demand(
         .build()
         .context("初始化 HTTP 客户端失败")?;
 
-    let mut body = serde_json::json!({ "title": title });
-    if let Some(episode) = episode {
-        body["episode"] = episode.into();
-    }
-    if let Some(kind) = kind {
-        body["kind"] = serde_json::to_value(parse_kind(kind)?).context("序列化 kind 失败")?;
-    }
-    if let Some(strategy) = strategy {
-        body["decision_strategy"] = strategy.into();
-    }
-    if let Some(link) = link {
-        body["share_url"] = link.into();
+    let episodes = episodes
+        .map(|raw| EpisodeSet::parse(raw).context("集数区间无效"))
+        .transpose()?;
+    let kind = kind.map(parse_kind).transpose()?;
+
+    let build_item = |episode: Option<u32>| -> anyhow::Result<serde_json::Value> {
+        let mut item = serde_json::json!({ "title": title });
+        if let Some(episode) = episode {
+            item["episode"] = episode.into();
+        }
+        if let Some(kind) = kind {
+            item["kind"] = serde_json::to_value(kind).context("序列化 kind 失败")?;
+        }
+        if let Some(strategy) = strategy {
+            item["decision_strategy"] = strategy.into();
+        }
+        if let Some(link) = link {
+            item["share_url"] = link.into();
+        }
+        if force {
+            item["force"] = true.into();
+        }
+        Ok(item)
+    };
+
+    let mut items = Vec::new();
+    match &episodes {
+        Some(set) => {
+            for episode in set.episodes() {
+                items.push(build_item(Some(*episode))?);
+            }
+        }
+        None => items.push(build_item(None)?),
     }
 
-    let task: TaskView = decode(
+    let created: BatchCreateView = decode(
         &base,
         client
-            .post(format!("{base}/api/v1/tasks"))
-            .bearer_auth(&token)
-            .json(&body)
+            .post(format!("{base}/api/v1/tasks/batch-create"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({ "items": items }))
             .send()
             .with_context(|| format!("连不上 server（{base}）：先用 `cargo run` 启动它"))?,
     )?;
-    println!("任务 {} 已提交：{title}", task.id);
 
-    let mut task = task;
-    print_progress(&task);
-    let mut last = (task.stage, task.progress);
-
-    while !task.stage.is_terminal() {
-        if task.stage == TaskStage::Deciding {
-            println!("任务停在 deciding，等你选候选：用 HTTP 接口确认，或改用 --strategy auto");
-            return Ok(());
-        }
-
-        sleep(POLL_INTERVAL);
-        task = decode(
-            &base,
-            client
-                .get(format!("{base}/api/v1/tasks/{}", task.id))
-                .bearer_auth(&token)
-                .send()
-                .with_context(|| format!("查询任务 {} 失败", task.id))?,
-        )?;
-
-        let current = (task.stage, task.progress);
-        if current != last {
-            print_progress(&task);
-            last = current;
+    // 任务 id 按提交顺序递增，集号升序，两者一一对应。
+    let mut created_ids = Vec::new();
+    for (index, result) in created.results.iter().enumerate() {
+        let episode = episodes
+            .as_ref()
+            .and_then(|set| set.episodes().get(index).copied());
+        match (&result.id, &result.error) {
+            (Some(id), _) => created_ids.push((episode, id.clone())),
+            (None, Some(error)) => {
+                eprintln!("第 {} 项创建失败：{}", index + 1, describe_error(error));
+            }
+            (None, None) => {
+                eprintln!("第 {} 项创建失败：server 返回 {}", index + 1, result.status);
+            }
         }
     }
-
-    match task.stage {
-        TaskStage::Done => {
-            println!(
-                "任务 {} 完成：{}",
-                task.id,
-                task.message.unwrap_or_default()
-            );
-            Ok(())
-        }
-        TaskStage::Failed => Err(anyhow!(
-            "任务 {} 失败：{}",
-            task.id,
-            task.error.unwrap_or_else(|| "未知原因".into())
-        )),
-        other => bail!("任务 {} 结束在 {}", task.id, other.as_str()),
+    if created_ids.is_empty() {
+        bail!("没有任务创建成功");
     }
+
+    let by_id = fetch_page(&base, &client, &api_key)?;
+    let mut tasks = Vec::new();
+    for (episode, id) in created_ids {
+        match by_id.get(&id) {
+            Some(view) => tasks.push((episode, view.clone())),
+            None => eprintln!("任务 {id} 不在任务列表里（可能已被删除）"),
+        }
+    }
+    if tasks.is_empty() {
+        bail!("创建的任务都查不到，请检查 server 状态");
+    }
+    println!("已提交 {} 个任务：{title}", tasks.len());
+
+    track(&base, &client, &api_key, tasks)
 }
 
-fn print_progress(task: &TaskView) {
+/// 跟踪一组任务直到各自到达终态；进入 `deciding` 的任务打印提示后不再跟踪。
+///
+/// 全部到达 `done` 或停在 `deciding` 时退出码为 0，有任务 `failed` 时为 1。
+fn track(
+    base: &str,
+    client: &reqwest::blocking::Client,
+    api_key: &str,
+    mut tasks: Vec<(Option<u32>, TaskView)>,
+) -> anyhow::Result<()> {
+    for (episode, task) in &tasks {
+        print_line(episode, task);
+    }
+
+    let mut done = 0usize;
+    let mut cancelled = 0usize;
+    let mut deciding = 0usize;
+    let mut failed: Vec<(Option<u32>, TaskView)> = Vec::new();
+
+    while !tasks.is_empty() {
+        sleep(POLL_INTERVAL);
+        let by_id = fetch_page(base, client, api_key)?;
+
+        let mut remaining = Vec::new();
+        for (episode, mut task) in tasks.drain(..) {
+            let Some(fresh) = by_id.get(&task.id) else {
+                eprintln!("任务 {} 不在任务列表里（可能已被删除）", task.id);
+                continue;
+            };
+            if fresh.stage != task.stage
+                || fresh.progress != task.progress
+                || fresh.message != task.message
+            {
+                print_line(&episode, fresh);
+            }
+            task = fresh.clone();
+
+            if fresh.stage == TaskStage::Deciding {
+                println!(
+                    "任务 {} 停在 deciding，等你选候选：用 HTTP 接口确认，或改用 --strategy auto",
+                    fresh.id
+                );
+                deciding += 1;
+                continue;
+            }
+            if fresh.stage.is_terminal() {
+                match fresh.stage {
+                    TaskStage::Done => done += 1,
+                    TaskStage::Failed => failed.push((episode, task)),
+                    TaskStage::Cancelled => cancelled += 1,
+                    _ => {}
+                }
+                continue;
+            }
+            remaining.push((episode, task));
+        }
+        tasks = remaining;
+    }
+
+    for (episode, task) in &failed {
+        eprintln!(
+            "任务 {}《{}》{}{}失败：{}",
+            task.id,
+            task.title,
+            episode_label(*episode),
+            if episode.is_some() { " " } else { "" },
+            task.error.clone().unwrap_or_else(|| "未知原因".into())
+        );
+    }
     println!(
-        "  {} {}%{}",
+        "结束：{done} 完成，{cancelled} 取消，{} 失败，{deciding} 停在 deciding 等待选择",
+        failed.len()
+    );
+    if !failed.is_empty() {
+        bail!("{} 个任务失败", failed.len());
+    }
+    Ok(())
+}
+
+/// 读最近一页任务列表，按 id 建索引。
+fn fetch_page(
+    base: &str,
+    client: &reqwest::blocking::Client,
+    api_key: &str,
+) -> anyhow::Result<HashMap<String, TaskView>> {
+    let page: TaskPage = decode(
+        base,
+        client
+            .get(format!("{base}/api/v1/tasks?limit={LIST_LIMIT}"))
+            .bearer_auth(api_key)
+            .send()
+            .with_context(|| "查询任务列表失败")?,
+    )?;
+    Ok(page
+        .items
+        .into_iter()
+        .map(|task| (task.id.clone(), task))
+        .collect())
+}
+
+fn print_line(episode: &Option<u32>, task: &TaskView) {
+    println!(
+        "  任务 {}《{}》{}{} {} {}%{}",
+        task.id,
+        task.title,
+        episode_label(*episode),
+        if episode.is_some() { " " } else { "" },
         task.stage.as_str(),
         task.progress,
         task.message
@@ -200,6 +359,21 @@ fn print_progress(task: &TaskView) {
             .map(|message| format!("（{message}）"))
             .unwrap_or_default()
     );
+}
+
+fn episode_label(episode: Option<u32>) -> String {
+    episode
+        .map(|episode| format!("E{episode}"))
+        .unwrap_or_default()
+}
+
+/// 批量创建里单条失败的原因，直接展示给用户。
+fn describe_error(error: &ErrorObject) -> String {
+    match (&error.message, &error.code) {
+        (Some(message), _) if !message.is_empty() => message.clone(),
+        (_, Some(code)) => format!("server 返回错误 code:{code}"),
+        _ => "未知原因".into(),
+    }
 }
 
 /// 监听地址是 `0.0.0.0` 时，本机客户端要连回环地址。
@@ -212,12 +386,8 @@ fn client_addr(listen_addr: SocketAddr) -> SocketAddr {
 }
 
 fn parse_kind(kind: &str) -> anyhow::Result<MediaKind> {
-    match kind {
-        "tv" => Ok(MediaKind::Tv),
-        "movie" => Ok(MediaKind::Movie),
-        "anime" => Ok(MediaKind::Anime),
-        other => bail!("未知媒体类型:{other}（可选 tv / movie / anime）"),
-    }
+    MediaKind::parse(kind)
+        .with_context(|| format!("未知媒体类型:{kind}（可选 tv / movie / anime）"))
 }
 
 /// 解出 JSON 响应；非 2xx 时把 server 的统一错误结构翻成一句人话。

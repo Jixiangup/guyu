@@ -3,7 +3,7 @@ openapi: 3.1.0
 info:
   title: 谷雨（guyu）HTTP API
   version: 0.1.0-draft
-  summary: 全自动点播引擎的任务、事件与 Webhook 接口。
+  summary: 全自动点播引擎的任务、事件、Webhook 与配置接口。
   description: |
     谷雨的 HTTP 接口契约。宿主（二进制 `guyu`，`cargo run` 启动）监听 HTTP，接入方（聊天机器人、
     社区前端、脚本）都是外部客户端进程：入站走 HTTP，出站事件走 WebSocket（主）、
@@ -23,8 +23,9 @@ info:
 
     通用约定：
 
-    - 认证：除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_TOKEN>`。
-      `GUYU_API_TOKEN` 未配置时宿主拒绝启动。
+    - 认证：除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_KEY>`。
+      `GUYU_API_KEY` 默认 `guyu`（仅建议默认监听 `127.0.0.1:5266` 时使用），可在设置页
+      `/settings` 修改；浏览器场景也可用设置页登录得到的会话 Cookie（`guyu_session`）代替。
     - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
     - 不启用 CORS。浏览器直连需要自建反向代理，由代理注入 `Authorization` 头。
     - 限流：每个 token 固定窗口 60 秒 600 次。批量接口每个元素单独计一次。
@@ -39,9 +40,9 @@ info:
     identifier: MIT
 
 servers:
-  - url: http://127.0.0.1:8080
+  - url: http://127.0.0.1:5266
     description: 本地开发（`GUYU_LISTEN_ADDR` 默认值）
-  - url: https://guyu.internal:8080
+  - url: https://guyu.internal:5266
     description: 内网部署（仅 LAN，不映射公网端口）
 
 security:
@@ -56,6 +57,8 @@ tags:
     description: 任务状态变化的实时推送。WebSocket 为主，SSE 为备，两者同一套鉴权、过滤与快照；事件结构见 `TaskEvent`。
   - name: Webhook
     description: 宿主主动把阶段变更与终态事件 POST 到接入方的地址。这里是注册与管理接口，推送本身的格式见文末 `webhooks` 与「接入方开发指南」。
+  - name: 配置
+    description: 宿主配置的读取与更新（设置页 `/settings` 背后的接口），以及按服务分组的连通性测试。保存进 SQLite 并立即生效，无需重启。
   - name: 元信息
     description: 健康检查。这类探针接口不带版本前缀，见各接口说明。
 
@@ -725,6 +728,144 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /api/v1/config:
+    get:
+      tags: [配置]
+      operationId: getConfig
+      summary: 读取宿主配置
+      description: |
+        返回设置页管理的配置视图：`stored` 是已保存的值（SQLite config 表），
+        `env_overrides` 是被真实环境变量覆盖的键（环境变量优先级最高，这些键只读），
+        `defaults` 是内置默认（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`）。
+      responses:
+        '200':
+          description: 配置视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigView'
+              examples:
+                default:
+                  value:
+                    stored:
+                      QUARK_COOKIE: '<已保存的 Cookie>'
+                    env_overrides:
+                      GUYU_API_KEY: guyu
+                    defaults:
+                      GUYU_API_KEY: guyu
+                      GUYU_COMPLETE_LIMIT: '10'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    patch:
+      tags: [配置]
+      operationId: patchConfig
+      summary: 更新宿主配置
+      description: |
+        局部更新设置页保存的配置，写空值删除对应条目。未知键返回 422 `unknown_config_key`；
+        保存前做整体校验，非法配置（越界的 `GUYU_COMPLETE_LIMIT`、不成对的 webhook 等）
+        返回 422 `invalid_config`。**保存即生效**：API Key、补全上限、动画片名等下一次读取即新值，
+        扩展配置重新注入 kv，无需重启（修改 API Key 后需用新 Key 重新登录）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigPatch'
+            examples:
+              cookie:
+                value:
+                  values:
+                    QUARK_COOKIE: '<新 Cookie>'
+                    ANIME_TITLES: 凡人修仙传
+      responses:
+        '200':
+          description: 更新后的配置视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/config/test:
+    post:
+      tags: [配置]
+      operationId: testConfig
+      summary: 测试外部服务连通性
+      description: |
+        用表单当前填写的值（`values`，不落库）对指定服务做一次轻量请求，测试请求由宿主代发
+        （浏览器直接调外部服务会被 CORS 拦住）。结果永远以 200 返回，`ok` / `message` 表达
+        连不上、凭据错误等失败；未知服务 422 `unknown_service`，必填键缺失 422 `invalid_field`。
+
+        支持的服务与检查方式：
+
+        - `pansou`：试登录 `POST {PANSOU_BASE_URL}/api/auth/login`；
+        - `openlist`：列根目录 `POST {OPENLIST_URL}/api/fs/list`；
+        - `tmdb`：查 `GET {TMDB_BASE_URL}/3/configuration`（v3 Key 放查询参数，v4 读取令牌放 Bearer 头）；
+        - `jellyfin`：查 `GET {JELLYFIN_URL}/System/Info`，并附带回填建议 `JELLYFIN_MEDIA_ROOT`
+          （媒体库目录 `/Library/VirtualFolders` 的公共前缀）；
+        - `quark`：查 `https://pan.quark.cn/account/info`（带 Cookie 与 Referer）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigTestRequest'
+            examples:
+              jellyfin:
+                value:
+                  service: jellyfin
+                  values:
+                    JELLYFIN_URL: http://192.0.2.10:8096
+                    JELLYFIN_API_KEY: 0123456789abcdef0123456789abcdef
+      responses:
+        '200':
+          description: 测试结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigTestResponse'
+              examples:
+                jellyfin:
+                  value:
+                    ok: true
+                    message: Jellyfin 连接成功（10.10.0）（12ms）
+                    suggestions:
+                      JELLYFIN_MEDIA_ROOT: /media
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/v1/webhooks:
     post:
       tags: [Webhook]
@@ -885,7 +1026,9 @@ components:
       type: http
       scheme: bearer
       description: |
-        令牌是启动宿主时配置的 `GUYU_API_TOKEN`。认证信息只从 `Authorization` 头读取，不接受 query 参数传 token。
+        Key 是启动宿主时配置的 `GUYU_API_KEY`（默认 `guyu`，可在设置页修改）。认证信息从
+        `Authorization` 头读取，不接受 query 参数传 Key；浏览器场景可用设置页登录后的
+        会话 Cookie（`guyu_session`）代替。
 
   parameters:
     TaskId:
@@ -1334,6 +1477,13 @@ components:
         decision_params:
           type: string
           description: 决策参数，JSON 字符串，由决策扩展自行解释。
+        force:
+          type: boolean
+          default: false
+          description: |
+            强制重新下载并替换媒体库里已有的集。默认 `false`：指定集号的 `tv`/`anime` 任务
+            若该集已在媒体库，返回 409 `episode_exists`，不重复下载。`true` 时跳过该检查，
+            整理阶段会用新文件替换旧文件。`movie` 与补全任务不受此检查影响。
 
     BatchUpdateItem:
       type: object
@@ -1518,6 +1668,69 @@ components:
           format: int64
           description: 注册时间，Unix epoch 毫秒。
           examples: [1796630700000]
+
+    ConfigPatch:
+      type: object
+      required: [values]
+      additionalProperties: false
+      properties:
+        values:
+          type: object
+          minProperties: 1
+          additionalProperties:
+            type: string
+          description: 要保存的键值对；键必须在配置目录内（如 `QUARK_COOKIE`），空字符串删除该键。
+
+    ConfigView:
+      type: object
+      required: [stored, env_overrides, defaults]
+      properties:
+        stored:
+          type: object
+          additionalProperties:
+            type: string
+          description: 设置页已保存的值（SQLite config 表）。
+        env_overrides:
+          type: object
+          additionalProperties:
+            type: string
+          description: 被真实环境变量覆盖的键及其值，环境变量优先级最高，这些键只读。
+        defaults:
+          type: object
+          additionalProperties:
+            type: string
+          description: 内置默认值（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`、`TMDB_BASE_URL`、`TMDB_LANGUAGE`），设置页直接预填。
+
+    ConfigTestRequest:
+      type: object
+      required: [service, values]
+      additionalProperties: false
+      properties:
+        service:
+          type: string
+          enum: [pansou, openlist, tmdb, jellyfin, quark]
+          description: 要测试的服务；其它值返回 422 `unknown_service`。
+        values:
+          type: object
+          additionalProperties:
+            type: string
+          description: 表单当前填写的值（不落库），缺的键回退到生效配置。
+
+    ConfigTestResponse:
+      type: object
+      required: [ok, message]
+      properties:
+        ok:
+          type: boolean
+          description: 是否通过连通性检查。
+        message:
+          type: string
+          description: 面向人的结果说明，附耗时（毫秒）。
+        suggestions:
+          type: object
+          additionalProperties:
+            type: string
+          description: 可选的回填建议，例如 Jellyfin 测试附带的媒体根路径。
 
     TaskList:
       type: object

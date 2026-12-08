@@ -244,12 +244,19 @@ pub fn dedup(candidates: Vec<Candidate>) -> Vec<Candidate> {
         .collect()
 }
 
-/// 最多查看内容的夸克分享数，以及凑够多少个命中就停止。每个分享要发几次请求，不设上限会拖慢点播。
-const MAX_INSPECT: usize = 15;
-const MAX_MATCHES: usize = 4;
+/// 最多查看内容的夸克分享数，以及凑够多少个命中就停止。每个分享要发几次请求，
+/// 不设上限会拖慢点播；夸克限速时这些上限保证校验阶段有界结束。
+const MAX_INSPECT: usize = 10;
+const MAX_MATCHES: usize = 3;
 /// 单个分享里最多进入的目录层数与列目录请求数。
 const MAX_DEPTH: usize = 3;
-const MAX_LISTINGS: usize = 12;
+const MAX_LISTINGS: usize = 8;
+/// 一次校验里所有分享合计的列目录次数上限；用完保留未查验的候选，不再继续请求。
+const MAX_TOTAL_LISTINGS: usize = 32;
+
+/// 单个夸克响应允许解析的最大字节数；超出当作「暂时无法查看」保留候选，
+/// 而不是硬啃超大 JSON（可能耗尽 wasm 燃料 trap）。
+const MAX_QUARK_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 const QUARK_API: &str = "https://drive-h.quark.cn/1/clouddrive/share/sharepage";
 const QUARK_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -287,6 +294,7 @@ pub fn parse_quark_share(share_url: &str) -> Option<(String, String)> {
     Some((id, passcode))
 }
 
+/// 可直接入库的媒体文件（视频），或宿主能本地解压的单集压缩包（zip）。
 fn is_video(name: &str) -> bool {
     matches!(
         Path::new(name)
@@ -294,7 +302,7 @@ fn is_video(name: &str) -> bool {
             .and_then(|ext| ext.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm")
+        Some("mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm" | "zip")
     )
 }
 
@@ -322,11 +330,25 @@ fn quark_json(method: &str, url: String, body: Option<Value>) -> Result<Value, I
         url,
         headers,
         body: body.map(|value| value.to_string().into_bytes()),
-        timeout_ms: Some(15_000),
+        timeout_ms: Some(10_000),
     })
     .map_err(|error| InspectError::Unreachable(http_error(error)))?;
     if !(200..300).contains(&response.status) {
+        // 限速/风控/服务端故障是暂时性的：保留候选稍后再试，而不是当无效分享剔除
+        // （否则夸克限速时会把全部候选误杀成「候选校验后无有效资源」）。
+        if response.status == 429 || response.status == 403 || response.status >= 500 {
+            return Err(InspectError::Unreachable(format!(
+                "HTTP {}（可能被限速，保留候选）",
+                response.status
+            )));
+        }
         return Err(InspectError::Invalid(format!("HTTP {}", response.status)));
+    }
+    if response.body.len() > MAX_QUARK_RESPONSE_BYTES {
+        return Err(InspectError::Unreachable(format!(
+            "响应过大（{} 字节），已跳过",
+            response.body.len()
+        )));
     }
     let value: Value = serde_json::from_slice(&response.body)
         .map_err(|_| InspectError::Unreachable("响应格式无法识别".to_string()))?;
@@ -389,11 +411,12 @@ fn quark_list(pwd_id: &str, stoken: &str, pdir_fid: &str) -> Result<Vec<ShareIte
     Ok(items)
 }
 
-/// 在分享里按层查找目标集的文件；层数与列目录次数有限。
+/// 在分享里按层查找目标集的文件；层数、单分享与全局限额三重封顶。
 fn find_episode_files(
     pwd_id: &str,
     passcode: &str,
     episode: u32,
+    total_listings: &mut usize,
 ) -> Result<Vec<String>, InspectError> {
     let stoken = quark_share_token(pwd_id, passcode)?;
     let mut level = vec!["0".to_string()];
@@ -406,7 +429,13 @@ fn find_episode_files(
             if listings >= MAX_LISTINGS {
                 break;
             }
+            if *total_listings >= MAX_TOTAL_LISTINGS {
+                return Err(InspectError::Unreachable(
+                    "校验查询预算用尽，保留候选".to_string(),
+                ));
+            }
             listings += 1;
+            *total_listings += 1;
             let items = quark_list(pwd_id, &stoken, fid)?;
             seen_any |= !items.is_empty();
             let found = episode_files(&items, episode);
@@ -432,11 +461,30 @@ fn find_episode_files(
     }
 }
 
+/// 本地过滤：指定集号时剔除**明显不含**目标集的候选——
+/// - 非夸克分享：当前转存链路（transfer-quark）只支持夸克，留着也走不下去；
+/// - 能识别出集号（files 或 title）但都不等于目标集的候选，例如只含第 200 集的分享。
+/// 识别不出任何集号的保留（全集包/未知命名），交给后面的真实内容查看与决策插件。
+/// 纯函数不写日志（原生单测里没有宿主 log 实现），剔除统计由调用方记录。
+pub fn local_episode_filter(candidates: Vec<Candidate>, target: u32) -> Vec<Candidate> {
+    candidates
+        .into_iter()
+        .filter(|c| {
+            if parse_quark_share(&c.share_url).is_none() {
+                return false;
+            }
+            let episodes = candidate_episodes(c);
+            episodes.is_empty() || episodes.iter().any(|&episode| u32::from(episode) == target)
+        })
+        .collect()
+}
+
 /// 只保留确实含有目标集文件的夸克候选，并把命中的文件名写进 `files`。
 /// 不是夸克链接、或暂时查不了（网络问题）的候选原样保留，不替用户做判断。
 fn inspect_candidates(candidates: Vec<Candidate>, episode: u32) -> Vec<Candidate> {
     let mut kept = Vec::new();
     let (mut inspected, mut matched) = (0, 0);
+    let mut total_listings = 0usize;
 
     for mut candidate in candidates {
         if matched >= MAX_MATCHES {
@@ -451,7 +499,7 @@ fn inspect_candidates(candidates: Vec<Candidate>, episode: u32) -> Vec<Candidate
         }
         inspected += 1;
 
-        match find_episode_files(&pwd_id, &passcode, episode) {
+        match find_episode_files(&pwd_id, &passcode, episode, &mut total_listings) {
             Ok(files) if !files.is_empty() => {
                 log::info(&format!(
                     "分享 {pwd_id} 含第 {episode} 集：{}",
@@ -515,8 +563,17 @@ impl Guest for Component {
             }
         }
 
-        // a2) 指定了集号时，查看分享的真实内容，只保留含该集的候选
+        // a2) 指定了集号时：先本地剔除明显不含该集的候选（非夸克/集号不匹配），
+        //     再查看夸克分享的真实内容，只保留含该集的候选
         if let Some(target) = q.episode {
+            let before = candidates.len();
+            candidates = local_episode_filter(candidates, target);
+            let dropped = before.saturating_sub(candidates.len());
+            if dropped > 0 {
+                log::info(&format!(
+                    "本地过滤剔除 {dropped} 个不含第 {target} 集的候选"
+                ));
+            }
             candidates = inspect_candidates(candidates, target);
         }
 

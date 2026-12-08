@@ -34,11 +34,12 @@ fn episode_number_ignores_samples_and_resolutions() {
 }
 
 #[test]
-fn is_video_accepts_known_containers_only() {
+fn is_video_accepts_containers_and_zip() {
     assert!(is_video("a.mkv"));
     assert!(is_video("a.MP4"));
     assert!(is_video("a.m2ts"));
-    assert!(!is_video("a.zip"));
+    // zip 是单集压缩包：转存后由宿主解压入库
+    assert!(is_video("a.zip"));
     assert!(!is_video("noext"));
 }
 

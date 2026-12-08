@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use guyu_core::TaskStage;
 
 use crate::{
-    config::Config,
+    config::{Config, DEFAULT_API_KEY},
     engine::Engine,
     events::{BusOptions, EventBus},
     http::{AppState, router},
@@ -24,16 +24,28 @@ use crate::{
 ///
 /// # Errors
 ///
-/// 缺少 `GUYU_API_TOKEN`、webhook 配置不完整、监听地址被占用时在启动阶段返回错误，不会带着半个配置运行。
+/// webhook 配置不完整、监听地址被占用时在启动阶段返回错误，不会带着半个配置运行。
 pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
-    let api_token = config.require_api_token()?.to_string();
-    if api_token.len() < 16 {
-        warn!("GUYU_API_TOKEN 少于 16 个字符，容易被猜中，建议换成随机长串");
+    let api_key = config.effective_api_key().to_string();
+    if api_key == DEFAULT_API_KEY {
+        warn!(
+            "正在使用默认 API Key（{DEFAULT_API_KEY}），只建议在默认监听（本机回环）下使用；可在设置页 /settings 换成随机长串"
+        );
+    } else if api_key.len() < 16 {
+        warn!("GUYU_API_KEY 少于 16 个字符，容易被猜中，建议换成随机长串");
     }
-    let global_webhook = config.webhook_target()?.map(|(url, secret)| WebhookTarget {
-        url: url.to_string(),
-        secret: secret.to_string(),
-    });
+    if !config.is_loopback() {
+        warn!(
+            "HTTP 服务监听 {}，不是回环地址：请务必修改默认 API Key 并放在反向代理或内网之后",
+            config.listen_addr
+        );
+    }
+    let global_webhook = Arc::new(tokio::sync::RwLock::new(config.webhook_target()?.map(
+        |(url, secret)| WebhookTarget {
+            url: url.to_string(),
+            secret: secret.to_string(),
+        },
+    )));
 
     let bus = Arc::new(EventBus::new(engine.state.clone(), BusOptions::default()));
     engine.set_event_sink({
@@ -45,7 +57,7 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
     spawn_dispatcher(
         &bus,
         engine.state.clone(),
-        global_webhook,
+        global_webhook.clone(),
         WebhookOptions::default(),
     )?;
 
@@ -59,7 +71,7 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
         })?;
     info!("HTTP 服务监听 http://{}", config.listen_addr);
 
-    let app = router(AppState::new(engine, bus.clone(), api_token));
+    let app = router(AppState::new(engine, bus.clone(), global_webhook));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_shutdown_signal().await;
@@ -145,10 +157,23 @@ fn run_and_report(engine: &Engine, id: &str) {
     match engine.state.get_task(id) {
         Ok(Some(record)) if record.stage.is_terminal() => {}
         _ => {
-            if let Err(mark_error) = engine.mark_failed(id, &error.to_string()) {
+            if let Err(mark_error) = engine.mark_failed(id, &short_error(&error)) {
                 debug!("任务 {id} 无法标记为失败:{mark_error:#}");
             }
         }
+    }
+}
+
+/// 落给用户的失败原因只保留首行与末行：wasm trap 的堆栈夹在中间（首行是阶段上下文，
+/// 末行是 trap 种类），完整错误进日志，避免把几百行 backtrace 塞给 Telegram/CLI。
+fn short_error(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    let lines: Vec<&str> = text.lines().collect();
+    match (lines.first(), lines.last()) {
+        (Some(first), Some(last)) if lines.len() > 2 => {
+            format!("{first}\n{last}\n…（完整错误见 server 日志）")
+        }
+        _ => text,
     }
 }
 

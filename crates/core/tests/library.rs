@@ -35,3 +35,56 @@ fn ranges_collapse_consecutive_numbers() {
     assert_eq!(format_episode_ranges(&[3, 1, 2, 2]), "1-3");
     assert_eq!(format_episode_ranges(&[]), "");
 }
+
+#[test]
+fn extract_archive_video_unpacks_first_video_and_uses_only_file_name() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tree = tempfile::tempdir().expect("临时目录");
+    let archive = tree
+        .path()
+        .join("Renegade.Immortal.S01E110.2160p.PanWEB.zip");
+
+    let file = std::fs::File::create(&archive).expect("建压缩包");
+    let mut writer = zip::ZipWriter::new(file);
+    writer
+        .start_file("README.txt", SimpleFileOptions::default())
+        .expect("写入条目");
+    writer.write_all(b"not-a-video").expect("写内容");
+    writer
+        .start_file(
+            "剧集/Renegade.Immortal.S01E110.2160p.mkv",
+            SimpleFileOptions::default(),
+        )
+        .expect("写入条目");
+    writer.write_all(b"video-bytes").expect("写内容");
+    writer.finish().expect("完成压缩包");
+
+    let dest = tree.path().join("out");
+    std::fs::create_dir_all(&dest).expect("建解压目录");
+    let video = guyu_core::extract_archive_video(&archive, &dest).expect("解压成功");
+
+    assert_eq!(video, dest.join("Renegade.Immortal.S01E110.2160p.mkv"));
+    assert_eq!(std::fs::read(&video).expect("读解压文件"), b"video-bytes");
+    assert!(!dest.join("README.txt").exists(), "非视频条目不解压");
+}
+
+#[test]
+fn archive_without_video_is_an_error() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tree = tempfile::tempdir().expect("临时目录");
+    let archive = tree.path().join("empty.zip");
+    let file = std::fs::File::create(&archive).expect("建压缩包");
+    let mut writer = zip::ZipWriter::new(file);
+    writer
+        .start_file("only-text.txt", SimpleFileOptions::default())
+        .expect("写入条目");
+    writer.write_all(b"text").expect("写内容");
+    writer.finish().expect("完成压缩包");
+
+    let error = guyu_core::extract_archive_video(&archive, tree.path()).expect_err("应报错");
+    assert!(format!("{error:#}").contains("没有视频文件"), "{error:#}");
+}

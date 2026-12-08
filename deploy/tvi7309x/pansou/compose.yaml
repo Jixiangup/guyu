@@ -1,0 +1,34 @@
+name: pansou
+
+# 自建网盘搜索 API（fish2018/pansou）。
+# 凭据在 /opt/docker/pansou/.env（AUTH_USERS / JWT_SECRET），勿提交 git。
+# 出口走路由器 sing-box/homeproxy 的 mixed 入站（5330）：CN 直连、海外走节点；
+# 否则插件源（Cloudflare 等海外 IP）与 TG 源在本宽带下不可达（容器流量不经过路由器的 TUN 透明代理）。
+# Traefik（docker provider，iStore 版）：https://pansou.apps.liujixiang.me（纯 API，无网页）。
+
+services:
+  pansou:
+    image: m.daocloud.io/ghcr.io/fish2018/pansou:latest
+    container_name: pansou
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8888
+      - AUTH_ENABLED=true
+      - AUTH_USERS=${PANSOU_AUTH_USERS}
+      - AUTH_JWT_SECRET=${PANSOU_JWT_SECRET}
+      # Token 有效期 7 天
+      - AUTH_TOKEN_EXPIRY=168
+      # 插件搜索源；TG 频道源默认 tgsearchers7。
+      - ENABLED_PLUGINS=pansearch,panta,qupansou,hunhepan,jikepan,pan666,panyq,susu,xuexizhinan,hdr4k,labi,shandian,duoduo,muou,wanou,ouge,zhizhen,huban
+      # 出站代理：172.22.0.1 是本容器所在 docker 网桥的网关（=路由器），5330 为 homeproxy mixed 入站。
+      - PROXY=socks5h://172.22.0.1:5330
+      - HTTPS_PROXY=socks5h://172.22.0.1:5330
+      - HTTP_PROXY=socks5h://172.22.0.1:5330
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=pansou_default
+      - traefik.http.routers.pansou.rule=Host(`pansou.apps.liujixiang.me`)
+      - traefik.http.services.pansou.loadbalancer.server.port=8888
+    ports:
+      - "0.0.0.0:8888:8888/tcp"

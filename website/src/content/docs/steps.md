@@ -9,7 +9,7 @@ updated: 2026.12.08
 
 这一页回答三个问题：每一步**谁来做**，**调用了什么接口、带了什么参数**，**按什么规则取舍**。总览和配置见 [点播全流程](/docs/pipeline)，接口字段以 [API 参考](/api/) 为准。
 
-下文的地址、令牌都是占位符：`<GUYU_URL>` 是宿主地址，`<GUYU_API_TOKEN>` 是 `GUYU_API_TOKEN` 的值，`203.0.113.x` 是示例主机。
+下文的地址、令牌都是占位符：`<GUYU_URL>` 是宿主地址，`<GUYU_API_KEY>` 是 `GUYU_API_KEY` 的值，`203.0.113.x` 是示例主机。
 
 ## 0. 总览
 
@@ -57,7 +57,7 @@ flowchart TD
 
 ```sh
 curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
-  -H "Authorization: Bearer <GUYU_API_TOKEN>" \
+  -H "Authorization: Bearer <GUYU_API_KEY>" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 5f0c2b1e-0000-4000-8000-000000000001" \
   -d '{"title":"凡人修仙传","kind":"anime","episode":201,"decision_strategy":"auto"}'
@@ -75,7 +75,7 @@ curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
 - 未知字段直接拒绝；校验失败返回 `422`，响应体是 `{"error":{"code","message","details","trace_id"}}`。
 - 成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是任务当前状态（`stage` 为 `queued`）。
 - `Idempotency-Key`：24 小时内同一个键重复提交，返回第一次的结果，不会建出第二个任务；只缓存成功响应。
-- 所有 `/api/v1/*` 都要带 `Authorization: Bearer <GUYU_API_TOKEN>`，不收放在 URL 里的 token。每个令牌每 60 秒最多 600 次请求。
+- 所有 `/api/v1/*` 都要带 `Authorization: Bearer <GUYU_API_KEY>`，不收放在 URL 里的 token。每个令牌每 60 秒最多 600 次请求。
 
 提交后宿主先把任务写进 SQLite，再广播一条 `queued` 事件，最后唤醒工作线程。
 

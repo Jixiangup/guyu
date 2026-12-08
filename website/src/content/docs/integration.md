@@ -5,7 +5,7 @@ group: 扩展
 groupOrder: 3
 order: 2
 version: API 0.1.0-draft
-updated: 2026.12.07
+updated: 2026.12.08
 ---
 
 谷雨的宿主只做编排和 HTTP 服务，**不内置任何聊天平台**。Telegram bot、社区前端、脚本都是外部客户端进程，通过同一套 HTTP 接口接入：入站走 HTTP，出站事件走 WebSocket（主）、SSE（备）、Webhook（可选），轮询兜底。字段与状态码的权威来源是 [API 参考](/api/)，本文讲怎么把它们组合起来用。
@@ -20,22 +20,24 @@ flowchart LR
 
 接入方自己负责出网：连 Telegram 等外部平台需要代理时，代理配在接入方进程上，宿主不管。
 
+Telegram 用户不用从头写：仓库里的 `crates/telegram-bot/` 就是现成的接入方（`/xz 凡人修仙传 1-5` 区间下载 + 按钮交互），本文讲它背后怎么用这套接口。
+
 > 本文的 curl 命令按接口契约编写。Webhook 验签的 Python 接收端与 openssl 命令已在本地互相验证过；WebSocket、SSE 的收发示例和 nginx 配置**尚未对着运行中的服务端实测**，遇到差异以 [API 参考](/api/)为准。
 
 ## 0. 准备
 
-在仓库根启动服务。`GUYU_API_TOKEN` 必须先设置，否则 server 拒绝启动；建议用至少 16 个字符的随机串：
+在仓库根启动服务。默认即可跑起来（监听 `127.0.0.1:5266`、API Key 为 `guyu`）；正式使用建议先换随机 Key，或在设置页 `/settings` 里修改：
 
 ```sh
-export GUYU_API_TOKEN="$(openssl rand -hex 16)"
+export GUYU_API_KEY="$(openssl rand -hex 16)"   # 可选：默认 guyu
 cargo run
 ```
 
 另开一个终端，下面所有示例共用这两个变量：
 
 ```sh
-export GUYU_URL=http://127.0.0.1:8080
-export GUYU_API_TOKEN=<与服务端相同的值>
+export GUYU_URL=http://127.0.0.1:5266
+export GUYU_API_KEY=<与服务端相同的值>
 
 curl -s "$GUYU_URL/healthz"
 # {"status":"ok"}
@@ -45,15 +47,15 @@ curl -s "$GUYU_URL/healthz"
 
 ## 1. 鉴权与通用约定
 
-- 除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_TOKEN>`。token 只从这个头读取，不接受 query 参数。
+- 除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_KEY>`。Key 只从这个头读取，不接受 query 参数；浏览器场景（设置页与 `/api/v1/config`）用「输 API Key 登录」得到的会话 Cookie 代替（Cookie 名为 `guyu_session`，值为 Key）。
 - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
 - **不启用 CORS**。浏览器页面不能直接调用，需要自建反向代理（见[第 9 节](#9-浏览器与反向代理)）。
-- 每个 token 固定窗口 60 秒 600 次，批量接口每个元素单独计一次。
+- 每个 Key 固定窗口 60 秒 600 次，批量接口每个元素单独计一次。
 - 任务 id 是数字字符串，如 `"42"`。时间都是毫秒时间戳。
 - 未知路径返回 404 `route_not_found`，方法不支持返回 405 `method_not_allowed` 并带 `Allow` 头。所有错误体都是 `{"error": {"code", "message", "details", "trace_id"}}`。
 - 每个响应都带 `X-Request-Id`，错误体里的 `trace_id` 与它相同；客户端可以自己传 `X-Request-Id`（`[A-Za-z0-9._-]{1,64}`），服务端会沿用并写进日志。
 
-不带 token 会得到 401：
+不带 Key 会得到 401：
 
 ```sh
 curl -i "$GUYU_URL/api/v1/tasks"
@@ -63,11 +65,11 @@ curl -i "$GUYU_URL/api/v1/tasks"
 
 ## 2. 创建任务与轮询
 
-创建一个任务。`title`（非空，最多 200 个字符）必填，`kind`（`tv` / `movie` / `anime`）可省略、由宿主按 `ANIME_TITLES` 推断，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 插件，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`：
+创建一个任务。`title`（非空，最多 200 个字符）必填，`kind`（`tv` / `movie` / `anime`）可省略、由宿主按 `ANIME_TITLES` 推断，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 插件，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`。指定集号的任务若该集**已在媒体库**，默认返回 409 `episode_exists` 跳过不重复下载，带 `"force": true` 才会重新下载并替换：
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
-  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
   -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
@@ -85,10 +87,10 @@ location: /api/v1/tasks/42
 查询单个任务、按条件列出任务：
 
 ```sh
-curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks/42"
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42"
 
 # stage 精确匹配，title 子串匹配，sort 默认 -created_at
-curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
   "$GUYU_URL/api/v1/tasks?stage=failed&title=凡人&limit=20&sort=-updated_at"
 ```
 
@@ -98,7 +100,7 @@ curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
 
 ```sh
 while true; do
-  stage=$(curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks/42" | jq -r .stage)
+  stage=$(curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42" | jq -r .stage)
   echo "stage=$stage"
   case "$stage" in done|failed|cancelled) break ;; esac
   sleep 5
@@ -107,17 +109,41 @@ done
 
 轮询是兜底方案：两次读取之间经过的中间阶段你看不到，每次读取还要消耗限流额度。能用 WebSocket 或 SSE 就用它们。
 
+### 批量创建（区间下载）
+
+一次下载多集时用 `POST /api/v1/tasks/batch-create`，一个请求建完整个区间（最多 100 条，超出会被 422 `batch_too_large` 拒绝）：
+
+```sh
+curl -i -X POST "$GUYU_URL/api/v1/tasks/batch-create" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: <每次用户意图一个 UUID>" \
+  -d '{"items":[{"title":"凡人修仙传","kind":"anime","episode":1},
+                {"title":"凡人修仙传","kind":"anime","episode":2},
+                {"title":"凡人修仙传","kind":"anime","episode":3}]}'
+```
+
+返回 200，`results` 与 `items` 一一对应：成功条带 `id`、状态码 201；失败条带 4xx/422 和 `error`。**逐条独立成败**，创建失败的条目不影响其余条目，把 `results` 里没有 `id` 的条目标出来重发即可：
+
+```json
+{"results":[{"index":0,"id":"42","status":201},
+            {"index":1,"status":422,"error":{"code":"episode_out_of_range","message":"..."}}],
+ "summary":{"succeeded":1,"failed":1,"skipped":0}}
+```
+
+每个元素单独计一次限流；整批带同一个 `Idempotency-Key` 时，24 小时内重发只返回首次结果。区间语法解析（`1-5`、`1-3,7`）是客户端的事，官方接入方共用 `guyu-core` 的 `EpisodeSet`，各接入方可按自己的输入习惯实现。
+
 其它任务操作：
 
 ```sh
 # 取消：done / failed 返回 409 task_finished；已是 cancelled 再取消返回 200（幂等）
-curl -s -X POST -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks/42/cancel"
+curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42/cancel"
 
 # 重试：仅 failed 可以（重置为 queued，清空候选与选择），成功返回 202；其它阶段 409 task_not_failed
-curl -s -X POST -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks/42/retry"
+curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42/retry"
 
 # 删除：软删除，不存在也返回 204；未结束的任务先取消再删除
-curl -s -X DELETE -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks/42"
+curl -s -X DELETE -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42"
 ```
 
 ## 3. 候选与确认
@@ -126,10 +152,10 @@ curl -s -X DELETE -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/t
 
 ```sh
 # 当前候选，分页结构与任务列表一致
-curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks/42/candidates"
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42/candidates"
 
 # 确认第二个候选，成功返回 202
-curl -s -i -X POST -H "Authorization: Bearer $GUYU_API_TOKEN" \
+curl -s -i -X POST -H "Authorization: Bearer $GUYU_API_KEY" \
   "$GUYU_URL/api/v1/tasks/42/candidates/c2/confirm"
 ```
 
@@ -180,8 +206,8 @@ WebSocket、SSE、Webhook 用**同一个** `TaskEvent` JSON，可选字段缺失
 命令行里用 [websocat](https://github.com/vi/websocat) 快速看一眼：
 
 ```sh
-websocat -H "Authorization: Bearer $GUYU_API_TOKEN" \
-  "ws://127.0.0.1:8080/api/v1/events?stage=deciding"
+websocat -H "Authorization: Bearer $GUYU_API_KEY" \
+  "ws://127.0.0.1:5266/api/v1/events?stage=deciding"
 ```
 
 连接建立后服务端先补发**快照**：每个匹配任务的最新状态，最多取最近更新的 500 条，快照事件的 `at` 是任务的 `updated_at`。之后推增量事件。
@@ -196,8 +222,8 @@ import os
 import requests
 import websockets
 
-BASE = os.environ.get("GUYU_URL", "http://127.0.0.1:8080")
-TOKEN = os.environ["GUYU_API_TOKEN"]
+BASE = os.environ.get("GUYU_URL", "http://127.0.0.1:5266")
+TOKEN = os.environ["GUYU_API_KEY"]
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
@@ -248,7 +274,7 @@ asyncio.run(main())
 `GET /api/v1/events/stream`，鉴权、过滤、快照都和 WebSocket 相同，适合不方便用 WebSocket 的环境。`-N` 关闭 curl 的缓冲：
 
 ```sh
-curl -N -H "Authorization: Bearer $GUYU_API_TOKEN" \
+curl -N -H "Authorization: Bearer $GUYU_API_KEY" \
   "$GUYU_URL/api/v1/events/stream?task_id=42"
 ```
 
@@ -279,7 +305,7 @@ Webhook 适合不想维护长连接的接入方：宿主在**阶段变更和终�
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/webhooks" \
-  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"url":"http://203.0.113.20:9000/hook","secret":"change-me-to-a-random-string"}'
 ```
@@ -287,8 +313,8 @@ curl -i -X POST "$GUYU_URL/api/v1/webhooks" \
 返回 201，`Location: /api/v1/webhooks/{webhook_id}`，响应体是 `{"id","url","created_at"}`，**不回显 secret**。注册信息保存在宿主的 SQLite 里，重启不丢。
 
 ```sh
-curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/webhooks/<webhook_id>"          # 不存在 404 webhook_not_found
-curl -s -X DELETE -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/webhooks/<webhook_id>"  # 不存在也 204
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/webhooks/<webhook_id>"          # 不存在 404 webhook_not_found
+curl -s -X DELETE -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/webhooks/<webhook_id>"  # 不存在也 204
 ```
 
 > **网络边界**：webhook 的 `url` 由已认证的调用方指定，宿主会向该地址发请求；secret 在宿主这边以明文存放（签名需要它）。部署时不要把 API 暴露给不可信的人，并确认宿主不能借此访问不该访问的内网地址。
@@ -394,8 +420,8 @@ map $http_upgrade $connection_upgrade {
 }
 
 location /guyu/ {
-    proxy_pass http://127.0.0.1:8080/;
-    proxy_set_header Authorization "Bearer <GUYU_API_TOKEN 的值>";
+    proxy_pass http://127.0.0.1:5266/;
+    proxy_set_header Authorization "Bearer <GUYU_API_KEY 的值>";
 
     # WebSocket 与 SSE
     proxy_http_version 1.1;
@@ -406,7 +432,7 @@ location /guyu/ {
 }
 ```
 
-代理注入 token 之后，代理本身就成了鉴权边界：必须在代理这一层做自己的登录或访问控制，不要把它直接放到公网。
+代理注入 Key 之后，代理本身就成了鉴权边界：必须在代理这一层做自己的登录或访问控制，不要把它直接放到公网。
 
 ## 10. 幂等
 
@@ -423,7 +449,7 @@ location /guyu/ {
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
-  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
   -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
@@ -436,12 +462,13 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 
 | `code` | 状态 | 怎么处理 |
 | --- | --- | --- |
-| `unauthorized` | 401 | token 缺失或错误，检查 `GUYU_API_TOKEN`，不要重试 |
+| `unauthorized` | 401 | Key 缺失或错误，检查 `GUYU_API_KEY`，不要重试 |
 | `too_many_requests` | 429 | 等 `Retry-After` 秒后重试 |
 | `invalid_json` / `invalid_field` / `missing_field` | 400 / 422 | 请求本身有问题，修正后再发，不要重试 |
 | `invalid_cursor` | 400 | 丢掉游标，从首页重新翻页 |
 | `episode_out_of_range` | 422 | 集数必须在 0 到 9999 |
 | `episode_required` | 422 | tv/anime 没有指定集数，且没有安装 metadata 插件，无法补全 |
+| `episode_exists` | 409 | 指定集号的剧集任务，该集已在媒体库；带 `"force": true` 可强制重新下载替换 |
 | `payload_too_large` | 413 | 请求体超过 1 MiB，拆分请求 |
 | `task_not_found` / `candidate_not_found` / `webhook_not_found` | 404 | 资源不存在，不要重试 |
 | `task_finished` / `task_not_failed` / `task_not_deciding` | 409 | 任务状态不允许，读一次任务最新状态再决定 |
@@ -456,7 +483,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 超限时响应带 `Retry-After`（秒）：
 
 ```sh
-curl -i -H "Authorization: Bearer $GUYU_API_TOKEN" "$GUYU_URL/api/v1/tasks"
+curl -i -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks"
 # HTTP/1.1 429 Too Many Requests
 # retry-after: 12
 # {"error":{"code":"too_many_requests","message":"..."}}
@@ -476,8 +503,8 @@ import time
 
 import requests
 
-BASE = os.environ.get("GUYU_URL", "http://127.0.0.1:8080")
-AUTH = {"Authorization": f"Bearer {os.environ['GUYU_API_TOKEN']}"}
+BASE = os.environ.get("GUYU_URL", "http://127.0.0.1:5266")
+AUTH = {"Authorization": f"Bearer {os.environ['GUYU_API_KEY']}"}
 
 
 def call(method: str, path: str, **kwargs) -> requests.Response:
@@ -506,10 +533,50 @@ WebSocket 和 SSE 都**没有续传**。每次（重新）连接，服务端都�
 
 重连的快照上限是最近更新的 500 条任务。长期未更新的任务不在其中，如果接入方需要全量对账，先用 `GET /api/v1/tasks` 分页读一遍。
 
-## 13. 自检清单
+## 13. 配置接口与设置页
+
+宿主把业务配置（夸克 Cookie、PanSou、OpenList、TMDb、Jellyfin、AI、webhook、补全上限、`GUYU_API_KEY` 等约 23 项）管理在 `GET /api/v1/config` / `PATCH /api/v1/config` 上，浏览器界面是 `/settings`（输 API Key 登录后填表保存）。字段与状态码以 [API 参考](/api/)为准，这里讲怎么用：
+
+```sh
+# 读：stored = 设置页保存值；env_overrides = 被真实环境变量覆盖的键（只读）；
+# defaults = 内置默认（GUYU_API_KEY、GUYU_COMPLETE_LIMIT）
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/config"
+
+# 改：局部更新，写空值删除对应条目
+curl -s -X PATCH -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"values":{"QUARK_COOKIE":"<新 Cookie>","ANIME_TITLES":"凡人修仙传"}}' \
+  "$GUYU_URL/api/v1/config"
+```
+
+约定：
+
+- 保存前服务端做整体校验（越界的 `GUYU_COMPLETE_LIMIT`、不成对的 webhook 等直接 422 `invalid_config`）；
+- 未知键返回 422 `unknown_config_key`；`values` 为空返回 400；
+- **保存即生效**：API Key、补全上限、动画片名下一次读取即新值，扩展凭据重新注入 kv，无需重启（修改 API Key 后需用新 Key 重新登录）；
+- 优先级：真实环境变量 > 设置页保存值 > `.env` > 默认值。被环境变量覆盖的键在页面上只读；
+- 浏览器调用时用设置页登录得到的会话 Cookie（`guyu_session`）代替 `Authorization` 头。
+
+### 连通性测试
+
+保存前想确认凭据对不对，用 `POST /api/v1/config/test`（测试请求由宿主代发，浏览器直连外部服务会被 CORS 拦住）：
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"service":"jellyfin","values":{"JELLYFIN_URL":"http://192.0.2.10:8096","JELLYFIN_API_KEY":"<Key>"}}' \
+  "$GUYU_URL/api/v1/config/test"
+# {"ok":true,"message":"Jellyfin 连接成功（10.10.0）（12ms）","suggestions":{"JELLYFIN_MEDIA_ROOT":"/media"}}
+```
+
+- 支持 `pansou` / `openlist` / `tmdb` / `jellyfin` / `quark`；未知服务 422 `unknown_service`，必填键缺失 422 `invalid_field`；
+- `values` 是表单当前值、**不落库**，缺的键回退到生效配置；
+- 结果永远以 200 返回，`ok` / `message` 表达成败；Jellyfin 测试附带的 `suggestions` 是媒体根的回填建议。
+
+## 14. 自检清单
 
 - [ ] `curl $GUYU_URL/healthz` 返回 `{"status":"ok"}`
-- [ ] 不带 token 的请求返回 401，带 token 的返回 200
+- [ ] 不带 Key 的请求返回 401，带 Key 的返回 200
 - [ ] 创建任务返回 201，同一个 `Idempotency-Key` 重发返回 `Idempotent-Replayed: true`
 - [ ] WebSocket 连上后先收到快照，再收到增量
 - [ ] 手动断开网络再恢复，客户端自动重连，并且重复事件没有造成重复处理

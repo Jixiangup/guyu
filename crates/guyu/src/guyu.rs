@@ -25,7 +25,8 @@
 //! let registry = Arc::new(ExtensionRegistry::empty());
 //! let engine = Arc::new(Engine::new(config, state.clone(), registry));
 //! let bus = Arc::new(EventBus::new(state, BusOptions::default()));
-//! let _app = router(AppState::new(engine, bus, "a-random-token-of-24-chars"));
+//! let webhooks = Arc::new(tokio::sync::RwLock::new(None));
+//! let _app = router(AppState::new(engine, bus, webhooks));
 //! # Ok(())
 //! # }
 //! ```
@@ -40,7 +41,7 @@ pub mod state;
 pub mod transport;
 pub mod webhook;
 
-pub use config::Config;
+pub use config::{Config, DEFAULT_API_KEY, DEFAULT_LISTEN_ADDR};
 pub use engine::Engine;
 pub use extension::{EngineHandle, ExtensionRegistry};
 pub use manifests::load_manifests;
@@ -51,18 +52,22 @@ use std::sync::Arc;
 use anyhow::Result;
 use tracing::info;
 
-/// server 主循环：构建事件总线、启动 worker 与 HTTP 服务，直到收到关停信号。
+/// server 主循环：合并设置页保存的配置、构建事件总线、启动 worker 与 HTTP 服务，
+/// 直到收到关停信号。
 ///
 /// # Errors
 ///
-/// 缺少 `GUYU_API_TOKEN`、`GUYU_LISTEN_ADDR` 非法或端口被占用时返回错误。
+/// webhook 配置不完整、`GUYU_LISTEN_ADDR` 非法或端口被占用时返回错误。
 pub fn serve() -> Result<()> {
-    let config = Config::load()?;
-    // 先于加载扩展检查，缺令牌时立刻报错，不必等扩展加载完。
-    config.require_api_token()?;
+    let mut config = Config::load()?;
     config.webhook_target()?;
 
+    // 设置页保存的配置放在 SQLite 里，合并后重建配置：扩展注入、API Key、
+    // 补全上限等全部读到同一份「生效配置」。
     let state = Arc::new(State::open(&config.state_dir)?);
+    config.apply_stored(&state.config_all()?)?;
+    config.webhook_target()?;
+
     let registry = Arc::new(ExtensionRegistry::load(&config, state.clone())?);
     let engine = Arc::new(Engine::new(config.clone(), state, registry));
     let rt = tokio::runtime::Runtime::new()?;
@@ -71,7 +76,10 @@ pub fn serve() -> Result<()> {
 
 /// `guyu doctor`：配置与扩展自检
 pub fn doctor() -> Result<()> {
-    let config = Config::load()?;
+    let mut config = Config::load()?;
+    let state = Arc::new(State::open(&config.state_dir)?);
+    config.apply_stored(&state.config_all()?)?;
+
     println!("== 配置检查 ==");
     println!("media root:   {}", config.media_root.display());
     println!("extensions:   {}", config.extensions_dir.display());
@@ -79,11 +87,11 @@ pub fn doctor() -> Result<()> {
     println!("staging dir:  {}", config.staging_dir.display());
     println!("listen addr:  {}", config.listen_addr);
     println!(
-        "api token:    {}",
-        if config.api_token.is_some() {
+        "api key:      {}",
+        if config.api_key.is_some() {
             "已配置"
         } else {
-            "未配置（server 将拒绝启动）"
+            "未配置（使用默认值 guyu，仅建议本机回环使用）"
         }
     );
     println!(
@@ -93,7 +101,6 @@ pub fn doctor() -> Result<()> {
             None => "未配置",
         }
     );
-    let state = Arc::new(State::open(&config.state_dir)?);
     let extensions = ExtensionRegistry::load(&config, state)?;
     println!("== 扩展检查 ==");
     if extensions.count() == 0 {

@@ -4,6 +4,7 @@
 //! 并发请求因此先到先得，后到者拿到明确的 [`TaskError`]，不会出现两个调用方都认为自己成功。
 
 use std::{
+    collections::HashMap,
     fmt,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -219,6 +220,10 @@ impl State {
                 secret TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )
         .context("初始化状态表失败")?;
@@ -265,6 +270,47 @@ impl State {
         self.conn()
             .execute("DELETE FROM kv WHERE k = ?1", [key])
             .context("kv 删除失败")?;
+        Ok(())
+    }
+
+    // ---------- config（设置页保存的宿主配置） ----------
+
+    /// 读全部已保存配置；空值不会落库（清空即删除），所以不会有空字符串条目。
+    pub fn config_all(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn();
+        let mut statement = conn
+            .prepare("SELECT key, value FROM config")
+            .context("准备读取配置失败")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .context("查询配置失败")?;
+
+        let mut values = HashMap::new();
+        for row in rows {
+            let (key, value) = row.context("读取配置行失败")?;
+            values.insert(key, value);
+        }
+        Ok(values)
+    }
+
+    /// 批量保存配置：非空值 upsert，空值删除对应条目（回到未配置状态）。
+    pub fn config_set(&self, values: &HashMap<String, String>) -> Result<()> {
+        let conn = self.conn();
+        for (key, value) in values {
+            if value.is_empty() {
+                conn.execute("DELETE FROM config WHERE key = ?1", [key])
+                    .context("删除配置失败")?;
+            } else {
+                conn.execute(
+                    "INSERT INTO config(key, value) VALUES(?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, value],
+                )
+                .context("保存配置失败")?;
+            }
+        }
         Ok(())
     }
 

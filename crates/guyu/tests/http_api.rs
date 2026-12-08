@@ -1043,3 +1043,57 @@ async fn movie_task_without_episode_is_accepted() {
 
     assert_eq!(response.status, StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn create_task_skips_existing_episode_unless_force() {
+    let tree = tempfile::tempdir().expect("临时目录");
+    let root = tree.path();
+    let season = root.join("tv").join("凡人修仙传").join("Season 01");
+    std::fs::create_dir_all(&season).expect("建媒体目录");
+    std::fs::write(season.join("凡人修仙传 S01E203.mkv"), b"placeholder").expect("写入已有集");
+
+    let mut envs = std::collections::HashMap::new();
+    envs.insert(
+        "MEDIA_ROOT".to_string(),
+        root.to_string_lossy().into_owned(),
+    );
+    let config = Config::from_envs(envs).expect("配置应有效");
+    let h = harness_from_config(config, BusOptions::default(), None);
+
+    // 已有第 203 集 → 409 episode_exists，不重复下载
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "episode": 203})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.error_code(), "episode_exists");
+
+    // 没有的集照常创建
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "episode": 204})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+
+    // force 跳过检查
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "episode": 203, "force": true})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+
+    // 电影不受已有集检查影响
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "1917", "kind": "movie"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+}

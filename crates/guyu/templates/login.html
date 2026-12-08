@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>谷雨设置 · 登录</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #f4f5f7;
+      color: #1f2328;
+    }
+    main {
+      width: 100%;
+      max-width: 22rem;
+      margin: 1rem;
+      padding: 1.5rem;
+      background: #fff;
+      border: 1px solid #d8dbe0;
+      border-radius: 8px;
+    }
+    h1 { margin: 0 0 0.5rem; font-size: 1.25rem; }
+    p { margin: 0 0 1rem; color: #59636e; font-size: 0.9rem; }
+    code { background: #eef0f2; padding: 0 4px; border-radius: 4px; }
+    label { display: block; font-size: 0.9rem; margin-bottom: 1rem; }
+    input {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 0.25rem;
+      padding: 0.5rem;
+      border: 1px solid #d8dbe0;
+      border-radius: 6px;
+      font-size: 0.95rem;
+    }
+    button {
+      width: 100%;
+      padding: 0.5rem;
+      border: 0;
+      border-radius: 6px;
+      background: #1f6feb;
+      color: #fff;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    .error { color: #b42318; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>谷雨设置</h1>
+    <p>输入 API Key 进入配置页面。未修改过时默认 Key 是 <code>guyu</code>。</p>
+    {% if let Some(error) = error %}
+    <p class="error">{{ error }}</p>
+    {% endif %}
+    <form method="post" action="/settings/login">
+      <label>API Key
+        <input type="password" name="api_key" required autofocus autocomplete="current-password">
+      </label>
+      <button type="submit">登录</button>
+    </form>
+  </main>
+</body>
+</html>
