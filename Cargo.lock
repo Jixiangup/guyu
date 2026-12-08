@@ -889,6 +889,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tracing",
  "tracing-subscriber",
 ]
 

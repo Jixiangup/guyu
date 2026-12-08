@@ -134,6 +134,7 @@ fn on_demand(
     }
 
     let task: TaskView = decode(
+        &base,
         client
             .post(format!("{base}/api/v1/tasks"))
             .bearer_auth(&token)
@@ -155,6 +156,7 @@ fn on_demand(
 
         sleep(POLL_INTERVAL);
         task = decode(
+            &base,
             client
                 .get(format!("{base}/api/v1/tasks/{}", task.id))
                 .bearer_auth(&token)
@@ -220,19 +222,21 @@ fn parse_kind(kind: &str) -> anyhow::Result<MediaKind> {
 
 /// 解出 JSON 响应；非 2xx 时把 server 的统一错误结构翻成一句人话。
 fn decode<T: serde::de::DeserializeOwned>(
+    base: &str,
     response: reqwest::blocking::Response,
 ) -> anyhow::Result<T> {
     let status = response.status();
     let body = response.text().context("读取响应体失败")?;
     if !status.is_success() {
-        bail!("server 返回 {status}：{}", error_message(&body));
+        return Err(failure(base, status, &body));
     }
     serde_json::from_str(&body)
         .with_context(|| format!("响应不是预期的 JSON：{}", truncate(&body, 200)))
 }
 
-fn error_message(body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
+/// 非 2xx：优先用 server 的错误结构；404 说明目标地址根本不是 guyu server。
+fn failure(base: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let message = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
             value
@@ -240,8 +244,27 @@ fn error_message(body: &str) -> String {
                 .and_then(|error| error.get("message"))
                 .and_then(|message| message.as_str())
                 .map(str::to_string)
-        })
-        .unwrap_or_else(|| truncate(body, 200))
+        });
+
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return match message {
+            Some(message) => anyhow!(
+                "{base} 上没有 guyu 的接口（HTTP 404：{message}）：--url 或 GUYU_LISTEN_ADDR 指向的可能不是宿主端口"
+            ),
+            None => anyhow!(
+                "{base} 上没有 guyu 的接口（HTTP 404，响应不是 guyu 的 JSON 错误结构）：--url 或 GUYU_LISTEN_ADDR 指向的可能不是宿主端口"
+            ),
+        };
+    }
+
+    tracing::debug!(%status, body = %truncate(body, 300), "响应不是 guyu 的 JSON 错误结构");
+
+    match message {
+        Some(message) => anyhow!("server 返回 {status}：{message}"),
+        None => anyhow!(
+            "server 返回 {status}，响应不是 guyu 的 JSON 错误结构：--url 或 GUYU_LISTEN_ADDR 指向的可能不是宿主端口"
+        ),
+    }
 }
 
 fn truncate(text: &str, limit: usize) -> String {

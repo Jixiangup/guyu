@@ -818,7 +818,41 @@ async fn unknown_paths_return_json_404() {
         let reply = get(&h.app, uri).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
         assert_eq!(reply.error_code(), "route_not_found");
+        let message = reply.json()["error"]["message"]
+            .as_str()
+            .expect("message 是字符串")
+            .to_string();
+        assert!(
+            message.contains(uri),
+            "消息要带上出错路径（{uri}）：{message}"
+        );
     }
+}
+
+#[tokio::test]
+async fn route_not_found_hints_at_available_entry_points() {
+    let h = harness();
+
+    let root = get(&h.app, "/").await;
+    let message = root.json()["error"]["message"]
+        .as_str()
+        .expect("message 是字符串")
+        .to_string();
+    assert!(message.contains("GET /"), "{message}");
+    assert!(
+        message.contains("/healthz"),
+        "根路径要说清没有网页界面：{message}"
+    );
+
+    let wrong_prefix = get(&h.app, "/api/tasks").await;
+    let message = wrong_prefix.json()["error"]["message"]
+        .as_str()
+        .expect("message 是字符串")
+        .to_string();
+    assert!(
+        message.contains("/api/v1"),
+        "前缀写错要指出正确前缀：{message}"
+    );
 }
 
 #[tokio::test]
@@ -828,6 +862,14 @@ async fn unsupported_methods_return_405_with_allow() {
     let reply = delete(&h.app, "/api/v1/tasks").await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(reply.error_code(), "method_not_allowed");
+    let message = reply.json()["error"]["message"]
+        .as_str()
+        .expect("message 是字符串")
+        .to_string();
+    assert!(
+        message.contains("DELETE /api/v1/tasks"),
+        "消息要带上方法和路径：{message}"
+    );
     let allow = reply.header("allow");
     assert!(
         allow.contains("GET") && allow.contains("POST"),
