@@ -105,6 +105,21 @@ impl Engine {
         chosen: Option<&str>,
         error: Option<&str>,
     ) -> Result<()> {
+        match message {
+            Some(message) => tracing::info!(
+                task_id = %id,
+                stage = %stage.as_str(),
+                progress,
+                message,
+                "任务阶段变更"
+            ),
+            None => tracing::info!(
+                task_id = %id,
+                stage = %stage.as_str(),
+                progress,
+                "任务阶段变更"
+            ),
+        }
         self.state
             .update_task(id, stage, progress, message, candidates, chosen, error)?;
         self.emit(id);

@@ -30,6 +30,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 
 use crate::{engine::Engine, events::EventBus};
 
@@ -207,7 +208,10 @@ async fn authenticate(
 }
 
 /// 给每个请求分配追踪 ID：客户端带了合法的 `x-request-id` 就沿用，否则新生成。
-/// 响应头回写同一个值，错误体里再带一份，方便用户报问题时对照日志。
+/// 响应头回写同一个值，错误体里再带一份，每个请求完成时留一行访问日志。
+///
+/// 请求本身跑在带 `trace_id` 的 span 里，所以 handler 里打的日志都会自动带上它；
+/// 默认级别下 `4xx` 记 `warn`、`5xx` 记 `error`，健康检查只记 `debug`。
 async fn with_trace_id(request: Request, next: Next) -> Response {
     let trace_id = request
         .headers()
@@ -220,15 +224,28 @@ async fn with_trace_id(request: Request, next: Next) -> Response {
 
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let started = Instant::now();
 
-    let mut response = TRACE_ID.scope(trace_id.clone(), next.run(request)).await;
+    let span = tracing::info_span!(
+        "request",
+        trace_id = %trace_id,
+        method = %method,
+        path = %path,
+    );
+    let mut response = TRACE_ID
+        .scope(trace_id.clone(), next.run(request).instrument(span))
+        .await;
 
     if let Ok(value) = HeaderValue::from_str(&trace_id) {
         response.headers_mut().insert(TRACE_ID_HEADER, value);
     }
-    let status = response.status();
-    if status.is_client_error() || status.is_server_error() {
-        tracing::debug!(trace_id = %trace_id, %method, %path, status = status.as_u16(), "请求返回错误");
+
+    let status = response.status().as_u16();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if path == "/healthz" {
+        tracing::debug!(trace_id = %trace_id, %method, %path, status, elapsed_ms, "请求完成");
+    } else {
+        tracing::info!(trace_id = %trace_id, %method, %path, status, elapsed_ms, "请求完成");
     }
     response
 }

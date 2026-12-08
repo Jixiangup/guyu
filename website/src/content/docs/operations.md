@@ -162,10 +162,25 @@ server 会在启动时校验配置，下面几种情况会直接拒绝启动，�
 
 ## 日志
 
-宿主统一用 `tracing`，级别由 `RUST_LOG` 控制，默认 `guyu=info`：
+宿主统一用 `tracing`，级别由 `RUST_LOG` 控制，默认 `guyu=info`。默认级别下每个请求一行访问日志，任务每次阶段变更一行：
+
+```text
+INFO guyu_host::http: 请求完成 trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks status=201 elapsed_ms=10
+INFO request{trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks}: guyu_host::http::tasks: 任务已创建 task_id=1
+INFO guyu_host::engine: 任务阶段变更 task_id=1 stage=searching progress=10 message=正在搜索
+```
+
+两套定位方式：
+
+- **用户报了 `trace_id`**（错误体里的 `trace_id` 或响应头 `X-Request-Id`）：`grep b00bfbe11216eb11`。能查到那次请求的 method / path / 状态码 / 耗时，以及它创建的任务 id。
+- **任务卡住或失败**：`grep 'task_id=42'`（或旧日志里的 `任务 42`），看它走到哪个阶段、最后一条 `message` 是什么。
+
+请求日志里带 `trace_id` 是因为每个请求跑在名为 `request` 的 span 里，handler 打的日志会自动继承它；流水线在 worker 线程里跑，用 `task_id` 串联。`/healthz` 只在 `debug` 级别记录，避免探针刷屏。
+
+要更细的日志：
 
 ```sh
-RUST_LOG=guyu=debug cargo run   # HTTP、事件、worker 与流水线各阶段的进出
+RUST_LOG=guyu=debug cargo run   # 健康检查、webhook 投递、索引轮询等细节
 RUST_LOG=guyu=trace cargo run   # 再加上扩展调用的细节
 ```
 
