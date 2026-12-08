@@ -37,6 +37,7 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
+fastrand = "2"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"

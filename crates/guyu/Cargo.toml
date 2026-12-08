@@ -16,6 +16,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 dotenvy.workspace = true
+fastrand.workspace = true
 futures-util.workspace = true
 guyu-core = { path = "../core" }
 guyu-wasm-abi = { path = "../wasm-abi" }

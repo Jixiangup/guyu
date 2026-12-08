@@ -23,7 +23,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State},
-    http::{HeaderMap, header, request::Parts},
+    http::{HeaderMap, HeaderValue, header, request::Parts},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -37,6 +37,20 @@ use self::error::ApiError;
 
 /// 请求体上限。
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// 响应头里回写追踪 ID，错误体里也会带同一份。
+pub const TRACE_ID_HEADER: &str = "x-request-id";
+
+tokio::task_local! {
+    /// 当前请求的追踪 ID。错误对象在请求作用域里构造，因此能取到它；
+    /// 日志和错误体用同一个值，用户报问题时可以直接对照。
+    static TRACE_ID: String;
+}
+
+/// 当前请求的追踪 ID；不在请求作用域里（例如单元测试直接构造错误）时返回 `None`。
+pub(crate) fn current_trace_id() -> Option<String> {
+    TRACE_ID.try_with(|trace_id| trace_id.clone()).ok()
+}
 
 /// 默认限流：每个令牌每 60 秒 600 次，批量接口里每个元素单独计一次。
 pub const DEFAULT_RATE_LIMIT: u32 = 600;
@@ -160,6 +174,7 @@ pub fn router(app: AppState) -> Router {
         .fallback(error::route_not_found)
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(with_trace_id))
         .with_state(app)
 }
 
@@ -189,6 +204,46 @@ async fn authenticate(
         return Err(ApiError::unauthorized("令牌无效"));
     }
     Ok(next.run(request).await)
+}
+
+/// 给每个请求分配追踪 ID：客户端带了合法的 `x-request-id` 就沿用，否则新生成。
+/// 响应头回写同一个值，错误体里再带一份，方便用户报问题时对照日志。
+async fn with_trace_id(request: Request, next: Next) -> Response {
+    let trace_id = request
+        .headers()
+        .get(TRACE_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| is_valid_trace_id(value))
+        .map(str::to_owned)
+        .unwrap_or_else(new_trace_id);
+
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+
+    let mut response = TRACE_ID.scope(trace_id.clone(), next.run(request)).await;
+
+    if let Ok(value) = HeaderValue::from_str(&trace_id) {
+        response.headers_mut().insert(TRACE_ID_HEADER, value);
+    }
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        tracing::debug!(trace_id = %trace_id, %method, %path, status = status.as_u16(), "请求返回错误");
+    }
+    response
+}
+
+/// 只接受 ASCII 字母、数字和 `-_.`，长度 1 到 64：够用，也不会把控制字符写进日志。
+fn is_valid_trace_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn new_trace_id() -> String {
+    format!("{:016x}", fastrand::u64(..))
 }
 
 async fn rate_limit(

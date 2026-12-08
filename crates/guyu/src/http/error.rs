@@ -26,6 +26,9 @@ pub struct ErrorObject {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// 本次请求的追踪 ID，与响应头 `x-request-id` 相同；客户端报问题时带上。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +55,7 @@ impl ApiError {
                 code,
                 message: message.into(),
                 details: None,
+                trace_id: crate::http::current_trace_id(),
             },
             retry_after: None,
             challenge: false,
@@ -171,7 +175,11 @@ impl ApiError {
 
     /// 500：未预期的服务端故障。细节只进日志，响应里不暴露堆栈、SQL 和内部路径。
     pub fn internal(cause: impl std::fmt::Display) -> Self {
-        error!("请求处理失败:{cause}");
+        let trace_id = crate::http::current_trace_id();
+        error!(
+            trace_id = trace_id.as_deref().unwrap_or("-"),
+            "请求处理失败:{cause}"
+        );
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",

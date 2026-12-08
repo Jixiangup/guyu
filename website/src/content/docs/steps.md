@@ -72,7 +72,7 @@ curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
 | `share_url` | 否 | 给了就**跳过搜索**，直接把这个链接当唯一候选，必须是 http 或 https |
 | `decision_params` | 否 | 一个 JSON **字符串**。给决策插件的参数见第 5 节；补全任务里 `{"tmdb_id": 数字}` 用来指定 TMDb 上的剧 |
 
-- 未知字段直接拒绝；校验失败返回 `422`，响应体是 `{"error":{"code","message","details"}}`。
+- 未知字段直接拒绝；校验失败返回 `422`，响应体是 `{"error":{"code","message","details","trace_id"}}`。
 - 成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是任务当前状态（`stage` 为 `queued`）。
 - `Idempotency-Key`：24 小时内同一个键重复提交，返回第一次的结果，不会建出第二个任务；只缓存成功响应。
 - 所有 `/api/v1/*` 都要带 `Authorization: Bearer <GUYU_API_TOKEN>`，不收放在 URL 里的 token。每个令牌每 60 秒最多 600 次请求。

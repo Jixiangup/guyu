@@ -32,6 +32,8 @@ info:
       `error.details.retry_after` 给出等待秒数。
     - 未知路径返回 404 `route_not_found`，方法不支持返回 405 `method_not_allowed` 并带
       `Allow` 头，响应体都是统一的错误结构。
+    - 每个响应都带 `X-Request-Id`，错误体里的 `trace_id` 与它相同；客户端可以自己传
+      `X-Request-Id`（`[A-Za-z0-9._-]{1,64}`），服务端沿用并写进日志。
   license:
     name: MIT
     identifier: MIT
@@ -1646,6 +1648,12 @@ components:
           description: |
             字段级校验错误，键为字段名、值为原因；无内容时省略。
             批量结果里被限流的元素，`details.retry_after` 是等待的秒数。
+        trace_id:
+          type: string
+          description: |
+            本次请求的追踪 ID，与响应头 `X-Request-Id` 相同，服务端日志里用同一个值。
+            报问题时带上它；客户端带了合法的 `X-Request-Id` 时沿用客户端的值。
+          examples: ['6f1c0d2a9b7e4a51']
 
     BatchItemResult:
       type: object

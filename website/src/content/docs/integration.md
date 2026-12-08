@@ -50,7 +50,8 @@ curl -s "$GUYU_URL/healthz"
 - **不启用 CORS**。浏览器页面不能直接调用，需要自建反向代理（见[第 9 节](#9-浏览器与反向代理)）。
 - 每个 token 固定窗口 60 秒 600 次，批量接口每个元素单独计一次。
 - 任务 id 是数字字符串，如 `"42"`。时间都是毫秒时间戳。
-- 未知路径返回 404 `route_not_found`，方法不支持返回 405 `method_not_allowed` 并带 `Allow` 头。所有错误体都是 `{"error": {"code", "message", "details"}}`。
+- 未知路径返回 404 `route_not_found`，方法不支持返回 405 `method_not_allowed` 并带 `Allow` 头。所有错误体都是 `{"error": {"code", "message", "details", "trace_id"}}`。
+- 每个响应都带 `X-Request-Id`，错误体里的 `trace_id` 与它相同；客户端可以自己传 `X-Request-Id`（`[A-Za-z0-9._-]{1,64}`），服务端会沿用并写进日志。
 
 不带 token 会得到 401：
 
@@ -62,7 +63,7 @@ curl -i "$GUYU_URL/api/v1/tasks"
 
 ## 2. 创建任务与轮询
 
-创建一个任务。`title`（非空，最多 200 个字符）和 `kind`（`tv` / `movie` / `anime`）必填，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 插件，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`：
+创建一个任务。`title`（非空，最多 200 个字符）必填，`kind`（`tv` / `movie` / `anime`）可省略、由宿主按 `ANIME_TITLES` 推断，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 插件，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`：
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
@@ -431,7 +432,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 
 ## 11. 错误处理
 
-按 `error.code` 分支，不要解析 `message`。同一个状态码下可能有多个 `code`，先看状态码定大类，再看 `code`：
+按 `error.code` 分支，不要解析 `message`。同一个状态码下可能有多个 `code`，先看状态码定大类，再看 `code`。报问题时带上 `error.trace_id`（或响应头 `X-Request-Id`），能直接对上服务端日志：
 
 | `code` | 状态 | 怎么处理 |
 | --- | --- | --- |

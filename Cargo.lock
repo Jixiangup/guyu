@@ -855,6 +855,7 @@ dependencies = [
  "anyhow",
  "axum",
  "dotenvy",
+ "fastrand",
  "futures-util",
  "guyu-core",
  "guyu-wasm-abi",

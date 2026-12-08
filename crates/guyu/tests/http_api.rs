@@ -64,6 +64,42 @@ async fn api_requires_bearer_token() {
 }
 
 #[tokio::test]
+async fn every_response_carries_a_trace_id_and_errors_echo_it() {
+    let h = harness();
+
+    let ok = get(&h.app, "/api/v1/tasks").await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let trace_id = ok.header("x-request-id").to_string();
+    assert_eq!(trace_id.len(), 16, "自生成的追踪 ID 是 16 位十六进制");
+    assert!(trace_id.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let unknown = get(&h.app, "/api/v1/nope").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    let header = unknown.header("x-request-id").to_string();
+    assert_eq!(unknown.json()["error"]["trace_id"], header);
+}
+
+#[tokio::test]
+async fn client_supplied_trace_id_is_reused_when_valid() {
+    let h = harness();
+
+    let mut supplied = request(Method::GET, "/api/v1/tasks", Some(TOKEN), None);
+    supplied
+        .headers_mut()
+        .insert("x-request-id", "client-42.ab_c".parse().expect("合法头值"));
+    let reply = send(&h.app, supplied).await;
+    assert_eq!(reply.header("x-request-id"), "client-42.ab_c");
+
+    let mut invalid = request(Method::GET, "/api/v1/tasks", Some(TOKEN), None);
+    invalid.headers_mut().insert(
+        "x-request-id",
+        "bad id with spaces".parse().expect("合法头值"),
+    );
+    let reply = send(&h.app, invalid).await;
+    assert_ne!(reply.header("x-request-id"), "bad id with spaces");
+}
+
+#[tokio::test]
 async fn write_endpoints_require_auth_too() {
     let h = harness();
     let reply = send(

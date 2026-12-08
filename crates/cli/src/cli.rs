@@ -236,20 +236,22 @@ fn decode<T: serde::de::DeserializeOwned>(
 
 /// 非 2xx：优先用 server 的错误结构；拿不到结构化错误时说明目标可能不是宿主。
 fn failure(base: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let message = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(|message| message.as_str())
-                .map(str::to_string)
-        });
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let field = |pointer: &str| {
+        parsed
+            .as_ref()
+            .and_then(|value| value.pointer(pointer))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
 
     tracing::debug!(%status, body = %truncate(body, 300), "响应不是 guyu 的 JSON 错误结构");
 
-    match message {
-        Some(message) => anyhow!("server 返回 {status}：{message}"),
+    match field("/error/message") {
+        Some(message) => match field("/error/trace_id") {
+            Some(trace_id) => anyhow!("server 返回 {status}：{message}（trace_id: {trace_id}）"),
+            None => anyhow!("server 返回 {status}：{message}"),
+        },
         None => {
             anyhow!("server 返回 {status}：响应不是 guyu 的 JSON 错误结构，{base} 可能不是宿主端口")
         }

@@ -85,7 +85,8 @@
   "error": {
     "code": "task_not_found",
     "message": "任务 42 不存在",
-    "details": {}
+    "details": {},
+    "trace_id": "6f1c0d2a9b7e4a51"
   }
 }
 ```
@@ -93,6 +94,7 @@
 - `code` 是稳定的机器可读标识，snake_case，发布后不随文案改动。调用方按 `code` 分支，不解析 `message`。
 - `message` 面向人，可翻译，不承载程序判断逻辑。
 - `details` 用于字段级校验错误，键为字段名、值为原因；无内容时省略该键。
+- `trace_id` 是本次请求的追踪 ID，与响应头 `X-Request-Id` 相同，服务端日志里用同一个值。客户端报问题时带上它；客户端带了合法的 `X-Request-Id` 就沿用，否则服务端生成。所有响应都带 `X-Request-Id`，只有错误体里重复一份。
 
 单条接口的响应体**永远不套 `results`、`summary`**。成功时直接返回资源对象（或 204 无响应体），失败时返回上面的 `error` 对象，两种形状互斥且可区分：有 `error` 键即失败。
 
