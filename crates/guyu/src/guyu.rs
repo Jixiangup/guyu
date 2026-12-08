@@ -2,7 +2,7 @@
 //!
 //! 宿主只对外提供 HTTP API 与事件出口（WebSocket / SSE / webhook），
 //! 聊天 bot、社区前端等接入方都是外部进程，业务全走 HTTP，见 [`http`]。
-//! `main.rs` 只负责解析参数再调用本 crate 的 `serve` / `on_demand` / `doctor`。
+//! 命令行工具在 `guyu-cli` crate，它依赖本库并持有所有 CLI 逻辑。
 //!
 //! 相邻 crate：`guyu-core` 提供领域类型与统一事件 [`guyu_core::TaskEvent`]，
 //! `guyu-wasm-abi` 负责宿主与 WASM 扩展之间的类型转换。
@@ -41,7 +41,7 @@ pub mod transport;
 pub mod webhook;
 
 pub use config::Config;
-pub use engine::{Engine, on_demand};
+pub use engine::Engine;
 pub use extension::{EngineHandle, ExtensionRegistry};
 pub use manifests::load_manifests;
 pub use state::State;
@@ -51,7 +51,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use tracing::info;
 
-/// `guyu serve`：构建事件总线、启动 worker 与 HTTP 服务，直到收到关停信号。
+/// server 主循环：构建事件总线、启动 worker 与 HTTP 服务，直到收到关停信号。
 ///
 /// # Errors
 ///
@@ -83,7 +83,7 @@ pub fn doctor() -> Result<()> {
         if config.api_token.is_some() {
             "已配置"
         } else {
-            "未配置（serve 将拒绝启动）"
+            "未配置（server 将拒绝启动）"
         }
     );
     println!(

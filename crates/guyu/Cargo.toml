@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# 库入口与 crate 目录同名；main.rs 是 CLI 薄壳，逻辑都在库里便于测试
 [lib]
 name = "guyu_host"
 path = "src/guyu.rs"
@@ -16,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-clap.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
 guyu-core = { path = "../core" }

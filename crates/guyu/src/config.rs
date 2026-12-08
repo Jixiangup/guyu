@@ -6,7 +6,12 @@
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use guyu_core::ExtensionManifest;
+use guyu_core::{ExtensionManifest, MediaKind};
+
+/// 一次补全任务最多处理的缺集数的默认值。
+pub const DEFAULT_COMPLETE_LIMIT: usize = 10;
+/// `GUYU_COMPLETE_LIMIT` 允许的上限，防止一次任务把网盘和磁盘撑爆。
+pub const MAX_COMPLETE_LIMIT: usize = 100;
 
 /// 监听地址的默认值：只绑本机回环，管理接口默认不对外开放。
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
@@ -26,7 +31,8 @@ pub struct Config {
     /// 此时务必配好 `GUYU_API_TOKEN` 并放在反向代理或内网之后。
     pub listen_addr: SocketAddr,
     /// `/api/v1/*` 的 Bearer 鉴权令牌。环境变量 `GUYU_API_TOKEN`；无默认值；
-    /// `serve` 必填（缺失时拒绝启动），`doctor` 与 `on-demand` 不需要。建议至少 16 位随机字符。
+    /// server 必填（缺失时拒绝启动），`guyu-cli on-demand` 也必须带同一个令牌；`doctor` 不强制。
+    /// 建议至少 16 位随机字符。
     pub api_token: Option<String>,
     /// 全局 webhook 回调地址。环境变量 `GUYU_WEBHOOK_URL`；无默认值；可选，
     /// 配置时必须同时配置 `GUYU_WEBHOOK_SECRET`。
@@ -34,6 +40,10 @@ pub struct Config {
     /// webhook 签名密钥（HMAC-SHA256 的 key）。环境变量 `GUYU_WEBHOOK_SECRET`；无默认值；
     /// 仅在配置了 `GUYU_WEBHOOK_URL` 时必填。
     pub webhook_secret: Option<String>,
+    /// 补全任务（不带集号的 tv/anime 任务）一次最多补多少集。环境变量 `GUYU_COMPLETE_LIMIT`；
+    /// 默认 [`DEFAULT_COMPLETE_LIMIT`]；可选；取值 1 到 [`MAX_COMPLETE_LIMIT`]。每一集约 1 到 2 GB，
+    /// 缺得多就多跑几次任务，而不是一次全拉。
+    pub complete_limit: usize,
     /// 全部环境变量（按 manifest env_keys 注入扩展）
     pub envs: HashMap<String, String>,
 }
@@ -72,6 +82,19 @@ impl Config {
             format!("GUYU_LISTEN_ADDR={listen_raw} 不是合法的 ip:port，例如 {DEFAULT_LISTEN_ADDR}")
         })?;
 
+        let complete_limit = match opt("GUYU_COMPLETE_LIMIT") {
+            None => DEFAULT_COMPLETE_LIMIT,
+            Some(raw) => raw
+                .parse::<usize>()
+                .ok()
+                .filter(|value| (1..=MAX_COMPLETE_LIMIT).contains(value))
+                .with_context(|| {
+                    format!(
+                        "GUYU_COMPLETE_LIMIT={raw} 不合法，应是 1 到 {MAX_COMPLETE_LIMIT} 的整数，默认 {DEFAULT_COMPLETE_LIMIT}"
+                    )
+                })?,
+        };
+
         Ok(Self {
             media_root: dir("MEDIA_ROOT", "media"),
             extensions_dir: dir("EXTENSIONS_DIR", "dist/extensions"),
@@ -81,6 +104,7 @@ impl Config {
             api_token: opt("GUYU_API_TOKEN"),
             webhook_url: opt("GUYU_WEBHOOK_URL"),
             webhook_secret: opt("GUYU_WEBHOOK_SECRET"),
+            complete_limit,
             envs,
         })
     }
@@ -95,6 +119,21 @@ impl Config {
             "缺少 GUYU_API_TOKEN：serve 要求所有 /api/v1 请求带 Bearer 令牌，拒绝在无鉴权下启动。\
              请在 .env 或环境变量里设置一个随机串，例如 GUYU_API_TOKEN=$(openssl rand -hex 24)"
         })
+    }
+
+    /// 建任务时省略 `kind` 的默认判定：片名在 `ANIME_TITLES` 里就是动画，其余按剧集处理。
+    ///
+    /// `ANIME_TITLES` 是逗号分隔的片名列表，按整串精确匹配，不做模糊或大小写归一。
+    pub fn media_kind_for(&self, title: &str) -> MediaKind {
+        let is_anime = self
+            .envs
+            .get("ANIME_TITLES")
+            .is_some_and(|list| list.split(',').any(|entry| entry.trim() == title));
+        if is_anime {
+            MediaKind::Anime
+        } else {
+            MediaKind::Tv
+        }
     }
 
     /// 取全局 webhook 目标 `(url, secret)`。

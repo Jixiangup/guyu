@@ -22,8 +22,10 @@ mindmap
       只保留夸克候选
       最多 30 个
     校验 validator-pansou
-      检测分享链接是否还有效
-      剔除失效候选
+      PanSou 检测分享链接是否还有效
+      指定集号时逐个查看分享的真实内容
+      只保留确实含有目标集文件的候选
+      被清空或取消的分享在这里剔除
     决策 decider
       decider-auto 选第一个
       decider-user-choice 等人通过 HTTP 确认
@@ -77,8 +79,9 @@ flowchart TD
 
 | 步骤 | 插件 | 必需的配置 | 说明 |
 | --- | --- | --- | --- |
+| 补全元数据 | `metadata-tmdb` | `TMDB_API_KEY`（可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`、`GUYU_COMPLETE_LIMIT`） | 只有不带集号的 tv/anime 任务用到；详见 [流程逐步详解](/docs/steps) |
 | 搜索 | `search-pansou` | `PANSOU_BASE_URL`、`PANSOU_USER`、`PANSOU_PASSWORD` | PanSou 开启认证时必填账号密码 |
-| 校验 | `validator-pansou` | 同上 | 复用 PanSou 的链接检测接口 |
+| 校验 | `validator-pansou` | 同上 | 先用 PanSou 检测链接，再（指定了集号时）查看分享内容，只留下确实含该集的候选。查看分享不需要夸克 Cookie |
 | 决策 | `decider-auto` 等 | 无（`decider-ai` 需要 `AI_*`） | `--strategy auto` 选第一个候选 |
 | 转存 | `transfer-quark` | `QUARK_COOKIE` | 与 OpenList 里 Quark 存储用同一个账号 |
 | 下载 | `downloader-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`OPENLIST_ROOT` | `OPENLIST_ROOT` 必须等于 OpenList 里 Quark 存储的挂载路径 |
@@ -90,11 +93,13 @@ flowchart TD
 
 ## 4. 快速验证一集
 
-在仓库根执行。前置条件：已按 [快速开始](/docs/quickstart) 构建插件，`.env` 已填好上表的变量。
+前置条件：已按 [快速开始](/docs/quickstart) 构建插件，`.env` 已填好上表的变量，server 已在另一个终端跑起来（`cargo run`）。
 
 ```sh
-cargo run -p guyu -- on-demand "凡人修仙传" 202 --strategy auto --link "https://pan.quark.cn/s/xxxxxxxxxxxx"
+cargo run -p guyu-cli -- on-demand "凡人修仙传" 202 --strategy auto --link "https://pan.quark.cn/s/xxxxxxxxxxxx"
 ```
+
+CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径；它只负责提交和跟踪，流水线在 server 进程里执行。
 
 - `--link` 跳过搜索，直接用你指定的分享。不带它时走完整的搜索 → 校验 → 决策。
 - 集号用分享里文件名的编号（本例的文件名是 `…S01E202…`，是跨季累计编号）。
@@ -117,13 +122,14 @@ cargo run -p guyu -- on-demand "凡人修仙传" 202 --strategy auto --link "htt
 
 ## 5. 已知限制
 
-- **自动决策不看分享内容**：`decider-auto` 只选第一个候选。分享里没有目标集时，`transfer-quark` 会放弃并报 `分享内没有第 N 集`，不会往网盘里存无关内容。想稳妥时用 `--link` 指定分享。
+- **集号要写出来才会按内容过滤**：命令里带集号时，`validator-pansou` 会查看分享内容并剔除不含该集的候选；不带集号（补缺集）时不做这一步。查看次数有上限（最多 15 个分享、命中 4 个就停），所以搜索结果特别多时只有靠前的候选会被检查。
+- **`decider-auto` 仍然只选排序第一的候选**，不会在转存失败后自动换下一个。
 - **集号编号方式**：分享里常见两种，`S01E203`（跨季累计）和按季编号。目前只按文件名里的数字匹配，不做换算。
 - **只处理夸克**：`search-pansou` 只保留夸克候选，因为现在唯一的转存插件是 `transfer-quark`。
 - **Jellyfin 的元数据依赖出网**：Jellyfin 从 TMDb 取简介和海报，所在主机没有出网时条目只有文件名，扫描还会被超时拖慢。给容器配代理即可，代理进程若跑在别的机器上，那台机器关机就会让元数据刷新重新失败。
 - **浏览器播放 4K HEVC 会走转码**：浏览器通常只直通 H.264，Jellyfin 对这类文件返回「不能直接播放、可以转码」；没有硬件加速时转码走 CPU，较慢。
 - **Jellyfin 只配了电视节目库时**，电影会写到 `movies/` 下但不会被索引，需要自己添加电影库。
-- **`serve` 模式下的完整流程**（HTTP 提交任务 → 事件推送）：本文的实测只覆盖 `on-demand`，`serve` 下走完整流水线**未实测**。
+- **经 HTTP 提交的完整流水线**：`guyu-cli` 现在也走 `POST /api/v1/tasks`，但重构后只用空扩展目录验证过提交、4xx 与失败传播，带真实凭据的整条链路没有重跑。
 
 ## 6. 已验证与未验证
 
@@ -131,7 +137,7 @@ cargo run -p guyu -- on-demand "凡人修仙传" 202 --strategy auto --link "htt
 
 - 已验证：转存、经 OpenList 下载（1.4 GB，约 50 秒）、整理、发布（经 OpenList 的 Local 存储上传到 NAS，约 56 秒，上传后大小核对一致）、Jellyfin 扫描并确认索引、媒体流和 TMDb 元数据都在。
 - 只有单元测试覆盖：「目标已存在且大小一致则跳过」与目标目录不可写时的报错路径，没有对真实服务触发过。
-- 未验证：`serve` 模式下通过 HTTP 提交任务走完整流程；发布插件在 OpenList 令牌权限不足、磁盘写满时的表现；用 SMB/NFS 等其他方式共享目录的部署。
+- 未验证：带真实凭据、经 HTTP 提交的完整流水线（`guyu-cli` 重构后未重跑）；发布插件在 OpenList 令牌权限不足、磁盘写满时的表现；用 SMB/NFS 等其他方式共享目录的部署。
 
 OpenList 容器以非 root 用户（uid 1001）运行，所以媒体目录的属主要改成 1001，否则 Local 存储写不进去。这一步的做法见 [4.1 节](#41-宿主与媒体库不在同一台机器)。
 

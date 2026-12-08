@@ -26,12 +26,16 @@ updated: 2026.12.07
 | `OPENLIST_URL` | `downloader-openlist` | 空 | OpenList 地址 |
 | `OPENLIST_TOKEN` | `downloader-openlist` | 空 | OpenList 设置页里的 API Token |
 | `OPENLIST_ROOT` | `downloader-openlist` | 空（示例 `/quark-tv`） | 从哪个挂载路径取文件 |
+| `TMDB_API_KEY` | `metadata-tmdb` | 空 | TMDb 的 v3 API Key 或 v4 读取令牌；补全缺集（不带集号的 tv/anime 任务）必需 |
+| `TMDB_BASE_URL` | `metadata-tmdb` | `https://api.themoviedb.org` | 可改成镜像或代理地址 |
+| `TMDB_LANGUAGE` | `metadata-tmdb` | `zh-CN` | 元数据语言 |
+| `GUYU_COMPLETE_LIMIT` | 宿主 | `10` | 一次补全任务最多补几集（1 到 100）；每集约 1 到 2 GB，缺得多就多提交几次 |
 | `PUBLISH_OPENLIST_ROOT` | `publisher-openlist` | 空 | 成品要送到的 OpenList 挂载路径，如 `/nas-media`；该存储须是可写的 Local 存储，且根目录就是 Jellyfin 媒体库根。不填则跳过发布（宿主与媒体库在同一台机器时） |
 | `JELLYFIN_URL` | `notifier-jellyfin` | 空 | Jellyfin 地址 |
 | `JELLYFIN_API_KEY` | `notifier-jellyfin` | 空 | Jellyfin 控制台生成的 API Key |
 | `JELLYFIN_MEDIA_ROOT` | `notifier-jellyfin` | 空 | Jellyfin 容器内看到的媒体根；与 `MEDIA_ROOT` 一致时留空 |
-| `GUYU_LISTEN_ADDR` | 宿主 | `127.0.0.1:8080` | `guyu serve` 的 HTTP 监听地址，可选 |
-| `GUYU_API_TOKEN` | 宿主 | 空 | `/api/v1/*` 的 Bearer token，`serve` **必填** |
+| `GUYU_LISTEN_ADDR` | 宿主 | `127.0.0.1:8080` | server 的 HTTP 监听地址，可选 |
+| `GUYU_API_TOKEN` | 宿主 | 空 | `/api/v1/*` 的 Bearer token，server **必填** |
 | `GUYU_WEBHOOK_URL` | 宿主 | 空 | 事件推送的目标地址，可选；必须和 `GUYU_WEBHOOK_SECRET` 同时配置 |
 | `GUYU_WEBHOOK_SECRET` | 宿主 | 空 | Webhook 签名密钥，可选；必须和 `GUYU_WEBHOOK_URL` 同时配置 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | `decider-ai` | 空 | OpenAI 兼容接口，可选；不填则该插件只注册不启用 |
@@ -39,11 +43,11 @@ updated: 2026.12.07
 
 ## HTTP 服务与事件推送
 
-下面四个 `GUYU_*` 变量只影响 `guyu serve`。`guyu on-demand` 是本地命令，不监听端口，也不需要 token。宿主不读取任何聊天平台的凭据，Telegram 等接入方是外部进程，自己管自己的凭据和出网，见[接入方开发指南](/docs/integration/)。
+下面四个 `GUYU_*` 变量只影响 server（`cargo run` / `guyu`）。`guyu-cli on-demand` 是 server 的 HTTP 客户端，同样要带 `GUYU_API_TOKEN`，但自己不监听端口；`guyu-cli doctor` 不需要 token。宿主不读取任何聊天平台的凭据，Telegram 等接入方是外部进程，自己管自己的凭据和出网，见[接入方开发指南](/docs/integration/)。
 
 ### `GUYU_LISTEN_ADDR`
 
-- 作用：`guyu serve` 的 HTTP 监听地址，格式 `host:port`。
+- 作用：server 的 HTTP 监听地址，格式 `host:port`。
 - 默认值：`127.0.0.1:8080`，只接受本机连接。
 - 必填：否。接入方和宿主不在同一台机器时才需要改，例如容器里监听 `0.0.0.0:8080`。**不要直接暴露到公网**，见[部署](/docs/deployment/)。
 
@@ -51,14 +55,14 @@ updated: 2026.12.07
 
 - 作用：所有 `/api/v1/*` 请求要带的 `Authorization: Bearer <token>`。`GET /healthz` 不需要。
 - 默认值：无。
-- 必填：`guyu serve` 必填，未配置时拒绝启动。`guyu doctor` 不强制，但会提示未配置。
+- 必填：server 必填，未配置时拒绝启动。`guyu-cli doctor` 不强制，但会提示未配置。
 - 建议：至少 16 个字符的随机串，例如 `openssl rand -hex 16`。
 
 ### `GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET`
 
 - 作用：在任务阶段变更和终态时，向 `GUYU_WEBHOOK_URL` 发 `POST`，请求头 `X-Guyu-Signature` 是以 `GUYU_WEBHOOK_SECRET` 为 key 对请求体做的 HMAC-SHA256。验签方法见[接入方开发指南](/docs/integration/#7-webhook-推送可选)。
 - 默认值：无，不配置就不推送。
-- 必填：否，但**必须成对**。只配其中一个，`guyu serve` 拒绝启动。
+- 必填：否，但**必须成对**。只配其中一个，server 拒绝启动。
 - 建议：`GUYU_WEBHOOK_SECRET` 同样用至少 16 个字符的随机串。
 - 另一种方式：运行时调 `POST /api/v1/webhooks` 注册，注册信息保存在 SQLite 里，与这两个变量可以同时存在。
 

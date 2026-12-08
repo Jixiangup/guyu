@@ -30,6 +30,11 @@ pub mod downloader {
     wasmtime::component::bindgen!({ path: "../../wit", world: "downloader-extension" });
 }
 
+/// 元数据扩展 world
+pub mod metadata {
+    wasmtime::component::bindgen!({ path: "../../wit", world: "metadata-extension" });
+}
+
 /// 发布扩展 world
 pub mod publisher {
     wasmtime::component::bindgen!({ path: "../../wit", world: "publisher-extension" });
@@ -43,7 +48,7 @@ pub mod notifier {
 /// 为每个 world 的生成类型与 guyu_core 本地类型建立双向转换。
 ///
 /// bindgen! 为每个 world 重复生成 `guyu::abi::*` 类型（各模块互不相同），
-/// 因此用宏为 7 个 world 各展开一份 From 实现。
+/// 因此用宏为 8 个 world 各展开一份 From 实现。
 macro_rules! define_conversions {
     ($m:ident) => {
         impl From<guyu_core::MediaKind> for $m::guyu::abi::types::MediaKind {
@@ -295,6 +300,25 @@ macro_rules! define_conversions {
             }
         }
 
+        impl From<guyu_core::SeriesInfo> for $m::guyu::abi::types::SeriesInfo {
+            fn from(v: guyu_core::SeriesInfo) -> Self {
+                Self {
+                    name: v.name,
+                    latest_aired: v.latest_aired,
+                    aired: v.aired,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::SeriesInfo> for guyu_core::SeriesInfo {
+            fn from(v: $m::guyu::abi::types::SeriesInfo) -> Self {
+                Self {
+                    name: v.name,
+                    latest_aired: v.latest_aired,
+                    aired: v.aired,
+                }
+            }
+        }
+
         impl From<guyu_core::PublishedFile> for $m::guyu::abi::types::PublishedFile {
             fn from(v: guyu_core::PublishedFile) -> Self {
                 Self {
@@ -316,11 +340,12 @@ macro_rules! define_conversions {
     };
 }
 
-// 顶层展开 7 份（模块名是 crate 根可见的 pub mod）
+// 顶层展开 8 份（模块名是 crate 根可见的 pub mod）
 define_conversions!(search);
 define_conversions!(validator);
 define_conversions!(decider);
 define_conversions!(transfer);
 define_conversions!(downloader);
 define_conversions!(publisher);
+define_conversions!(metadata);
 define_conversions!(notifier);

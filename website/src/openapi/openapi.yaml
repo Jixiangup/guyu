@@ -5,11 +5,11 @@ info:
   version: 0.1.0-draft
   summary: 全自动点播引擎的任务、事件与 Webhook 接口。
   description: |
-    谷雨的 HTTP 接口契约。宿主（`guyu serve`）监听 HTTP，接入方（聊天机器人、
+    谷雨的 HTTP 接口契约。宿主（二进制 `guyu`，`cargo run` 启动）监听 HTTP，接入方（聊天机器人、
     社区前端、脚本）都是外部客户端进程：入站走 HTTP，出站事件走 WebSocket（主）、
     SSE（备）、Webhook（可选）或轮询（兜底）。
 
-    **状态：草案。** 接口已在 `guyu serve` 中实现，版本号仍是 `0.1.0-draft`，
+    **状态：草案。** 接口已在宿主中实现，版本号仍是 `0.1.0-draft`，
     正式版本前字段与状态码可能调整。
 
     形状遵循仓库的接口规范，与本文件冲突时以本文件为准：
@@ -24,7 +24,7 @@ info:
     通用约定：
 
     - 认证：除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_TOKEN>`。
-      `GUYU_API_TOKEN` 未配置时 `guyu serve` 拒绝启动。
+      `GUYU_API_TOKEN` 未配置时宿主拒绝启动。
     - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
     - 不启用 CORS。浏览器直连需要自建反向代理，由代理注入 `Authorization` 头。
     - 限流：每个 token 固定窗口 60 秒 600 次。批量接口每个元素单独计一次。
@@ -150,7 +150,7 @@ paths:
         带 `Idempotency-Key` 时，24 小时内同键同请求体返回首次的响应并附 `Idempotent-Replayed: true`；
         同键不同请求体返回 409 `idempotency_key_reused`。只缓存成功响应，失败的请求可以原样重试。
 
-        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；
+        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；`tv`/`anime` 不传 `episode` 就是补全任务，没有安装 metadata 插件时返回 422 `episode_required`；
         `title` 为空或超过 200 个字符返回 422 `invalid_field`。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -883,7 +883,7 @@ components:
       type: http
       scheme: bearer
       description: |
-        令牌是启动 `guyu serve` 时配置的 `GUYU_API_TOKEN`。认证信息只从 `Authorization` 头读取，不接受 query 参数传 token。
+        令牌是启动宿主时配置的 `GUYU_API_TOKEN`。认证信息只从 `Authorization` 头读取，不接受 query 参数传 token。
 
   parameters:
     TaskId:
@@ -1274,7 +1274,7 @@ components:
         - cancelled
       x-enum-descriptions:
         queued: 已入队，等工作线程取走
-        searching: 搜索插件在找候选资源
+        searching: 搜索插件在找候选资源；补全任务的父任务也在这个阶段，`message` 写着当前补到第几集
         validating: 校验链接有效性，按规则过滤与排序
         deciding: 决策插件在选候选，可能等待接入方调用 confirm 接口点选
         transferring: 转存插件把分享内容秒传到网盘中转目录
@@ -1302,7 +1302,7 @@ components:
 
     TaskCreate:
       type: object
-      required: [title, kind]
+      required: [title]
       additionalProperties: false
       properties:
         title:
@@ -1315,9 +1315,12 @@ components:
           type: integer
           minimum: 0
           maximum: 9999
-          description: 指定集数，范围 0 到 9999，超出返回 422 `episode_out_of_range`；不传表示由决策阶段确定。可选字段缺失时省略，不返回 `null`。
+          description: 指定集数，范围 0 到 9999，超出返回 422 `episode_out_of_range`。`movie` 不需要；`tv`/`anime` 不传表示补全任务：宿主向 metadata 插件查出已播出的集，对媒体库里缺的每一集各建一个子任务（单次最多 `GUYU_COMPLETE_LIMIT` 集），没有安装 metadata 插件时返回 422 `episode_required`。可选字段缺失时省略，不返回 `null`。
         kind:
-          $ref: '#/components/schemas/MediaKind'
+          allOf:
+            - $ref: '#/components/schemas/MediaKind'
+          description: |
+            媒体类型。省略时由宿主推断：片名在 `ANIME_TITLES`（逗号分隔、整串精确匹配）里就是 `anime`，否则是 `tv`。
         decision_strategy:
           type: string
           description: 指定决策策略扩展名；缺省用默认 decider。
@@ -1366,7 +1369,10 @@ components:
           type: integer
           minimum: 0
         kind:
-          $ref: '#/components/schemas/MediaKind'
+          allOf:
+            - $ref: '#/components/schemas/MediaKind'
+          description: |
+            媒体类型。省略时由宿主推断：片名在 `ANIME_TITLES`（逗号分隔、整串精确匹配）里就是 `anime`，否则是 `tv`。
         stage:
           $ref: '#/components/schemas/TaskStage'
         progress:
@@ -1585,6 +1591,7 @@ components:
         - invalid_websocket_handshake
         - idempotency_key_reused
         - episode_out_of_range
+        - episode_required
         - duplicate_id
         - id_not_allowed
         - field_not_batchable
@@ -1613,6 +1620,7 @@ components:
         invalid_websocket_handshake: WebSocket 握手请求不合法，例如缺少 Upgrade 头或协议版本不受支持（400 / 426）
         idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
         episode_out_of_range: 集数超出 0 到 9999（422）
+        episode_required: tv/anime 没有指定 episode，且没有安装 metadata 插件，无法补全（422）
         duplicate_id: 同一批量请求内出现重复的 id（422）
         id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）
         field_not_batchable: fields 里出现不在批量白名单（title、episode）内的字段（422）

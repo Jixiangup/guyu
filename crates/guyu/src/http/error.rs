@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tracing::error;
 
-use crate::state::TaskError;
+use crate::{engine::RequestRejected, state::TaskError};
 
 /// 错误对象，单条接口放在 `{"error": ...}` 里，批量接口放在每条结果的 `error` 字段里。
 #[derive(Debug, Clone, Serialize)]
@@ -255,6 +255,9 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(cause: anyhow::Error) -> Self {
+        if let Some(rejected) = cause.downcast_ref::<RequestRejected>() {
+            return Self::unprocessable(rejected.code, rejected.message.clone());
+        }
         Self::internal(format!("{cause:#}"))
     }
 }

@@ -1,6 +1,6 @@
 # guyu
 
-谷雨宿主：编排引擎 + HTTP 服务。二进制名 `guyu`，库名 `guyu_host`。
+谷雨宿主：编排引擎 + HTTP 服务。二进制名 `guyu`，库名 `guyu_host`；`cargo run` 起来的就是 server。
 
 宿主只做两件事：按「搜索 → 校验 → 决策 → 转存 → 下载 → 整理 → 通知」推进任务，并通过 HTTP 对外提供任务接口与事件出口。聊天 bot、社区前端都是外部客户端，宿主里没有任何 Telegram 代码。
 
@@ -30,11 +30,11 @@
 
 ```bash
 export GUYU_API_TOKEN="$(openssl rand -hex 24)"
-cargo run -p guyu -- serve        # 默认监听 127.0.0.1:8080
+cargo run                          # 默认监听 127.0.0.1:8080
 curl http://127.0.0.1:8080/healthz
 ```
 
-未设置 `GUYU_API_TOKEN` 时 `serve` 拒绝启动。
+未设置 `GUYU_API_TOKEN` 时拒绝启动。`guyu-cli` crate 是它的 HTTP 客户端（`on-demand` 提交并跟踪任务、`doctor` 本地自检），见该目录 README。
 
 ## 测试
 

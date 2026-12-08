@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/wasm-abi",
     "crates/guyu",
+    "crates/cli",
     "extensions/search-pansou",
     "extensions/validator-pansou",
     "extensions/decider-user-choice",
@@ -12,11 +13,14 @@ members = [
     "extensions/transfer-quark",
     "extensions/downloader-openlist",
     "extensions/publisher-openlist",
+    "extensions/metadata-tmdb",
     "extensions/notifier-jellyfin",
 ]
 
 # 扩展是 wasm32-unknown-unknown 组件，宿主机上只编译它们的纯逻辑测试。
 # 日常 cargo build / cargo run 只碰宿主三件套，扩展由 scripts/build-extensions.sh 单独构建。
+# cli 不在默认成员里：`cargo run` 不带 -p 时只应有一个可运行目标，那就是 server。
+# 命令行工具用 `cargo run -p guyu-cli -- <子命令>` 显式构建。
 default-members = [
     "crates/core",
     "crates/wasm-abi",

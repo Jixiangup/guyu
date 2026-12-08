@@ -2,7 +2,11 @@ use guyu_core::{Candidate, ExtensionKind, TaskEvent, TaskStage};
 
 #[test]
 fn extension_kinds_have_no_frontend() {
-    assert_eq!(ExtensionKind::ALL.len(), 7);
+    assert_eq!(ExtensionKind::ALL.len(), 8);
+    assert_eq!(
+        ExtensionKind::parse("metadata"),
+        Some(ExtensionKind::Metadata)
+    );
     assert_eq!(
         ExtensionKind::parse("publisher"),
         Some(ExtensionKind::Publisher)

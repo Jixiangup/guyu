@@ -51,6 +51,5 @@ docker compose -f /opt/docker/<服务名>/compose.yaml pull && docker compose -f
 
 ## 相关
 
-- [点播方案与组件选型](../../docs/on-demand.md)
-- [引擎设计与里程碑](../../media-bot/DESIGN.md)
-- [工程与运维约定](../../AGENTS.md)
+- [引擎设计与里程碑](../../DESIGN.md)
+- [工程与运维约定](../../.rules)

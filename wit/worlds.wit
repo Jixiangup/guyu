@@ -47,6 +47,15 @@ world downloader-extension {
   export download: func(files: list<cloud-file>, staging: string, params: string) -> result<list<downloaded-file>, string>;
 }
 
+world metadata-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  use types.{media-kind, series-info};
+  export lookup: func(title: string, kind: media-kind, params: string) -> result<series-info, string>;
+}
+
 world publisher-extension {
   import types;
   import kv;

@@ -118,4 +118,14 @@ interface types {
     target: string,
     size: u64,
   }
+
+  /// 剧集元数据（metadata 插件 → 宿主）
+  record series-info {
+    /// 元数据源里的剧名
+    name: string,
+    /// 已播出的最新一集（累计集号）
+    latest-aired: u32,
+    /// 已播出的全部集号（升序）
+    aired: list<u32>,
+  }
 }

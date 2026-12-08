@@ -246,6 +246,15 @@ pub struct PublishedFile {
     pub size: u64,
 }
 
+/// 剧集元数据：某部剧已播出到第几集
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeriesInfo {
+    pub name: String,
+    pub latest_aired: u32,
+    /// 已播出的全部集号，升序
+    pub aired: Vec<u32>,
+}
+
 /// 追更订阅（M3 使用，M0 先落 schema 字段）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subscription {

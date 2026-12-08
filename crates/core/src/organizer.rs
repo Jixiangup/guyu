@@ -172,6 +172,54 @@ fn reject_symlinks(root: &Path, title: &str) -> Result<()> {
 }
 
 /// 把下载完成的文件归档进媒体库（同名集已存在时保留原文件）
+/// 已播出但媒体库里还没有的集号，升序。
+pub fn missing_episodes(aired: &[u32], have: &BTreeMap<u16, PathBuf>) -> Vec<u32> {
+    let mut missing: Vec<u32> = aired
+        .iter()
+        .copied()
+        .filter(|episode| {
+            u16::try_from(*episode)
+                .map(|number| !have.contains_key(&number))
+                .unwrap_or(true)
+        })
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+/// 把集号压缩成区间文本，如 `[1, 2, 3, 7, 9, 10]` → `1-3、7、9-10`。
+pub fn format_episode_ranges(episodes: &[u32]) -> String {
+    let mut sorted = episodes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = sorted.into_iter();
+    let Some(first) = iter.next() else {
+        return String::new();
+    };
+    let (mut start, mut end) = (first, first);
+    for episode in iter {
+        if episode == end + 1 {
+            end = episode;
+            continue;
+        }
+        parts.push(range_text(start, end));
+        (start, end) = (episode, episode);
+    }
+    parts.push(range_text(start, end));
+    parts.join("、")
+}
+
+fn range_text(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
+}
+
 pub fn install(
     root: &Path,
     title: &str,

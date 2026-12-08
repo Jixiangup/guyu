@@ -16,6 +16,7 @@ use tracing::info;
 use guyu_core::{Candidate, MediaKind, TaskRequest, TaskStage};
 
 use crate::{
+    config::Config,
     engine::Engine,
     state::{SortField, StoredResponse, TaskListQuery, TaskRecord},
 };
@@ -202,7 +203,7 @@ where
 #[serde(deny_unknown_fields)]
 struct TaskCreate {
     title: String,
-    kind: MediaKind,
+    kind: Option<MediaKind>,
     episode: Option<u32>,
     decision_strategy: Option<String>,
     share_url: Option<String>,
@@ -237,9 +238,10 @@ fn validate_episode(episode: u32) -> Result<u32, ApiError> {
     Ok(episode)
 }
 
-fn validate_create(create: TaskCreate) -> Result<TaskRequest, ApiError> {
+fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, ApiError> {
     let title = validate_title(&create.title)?;
     let episode = create.episode.map(validate_episode).transpose()?;
+    let kind = create.kind.unwrap_or_else(|| config.media_kind_for(&title));
 
     if let Some(url) = &create.share_url {
         let valid = url::Url::parse(url)
@@ -275,7 +277,7 @@ fn validate_create(create: TaskCreate) -> Result<TaskRequest, ApiError> {
     Ok(TaskRequest {
         title,
         episode,
-        kind: create.kind,
+        kind,
         decision_strategy: create.decision_strategy,
         share_url: create.share_url,
         decision_params: create.decision_params,
@@ -290,7 +292,7 @@ pub async fn create_task(
 ) -> Result<Response, ApiError> {
     let key = idempotency_key(&headers)?;
     idempotent(&app, "POST /api/v1/tasks", key, &body, || async {
-        let request = validate_create(parse_json(&body)?)?;
+        let request = validate_create(parse_json(&body)?, &app.engine.config)?;
         let record = app
             .blocking(move |engine| engine.submit_task(request).map_err(ApiError::from))
             .await?;
@@ -718,7 +720,7 @@ fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> Bat
     let outcome = charge_element(app).and_then(|()| {
         let create: TaskCreate = serde_json::from_value(item)
             .map_err(|error| ApiError::unprocessable("invalid_field", error.to_string()))?;
-        let request = validate_create(create)?;
+        let request = validate_create(create, &engine.config)?;
         engine.submit_task(request).map_err(ApiError::from)
     });
     match outcome {

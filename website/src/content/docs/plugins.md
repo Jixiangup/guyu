@@ -43,7 +43,7 @@ config:
 - `abi` 必须和宿主加载时校验的版本一致，改 WIT 就是破坏兼容；
 - `env_keys` 决定插件能拿到哪些配置，`http_allowlist` 决定它能访问哪些域名。
 
-## 七个 kind 与各自的入口函数
+## 八个 kind 与各自的入口函数
 
 | kind | WIT world | 插件导出 |
 | --- | --- | --- |
@@ -52,6 +52,7 @@ config:
 | `decider` | `decider-extension` | `decide(context) -> decision` |
 | `transfer` | `transfer-extension` | `transfer(candidate, dest, params) -> transfer-result` |
 | `downloader` | `downloader-extension` | `download(files, staging, params) -> list<downloaded-file>` |
+| `metadata` | `metadata-extension` | `lookup(title, kind, params) -> series-info`，返回已播出的集号列表和最新一集 |
 | `publisher` | `publisher-extension` | `publish(files, params)`，`files` 里每项带暂存里的 `source` 和媒体库内的 `target` |
 | `notifier` | `notifier-extension` | `notify-scan(lib, params)`、`verify-indexed(path, params)` |
 
@@ -74,7 +75,7 @@ config:
 3. 写 `manifest.yaml`，`kind` 填上表里的名字；
 4. 把 crate 加进仓库根 `Cargo.toml` 的 `members`；
 5. `./scripts/build-extensions.sh` 构建（脚本会遍历 `extensions/*/`，产物装到 `dist/extensions/<name>/`）；
-6. `cargo run -p guyu -- doctor` 看到 `[ok] <name>` 就算装上了。
+6. `cargo run -p guyu-cli -- doctor` 看到 `[ok] <name>` 就算装上了。
 
 不需要改宿主代码——宿主只认 `kind`、`abi` 和 manifest，不认具体插件名。
 
@@ -87,7 +88,7 @@ config:
 宿主日志跟着 `RUST_LOG` 走，插件里的 `log.info` / `log.error` 会带着插件名出现在同一路日志里：
 
 ```sh
-RUST_LOG=guyu=debug cargo run -p guyu -- doctor
+RUST_LOG=guyu=debug cargo run -p guyu-cli -- doctor
 ```
 
 插件出错时宿主会记下失败的阶段和原因；先看日志里最后一条 `[插件名]` 的输出，再看宿主的状态机走到哪一阶段。

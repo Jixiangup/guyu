@@ -32,6 +32,14 @@ pub fn harness() -> Harness {
 
 pub fn harness_with(options: BusOptions, rate_limit: Option<(u32, Duration)>) -> Harness {
     let config = Config::from_envs(Default::default()).expect("默认配置应有效");
+    harness_from_config(config, options, rate_limit)
+}
+
+pub fn harness_from_config(
+    config: Config,
+    options: BusOptions,
+    rate_limit: Option<(u32, Duration)>,
+) -> Harness {
     let state = Arc::new(State::open_in_memory().expect("内存状态库应能打开"));
     let engine = Arc::new(Engine::new(
         config,

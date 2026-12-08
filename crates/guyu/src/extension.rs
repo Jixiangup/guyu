@@ -303,6 +303,7 @@ impl_host_traits!(decider, false);
 impl_host_traits!(transfer, true);
 impl_host_traits!(downloader, true);
 impl_host_traits!(publisher, true);
+impl_host_traits!(metadata, false);
 impl_host_traits!(notifier, false);
 
 /// 单次上传请求的总超时（秒）。
@@ -450,6 +451,24 @@ impl LoadedExtension {
             .call_download(&mut store, &wit_files, staging, params)?
             .map_err(|e| anyhow!("downloader 扩展返回错误:{e}"))?;
         Ok(res.into_iter().map(Into::into).collect())
+    }
+
+    // ---------- metadata ----------
+
+    pub fn call_lookup(&self, title: &str, kind: MediaKind, params: &str) -> Result<SeriesInfo> {
+        let mut store = Store::new(&self.engine, self.state.clone());
+        store.set_fuel(FUEL_PER_CALL).ok();
+        let mut linker = Linker::new(&self.engine);
+        abi::metadata::MetadataExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
+        let bindings =
+            abi::metadata::MetadataExtension::instantiate(&mut store, &self.component, &linker)?;
+        let info = bindings
+            .call_lookup(&mut store, title, kind.into(), params)?
+            .map_err(|e| anyhow!("metadata 扩展返回错误:{e}"))?;
+        Ok(info.into())
     }
 
     // ---------- publisher ----------

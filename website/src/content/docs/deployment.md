@@ -98,7 +98,7 @@ services:
 
 注意四点：
 
-- `GUYU_API_TOKEN` 必须配置（放在 `.env` 里），否则 `serve` 拒绝启动。容器内要监听 `0.0.0.0` 才能被端口映射访问，所以把 `GUYU_LISTEN_ADDR` 设成 `0.0.0.0:8080`；对外的范围由 `ports` 左边的地址决定，上面只映射到宿主机本机；
+- `GUYU_API_TOKEN` 必须配置（放在 `.env` 里），否则宿主拒绝启动。容器内要监听 `0.0.0.0` 才能被端口映射访问，所以把 `GUYU_LISTEN_ADDR` 设成 `0.0.0.0:8080`；对外的范围由 `ports` 左边的地址决定，上面只映射到宿主机本机；
 - `/library` 要**读写**（整理阶段写入）；Jellyfin 那边挂同一个目录但只读；
 - `EXTENSIONS_DIR` 里放构建好的插件目录，每个插件一个子目录，含 `.wasm` 和 `manifest.yaml`；
 - 容器内路径和 `JELLYFIN_MEDIA_ROOT` 必须对得上：Jellyfin 看到的是 `/media/tv/...`，而谷雨写的是 `/library/tv/...`，所以 `JELLYFIN_MEDIA_ROOT=/media`、`MEDIA_ROOT=/library`。

@@ -8,12 +8,13 @@
 把整个工作区项目重写为 **guyu**：
 
 - 宿主（`wasm_host`）是一个**纯编排引擎**：任务状态机、插件注册/加载、SQLite、事件总线、HTTP 服务。宿主**不实现**任何具体业务能力，也**不内置**任何聊天平台。
-- 所有业务能力 = **WASM 插件**（组件模型），共 7 种 `kind`，按 `kind` 注册：
+- 所有业务能力 = **WASM 插件**（组件模型），共 8 种 `kind`，按 `kind` 注册：
   - `search` 搜索源（PanSou、TG 资源机器人……）
   - `validator` 候选校验（链接有效性、规则过滤、排序）
   - `decider` 决策策略（用户点选 / 自动选择 / AI 智能）
   - `transfer` 转存（夸克 Cookie 转存……）
   - `downloader` 下载（OpenList、Aria2……）
+  - `metadata` 剧集元数据（TMDb：已播出到第几集，用于补全缺集）
   - `publisher` 发布（宿主与媒体库不在同一台机器时，把成品送过去；OpenList 上传……）
   - `notifier` 媒体库通知（Jellyfin 扫描/验证……）
 - 新增插件 = 编译一个 `.wasm` 组件 + 写一个 `manifest.yaml` 放进扩展目录，宿主重启即生效。
@@ -130,6 +131,8 @@ world transfer-extension  { import types; import kv; import http; import log; im
                             export transfer: func(c: candidate, dest: string, params: string) -> result<transfer-result, string>; }
 world downloader-extension{ import types; import kv; import http; import log; import filesystem;
                             export download: func(files: list<cloud-file>, staging: string, params: string) -> result<list<downloaded-file>, string>; }
+world metadata-extension  { import types; import kv; import http; import log;
+                            export lookup: func(title: string, kind: media-kind, params: string) -> result<series-info, string>; }
 world publisher-extension { import types; import kv; import http; import log; import filesystem;
                             export publish: func(files: list<published-file>, params: string) -> result<_, string>; }
 world notifier-extension  { import types; import kv; import http; import log;
@@ -165,6 +168,8 @@ world notifier-extension  { import types; import kv; import http; import log;
 | `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | search-pansou | `/opt/docker/pansou/.env` |
 | `QUARK_COOKIE` | transfer-quark（自研核心） | Chrome F12，pan.quark.cn |
 | `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | downloader-openlist | OpenList 设置页 |
+| `TMDB_API_KEY` / `TMDB_BASE_URL` / `TMDB_LANGUAGE` | metadata-tmdb | TMDb 账号设置 → API |
+| `GUYU_COMPLETE_LIMIT` | 一次补全任务最多补几集，默认 10 | 可选 |
 | `PUBLISH_OPENLIST_ROOT` | publisher-openlist（可选） | OpenList 里媒体库目录的挂载路径 |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin | Jellyfin 控制台 |
 | `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:8080` | 可选 |
@@ -189,7 +194,8 @@ wit/                           # WIT 接口（宿主 bindgen! 与插件 wit-bind
 crates/
   wasm-abi/                    # WIT 宿主绑定 + 类型转换（wasmtime bindgen! 生成物）
   core/                        # 领域类型、管道状态机、插件注册表、整理规则（无 IO 重活）
-  guyu/                        # wasm_host：引擎、SQLite、wasmtime 运行时、HTTP 服务与事件、CLI
+  guyu/                        # 宿主：引擎、SQLite、wasmtime 运行时、HTTP 服务与事件（bin guyu = server）
+  cli/                         # 命令行工具（bin guyu-cli）：on-demand 调试、doctor 自检；独立于 server 进程
 extensions/                    # 每个扩展 = 组件 crate + manifest.yaml（构建产物 .wasm 落 dist/extensions）
   search-pansou/
   validator-pansou/
@@ -198,6 +204,7 @@ extensions/                    # 每个扩展 = 组件 crate + manifest.yaml（�
   decider-ai/
   transfer-quark/
   downloader-openlist/
+  metadata-tmdb/
   publisher-openlist/
   notifier-jellyfin/
 examples/
@@ -220,8 +227,8 @@ deploy/xuwe-250/               # 三件套 Compose 副本
 
 ## 9. 实施里程碑
 
-- **M0（本轮）** 仓库重组 + workspace 骨架 + WIT 定稿 + 全部默认插件实现（含真实业务逻辑，迁自旧实现）+ host 骨架（CLI/配置/manifest 扫描/运行时）。本地验证：workspace 构建通过、插件编译出组件、`guyu --help` / `doctor`（插件加载自检）。
-- **M1** 管道全通本地 e2e（凭据由用户本地 .env 提供）：`guyu on-demand 凡人修仙传` 走完 搜索→校验→决策→转存→下载→整理→通知。
+- **M0（本轮）** 仓库重组 + workspace 骨架 + WIT 定稿 + 全部默认插件实现（含真实业务逻辑，迁自旧实现）+ host 骨架（配置/manifest 扫描/运行时）。本地验证：workspace 构建通过、插件编译出组件、`guyu-cli doctor`（插件加载自检）。
+- **M1** 管道全通本地 e2e（凭据由用户本地 .env 提供）：`guyu-cli on-demand 凡人修仙传` 走完 搜索→校验→决策→转存→下载→整理→通知。
 - **M2** HTTP/WS 事件边界 + 外部 Telegram bot 示例：REST、WebSocket/SSE/Webhook 事件、点选交互经 confirm 接口；Telegram 部分是 `examples/telegram-bot/` 里的外部进程（用户本地直连 TG 实测）。
 - **M3** 追更订阅（缺集检测、定时、断点恢复）+ 异常链路（失效换链、Cookie 告警）。
 - **M4** 250 部署（compose + HTTP 端口的网络边界）；钉钉等其它聊天平台作为外部接入方，后置可选。

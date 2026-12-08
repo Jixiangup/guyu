@@ -3,6 +3,6 @@ kind: validator
 abi: guyu:abi@0.1.0
 default: true
 config:
-  description: "候选校验：PanSou 链接有效性检测 + 规则过滤 + 排序"
+  description: "候选校验：PanSou 链接有效性检测 + 查看分享内容确认含目标集 + 规则过滤 + 排序"
   env_keys: [PANSOU_BASE_URL, PANSOU_USER, PANSOU_PASSWORD]
-  http_allowlist: []
+  http_allowlist: [drive-h.quark.cn]

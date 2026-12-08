@@ -15,6 +15,10 @@
 //! 所以在这之前编译的 `.wasm` 无法再被加载，需要用 `./scripts/build-extensions.sh` 重新构建；
 //! `abi` 版本号仍保持 `guyu:abi@0.1.0`，`guyu doctor` 能列出加载失败的扩展。
 //!
+//!
+//! 再之后新增 `metadata` kind（[`ExtensionKind`] 由 7 个变为 8 个）：WIT 里加了 `metadata-extension` world 和
+//! `series-info` 记录。新增的类型对已编译的扩展向后兼容，但仍建议统一重建。
+//!
 //! 本地旧扩展目录里残留的 `kind: frontend` manifest 会让宿主以「manifest 解析失败」中止加载并指出文件路径，删除该扩展目录即可；`guyu doctor` 能复现这个报错。
 //!
 //! # Examples
@@ -22,7 +26,7 @@
 //! ```rust
 //! use guyu_core::{ExtensionKind, TaskStage};
 //!
-//! assert_eq!(ExtensionKind::ALL.len(), 7);
+//! assert_eq!(ExtensionKind::ALL.len(), 8);
 //! assert!(TaskStage::Done.is_terminal());
 //! ```
 
@@ -32,9 +36,11 @@ pub mod types;
 
 pub use manifest::{ExtensionConfig, ExtensionKind, ExtensionManifest};
 pub use organizer::{
-    Request, check_download, episode_number, install, local_episodes, season_dir, video_extension,
+    Request, check_download, episode_number, format_episode_ranges, install, local_episodes,
+    missing_episodes, season_dir, video_extension,
 };
 pub use types::{
     Candidate, CloudFile, Decision, DecisionContext, DownloadedFile, MediaKind, PublishedFile,
-    SearchQuery, Subscription, TaskEvent, TaskRequest, TaskStage, TaskStatus, TransferResult,
+    SearchQuery, SeriesInfo, Subscription, TaskEvent, TaskRequest, TaskStage, TaskStatus,
+    TransferResult,
 };

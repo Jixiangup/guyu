@@ -4,7 +4,8 @@ use std::cmp::Reverse;
 
 use guyu_validator_pansou::guyu::abi::types::Candidate;
 use guyu_validator_pansou::{
-    candidate_episodes, contains_full_keyword, dedup, episode_number, is_full, is_noise, rank,
+    ShareItem, candidate_episodes, contains_full_keyword, dedup, episode_files, episode_number,
+    is_full, is_noise, parse_quark_share, rank,
 };
 
 fn candidate(
@@ -200,4 +201,47 @@ fn dedup_keeps_first_of_same_share_url() {
     assert_eq!(kept.len(), 2);
     assert_eq!(kept[0].id, "a");
     assert_eq!(kept[1].id, "c");
+}
+
+#[test]
+fn parse_quark_share_extracts_id_and_passcode() {
+    assert_eq!(
+        parse_quark_share("https://pan.quark.cn/s/2cdf0158c11f"),
+        Some(("2cdf0158c11f".to_string(), String::new()))
+    );
+    assert_eq!(
+        parse_quark_share("https://pan.quark.cn/s/abc123?pwd=x9Z1"),
+        Some(("abc123".to_string(), "x9Z1".to_string()))
+    );
+}
+
+#[test]
+fn parse_quark_share_rejects_other_links() {
+    assert_eq!(parse_quark_share("https://115cdn.com/s/abc"), None);
+    assert_eq!(parse_quark_share("https://pan.quark.cn/other/abc"), None);
+    assert_eq!(parse_quark_share("https://pan.quark.cn/s/"), None);
+    assert_eq!(parse_quark_share("not a url"), None);
+}
+
+fn item(name: &str, dir: bool) -> ShareItem {
+    ShareItem {
+        fid: format!("fid-{name}"),
+        name: name.to_string(),
+        dir,
+    }
+}
+
+#[test]
+fn episode_files_returns_only_matching_videos() {
+    let items = vec![
+        item("A.Record.S01E202.2160p.mp4", false),
+        item("A.Record.S01E203.2160p.mp4", false),
+        item("A.Record.S01E203.2160p.srt", false),
+        item("S01E203 合集", true),
+    ];
+    assert_eq!(
+        episode_files(&items, 203),
+        vec!["A.Record.S01E203.2160p.mp4".to_string()]
+    );
+    assert!(episode_files(&items, 201).is_empty());
 }

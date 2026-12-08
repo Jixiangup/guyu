@@ -8,6 +8,10 @@
 //! c) 排序：全集标记优先 → 识别出的集数更多优先 → 文件大小降序；
 //! d) 同 share_url 去重（保留排序靠前的那条）。
 //!
+//! e) 指定了集号时，再逐个查看夸克分享的实际内容（分享详情接口不需要登录），
+//!    只保留真的含有目标集文件的候选，并把命中的文件名写进 `files`。已经被清空或取消的分享、
+//!    只有别的集的分享都会在这里被剔除，决策插件不会再选到它们。查看次数与命中数量都有上限。
+//!
 //! 集号识别参考 crates/core/src/organizer.rs:85-127 的 episode_number 的简化移植，
 //! 支持 S01E201、EP201、第201集、201.mkv 四种形式。
 //! 本扩展为同步纯逻辑：网络一律走宿主注入的 `http.fetch`。
@@ -240,6 +244,239 @@ pub fn dedup(candidates: Vec<Candidate>) -> Vec<Candidate> {
         .collect()
 }
 
+/// 最多查看内容的夸克分享数，以及凑够多少个命中就停止。每个分享要发几次请求，不设上限会拖慢点播。
+const MAX_INSPECT: usize = 15;
+const MAX_MATCHES: usize = 4;
+/// 单个分享里最多进入的目录层数与列目录请求数。
+const MAX_DEPTH: usize = 3;
+const MAX_LISTINGS: usize = 12;
+
+const QUARK_API: &str = "https://drive-h.quark.cn/1/clouddrive/share/sharepage";
+const QUARK_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// 分享里的一个条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareItem {
+    pub fid: String,
+    pub name: String,
+    pub dir: bool,
+}
+
+/// 查看分享内容失败的两种性质：分享本身不可用（应剔除），和暂时没法判断（应保留）。
+enum InspectError {
+    Invalid(String),
+    Unreachable(String),
+}
+
+/// 解析夸克分享链接 → (分享 id, 提取码)。不是 pan.quark.cn 的分享链接返回 `None`。
+pub fn parse_quark_share(share_url: &str) -> Option<(String, String)> {
+    let url = Url::parse(share_url.trim()).ok()?;
+    if url.host_str() != Some("pan.quark.cn") {
+        return None;
+    }
+    let mut segments = url.path_segments()?;
+    if segments.next()? != "s" {
+        return None;
+    }
+    let id = segments.next().filter(|id| !id.is_empty())?.to_string();
+    let passcode = url
+        .query_pairs()
+        .find(|(key, _)| key == "pwd")
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default();
+    Some((id, passcode))
+}
+
+fn is_video(name: &str) -> bool {
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm")
+    )
+}
+
+/// 条目里集号等于 `episode` 的视频文件名。
+pub fn episode_files(items: &[ShareItem], episode: u32) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| !item.dir && is_video(&item.name))
+        .filter(|item| episode_number(&item.name).is_some_and(|n| u32::from(n) == episode))
+        .map(|item| item.name.clone())
+        .collect()
+}
+
+fn quark_json(method: &str, url: String, body: Option<Value>) -> Result<Value, InspectError> {
+    let mut headers = vec![
+        ("Referer".to_string(), "https://pan.quark.cn/".to_string()),
+        ("Origin".to_string(), "https://pan.quark.cn".to_string()),
+        ("User-Agent".to_string(), QUARK_UA.to_string()),
+    ];
+    if body.is_some() {
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    let response = http::fetch(&http::HttpRequest {
+        method: method.to_string(),
+        url,
+        headers,
+        body: body.map(|value| value.to_string().into_bytes()),
+        timeout_ms: Some(15_000),
+    })
+    .map_err(|error| InspectError::Unreachable(http_error(error)))?;
+    if !(200..300).contains(&response.status) {
+        return Err(InspectError::Invalid(format!("HTTP {}", response.status)));
+    }
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| InspectError::Unreachable("响应格式无法识别".to_string()))?;
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+        return Err(InspectError::Invalid(format!("code={code} {message}")));
+    }
+    Ok(value)
+}
+
+fn quark_share_token(pwd_id: &str, passcode: &str) -> Result<String, InspectError> {
+    let value = quark_json(
+        "POST",
+        format!("{QUARK_API}/token?pr=ucpro&fr=pc"),
+        Some(json!({ "pwd_id": pwd_id, "passcode": passcode })),
+    )?;
+    value
+        .pointer("/data/stoken")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| InspectError::Invalid("没有返回分享 token".to_string()))
+}
+
+fn quark_list(pwd_id: &str, stoken: &str, pdir_fid: &str) -> Result<Vec<ShareItem>, InspectError> {
+    let mut items = Vec::new();
+    for page in 1..=5 {
+        let mut url = Url::parse(&format!("{QUARK_API}/detail"))
+            .map_err(|_| InspectError::Unreachable("接口地址无效".to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("pr", "ucpro")
+            .append_pair("fr", "pc")
+            .append_pair("pwd_id", pwd_id)
+            .append_pair("stoken", stoken)
+            .append_pair("pdir_fid", pdir_fid)
+            .append_pair("force", "0")
+            .append_pair("_page", &page.to_string())
+            .append_pair("_size", "50")
+            .append_pair("_fetch_banner", "0")
+            .append_pair("_fetch_share", "0")
+            .append_pair("_fetch_total", "0");
+        let value = quark_json("GET", url.to_string(), None)?;
+        let list = value
+            .pointer("/data/list")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = list.len();
+        items.extend(list.iter().filter_map(|entry| {
+            Some(ShareItem {
+                fid: entry.get("fid")?.as_str()?.to_string(),
+                name: entry.get("file_name")?.as_str()?.to_string(),
+                dir: entry.get("dir").and_then(Value::as_bool).unwrap_or(false),
+            })
+        }));
+        if count < 50 {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+/// 在分享里按层查找目标集的文件；层数与列目录次数有限。
+fn find_episode_files(
+    pwd_id: &str,
+    passcode: &str,
+    episode: u32,
+) -> Result<Vec<String>, InspectError> {
+    let stoken = quark_share_token(pwd_id, passcode)?;
+    let mut level = vec!["0".to_string()];
+    let mut listings = 0;
+    let mut seen_any = false;
+
+    for _ in 0..MAX_DEPTH {
+        let mut next = Vec::new();
+        for fid in &level {
+            if listings >= MAX_LISTINGS {
+                break;
+            }
+            listings += 1;
+            let items = quark_list(pwd_id, &stoken, fid)?;
+            seen_any |= !items.is_empty();
+            let found = episode_files(&items, episode);
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            next.extend(
+                items
+                    .into_iter()
+                    .filter(|item| item.dir)
+                    .map(|item| item.fid),
+            );
+        }
+        level = next;
+        if level.is_empty() {
+            break;
+        }
+    }
+    if seen_any {
+        Ok(Vec::new())
+    } else {
+        Err(InspectError::Invalid("分享内没有任何文件".to_string()))
+    }
+}
+
+/// 只保留确实含有目标集文件的夸克候选，并把命中的文件名写进 `files`。
+/// 不是夸克链接、或暂时查不了（网络问题）的候选原样保留，不替用户做判断。
+fn inspect_candidates(candidates: Vec<Candidate>, episode: u32) -> Vec<Candidate> {
+    let mut kept = Vec::new();
+    let (mut inspected, mut matched) = (0, 0);
+
+    for mut candidate in candidates {
+        if matched >= MAX_MATCHES {
+            break;
+        }
+        let Some((pwd_id, passcode)) = parse_quark_share(&candidate.share_url) else {
+            kept.push(candidate);
+            continue;
+        };
+        if inspected >= MAX_INSPECT {
+            break;
+        }
+        inspected += 1;
+
+        match find_episode_files(&pwd_id, &passcode, episode) {
+            Ok(files) if !files.is_empty() => {
+                log::info(&format!(
+                    "分享 {pwd_id} 含第 {episode} 集：{}",
+                    files.join("、")
+                ));
+                candidate.files = files;
+                matched += 1;
+                kept.push(candidate);
+            }
+            Ok(_) => log::info(&format!("分享 {pwd_id} 不含第 {episode} 集，已剔除")),
+            Err(InspectError::Invalid(reason)) => {
+                log::info(&format!("分享 {pwd_id} 不可用（{reason}），已剔除"));
+            }
+            Err(InspectError::Unreachable(reason)) => {
+                log::warn(&format!("分享 {pwd_id} 暂时无法查看（{reason}），保留候选"));
+                kept.push(candidate);
+            }
+        }
+    }
+    log::info(&format!(
+        "查看了 {inspected} 个夸克分享，{matched} 个含第 {episode} 集"
+    ));
+    kept
+}
+
 impl Guest for Component {
     fn validate(q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>, String> {
         // b) 规则过滤：title 是 sample/trailer/预告 的候选剔除；文件名是这些词的剔除
@@ -276,6 +513,11 @@ impl Guest for Component {
                 log::info(&format!("链接检测剔除 {} 个失效候选", bad.len()));
                 candidates.retain(|c| !bad.contains(&c.share_url));
             }
+        }
+
+        // a2) 指定了集号时，查看分享的真实内容，只保留含该集的候选
+        if let Some(target) = q.episode {
+            candidates = inspect_candidates(candidates, target);
         }
 
         // c) 排序：episode 匹配优先 → 全集/集数更多 → 大小降序

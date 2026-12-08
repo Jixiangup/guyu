@@ -4,14 +4,16 @@ mod support;
 
 use axum::http::{Method, StatusCode};
 use guyu_core::TaskStage;
+use guyu_host::{Config, events::BusOptions};
 use serde_json::{Value, json};
 use std::time::Duration;
 use support::{
-    TOKEN, delete, get, harness, harness_with, post, request, seed_deciding, seed_task, send,
+    TOKEN, delete, get, harness, harness_from_config, harness_with, post, request, seed_deciding,
+    seed_task, send,
 };
 
 fn new_task(title: &str) -> Value {
-    json!({"title": title, "kind": "anime"})
+    json!({"title": title, "kind": "anime", "episode": 1})
 }
 
 // ---------- 健康检查与鉴权 ----------
@@ -100,6 +102,52 @@ async fn create_task_returns_201_with_location() {
     let fetched = get(&h.app, reply.header("location")).await;
     assert_eq!(fetched.status, StatusCode::OK);
     assert_eq!(fetched.json()["id"], id);
+}
+
+#[tokio::test]
+async fn create_task_infers_kind_when_omitted() {
+    let h = harness();
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "episode": 1})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.json()["kind"], "tv", "没有 ANIME_TITLES 时按剧集处理");
+}
+
+#[tokio::test]
+async fn create_task_infers_anime_from_anime_titles() {
+    let mut envs = std::collections::HashMap::new();
+    envs.insert(
+        "ANIME_TITLES".to_string(),
+        "凡人修仙传,斗破苍穹".to_string(),
+    );
+    let config = Config::from_envs(envs).expect("配置应有效");
+    let h = harness_from_config(config, BusOptions::default(), None);
+
+    let anime = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "episode": 1})),
+    )
+    .await;
+    assert_eq!(anime.status, StatusCode::CREATED);
+    assert_eq!(anime.json()["kind"], "anime");
+
+    let other = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "三体", "episode": 1})),
+    )
+    .await;
+    assert_eq!(
+        other.json()["kind"],
+        "tv",
+        "不在 ANIME_TITLES 里的片名不算动画"
+    );
 }
 
 #[tokio::test]
@@ -228,7 +276,7 @@ async fn failed_requests_are_not_cached_by_idempotency_key() {
     let bad = call(json!({"title": "", "kind": "tv"})).await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let fixed = call(json!({"title": "修正后", "kind": "tv"})).await;
+    let fixed = call(json!({"title": "修正后", "kind": "tv", "episode": 1})).await;
     assert_eq!(
         fixed.status,
         StatusCode::CREATED,
@@ -567,7 +615,7 @@ async fn batch_create_reports_each_item() {
         &h.app,
         "/api/v1/tasks/batch-create",
         Some(&json!({"items": [
-            {"title": "凡人修仙传", "kind": "anime"},
+            {"title": "凡人修仙传", "kind": "anime", "episode": 1},
             {"title": "", "kind": "tv"},
             {"title": "三体", "kind": "tv", "episode": 3},
         ]})),
@@ -901,4 +949,33 @@ async fn events_endpoints_validate_stage_filter() {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{uri}");
         assert_eq!(reply.error_code(), "invalid_field");
     }
+}
+
+#[tokio::test]
+async fn series_task_without_episode_is_rejected_when_no_metadata_plugin() {
+    let h = harness();
+
+    let response = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "kind": "anime"})),
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.json()["error"]["code"], "episode_required");
+}
+
+#[tokio::test]
+async fn movie_task_without_episode_is_accepted() {
+    let h = harness();
+
+    let response = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "三体", "kind": "movie"})),
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::CREATED);
 }

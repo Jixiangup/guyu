@@ -12,17 +12,19 @@ pub enum ExtensionKind {
     Transfer,
     Downloader,
     Publisher,
+    Metadata,
     Notifier,
 }
 
 impl ExtensionKind {
-    pub const ALL: [ExtensionKind; 7] = [
+    pub const ALL: [ExtensionKind; 8] = [
         ExtensionKind::Search,
         ExtensionKind::Validator,
         ExtensionKind::Decider,
         ExtensionKind::Transfer,
         ExtensionKind::Downloader,
         ExtensionKind::Publisher,
+        ExtensionKind::Metadata,
         ExtensionKind::Notifier,
     ];
 
@@ -34,6 +36,7 @@ impl ExtensionKind {
             ExtensionKind::Transfer => "transfer",
             ExtensionKind::Downloader => "downloader",
             ExtensionKind::Publisher => "publisher",
+            ExtensionKind::Metadata => "metadata",
             ExtensionKind::Notifier => "notifier",
         }
     }
@@ -46,6 +49,7 @@ impl ExtensionKind {
             "transfer" => Some(ExtensionKind::Transfer),
             "downloader" => Some(ExtensionKind::Downloader),
             "publisher" => Some(ExtensionKind::Publisher),
+            "metadata" => Some(ExtensionKind::Metadata),
             "notifier" => Some(ExtensionKind::Notifier),
             _ => None,
         }
@@ -60,6 +64,7 @@ impl ExtensionKind {
             ExtensionKind::Transfer => "default_transfer",
             ExtensionKind::Downloader => "default_downloader",
             ExtensionKind::Publisher => "default_publisher",
+            ExtensionKind::Metadata => "default_metadata",
             ExtensionKind::Notifier => "default_notifier",
         }
     }

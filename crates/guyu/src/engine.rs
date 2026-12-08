@@ -16,6 +16,26 @@ use crate::events::event_of;
 use crate::extension::{EngineHandle, ExtensionRegistry, LoadedExtension};
 use crate::state::{State, TaskError, TaskRecord, now_ms};
 
+/// 提交前就被拒绝的任务：请求本身不合法或当前环境没法安全地执行它。
+#[derive(Debug)]
+pub struct RequestRejected {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for RequestRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RequestRejected {}
+
+/// 不带集号的剧集任务是「补全」任务：按元数据算出缺哪几集，逐集补上。电影没有集号，不算。
+pub fn is_completion(req: &TaskRequest) -> bool {
+    req.episode.is_none() && req.kind != MediaKind::Movie
+}
+
 type EventSink = Arc<dyn Fn(TaskEvent) + Send + Sync>;
 
 pub struct Engine {
@@ -91,8 +111,20 @@ impl Engine {
         Ok(())
     }
 
+    /// 补全任务依赖元数据插件。没有它就拒绝：不知道缺哪几集时，转存会把整个分享一次存进网盘。
+    pub fn check_request(&self, req: &TaskRequest) -> Result<(), RequestRejected> {
+        if is_completion(req) && self.registry.by_kind(ExtensionKind::Metadata).is_empty() {
+            return Err(RequestRejected {
+                code: "episode_required",
+                message: "tv/anime 任务需要指定 episode；不指定就是补全任务，要求安装 metadata 插件（如 metadata-tmdb）来查出缺哪几集".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// 同步启动并执行任务（on-demand / CLI 用）
     pub fn start_task_sync(&self, req: TaskRequest) -> Result<String> {
+        self.check_request(&req)?;
         let id = self.state.create_task(&req)?;
         self.run_task(&id)?;
         Ok(id)
@@ -101,6 +133,7 @@ impl Engine {
     /// 提交任务到引擎队列（serve 模式由 worker 执行）。先落库、广播 queued 事件，再唤醒 worker，
     /// 订阅者因此一定先看到 queued。
     pub fn submit_task(&self, req: TaskRequest) -> Result<TaskRecord> {
+        self.check_request(&req)?;
         let id = self.state.create_task(&req)?;
         self.emit(&id);
         self.handle.wake(&id);
@@ -159,6 +192,9 @@ impl Engine {
             _ => {}
         }
         let req = rec.req.clone();
+        if is_completion(&req) {
+            return self.run_completion(id, &req);
+        }
         let mut rec = rec;
 
         // 1. Searching
@@ -438,6 +474,150 @@ impl Engine {
             .collect()
     }
 
+    /// 补全任务：查元数据算出缺哪几集，对每个缺集建一个子任务（走完整的单集流水线）。
+    ///
+    /// 子任务是普通任务，各有自己的状态和事件，失败可以单独重试。父任务在 `searching` 阶段，
+    /// 消息里写当前进度，结束时无论补齐与否都是 `done`，缺集写在消息里。
+    fn run_completion(&self, id: &str, req: &TaskRequest) -> Result<()> {
+        self.update(
+            id,
+            TaskStage::Searching,
+            5,
+            Some("查询剧集元数据"),
+            None,
+            None,
+            None,
+        )?;
+
+        let info = match self.lookup_series(req) {
+            Ok(info) => info,
+            Err(error) => {
+                let msg = format!("查询剧集元数据失败:{error:#}");
+                self.mark_failed(id, &msg)?;
+                bail!(msg);
+            }
+        };
+        let have = local_episodes(&self.config.media_root, &req.title)?;
+        let missing = missing_episodes(&info.aired, &have);
+        info!(
+            "任务 {id} 补全《{}》:已播出 {} 集，最新第 {} 集，缺 {} 集",
+            req.title,
+            info.aired.len(),
+            info.latest_aired,
+            missing.len()
+        );
+        if missing.is_empty() {
+            let msg = format!(
+                "已是最新：已播出 {} 集，最新第 {} 集，媒体库里都有",
+                info.aired.len(),
+                info.latest_aired
+            );
+            self.update(id, TaskStage::Done, 100, Some(&msg), None, None, None)?;
+            return Ok(());
+        }
+
+        let batch: Vec<u32> = missing
+            .iter()
+            .copied()
+            .take(self.config.complete_limit)
+            .collect();
+        let mut succeeded = 0usize;
+        let mut failed: Vec<u32> = Vec::new();
+        for (index, episode) in batch.iter().enumerate() {
+            if self.is_cancelled(id)? {
+                info!("补全任务 {id} 已被取消，停止");
+                return Ok(());
+            }
+            let progress = 10 + (80 * index / batch.len()) as u8;
+            let msg = format!("补全 {}/{}：第 {episode} 集", index + 1, batch.len());
+            self.update(
+                id,
+                TaskStage::Searching,
+                progress,
+                Some(&msg),
+                None,
+                None,
+                None,
+            )?;
+
+            if self.run_child(req, *episode)? {
+                succeeded += 1;
+            } else {
+                failed.push(*episode);
+            }
+        }
+
+        let have = local_episodes(&self.config.media_root, &req.title)?;
+        let remaining = missing_episodes(&info.aired, &have);
+        let mut msg = if remaining.is_empty() {
+            format!(
+                "补全完成：补了 {succeeded} 集，已播出的 {} 集都齐了",
+                info.aired.len()
+            )
+        } else {
+            format!(
+                "补了 {succeeded} 集，仍缺第 {} 集（已播出到第 {} 集）",
+                format_episode_ranges(&remaining),
+                info.latest_aired
+            )
+        };
+        if !failed.is_empty() {
+            msg.push_str(&format!("；失败的集：{}", format_episode_ranges(&failed)));
+        }
+        if missing.len() > batch.len() {
+            msg.push_str(&format!(
+                "；本次最多处理 {} 集（GUYU_COMPLETE_LIMIT），可再提交一次继续补",
+                self.config.complete_limit
+            ));
+        }
+        self.update(id, TaskStage::Done, 100, Some(&msg), None, None, None)?;
+        info!("补全任务 {id} 结束:{msg}");
+        Ok(())
+    }
+
+    fn lookup_series(&self, req: &TaskRequest) -> Result<SeriesInfo> {
+        let metadata = self.registry.require(ExtensionKind::Metadata, None)?;
+        let params = req.decision_params.as_deref().unwrap_or("{}");
+        metadata.call_lookup(&req.title, req.kind, params)
+    }
+
+    fn is_cancelled(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .state
+            .get_task(id)?
+            .is_some_and(|record| record.stage == TaskStage::Cancelled))
+    }
+
+    /// 为一集建子任务并同步跑完。补全是自动流程，没指定决策策略时用 `auto`，
+    /// 否则每个子任务都会停下来等人点选。返回这一集是否成功入库。
+    fn run_child(&self, parent: &TaskRequest, episode: u32) -> Result<bool> {
+        let child = TaskRequest {
+            episode: Some(episode),
+            decision_strategy: parent
+                .decision_strategy
+                .clone()
+                .or_else(|| Some("auto".to_string())),
+            ..parent.clone()
+        };
+        let child_id = self.state.create_task(&child)?;
+        self.emit(&child_id);
+
+        if let Err(error) = self.run_task(&child_id) {
+            warn!("补全子任务 {child_id}（第 {episode} 集）失败:{error:#}");
+            let finished = self
+                .state
+                .get_task(&child_id)?
+                .is_some_and(|record| record.stage.is_terminal());
+            if !finished {
+                self.mark_failed(&child_id, &format!("{error:#}"))?;
+            }
+        }
+        Ok(self
+            .state
+            .get_task(&child_id)?
+            .is_some_and(|record| record.stage == TaskStage::Done))
+    }
+
     /// Jellyfin 的扫描是异步的，触发后要过一会儿才会出现条目，所以轮询到出现或超时。
     /// 单次查询失败（如网络抖动）不立刻放弃，最后一次仍失败才把错误抛出去。
     fn wait_indexed(
@@ -621,60 +801,4 @@ fn query_of(req: &TaskRequest) -> SearchQuery {
         kind: req.kind,
         params: "{}".into(),
     }
-}
-
-/// `guyu on-demand`：本地 CLI 驱动单任务
-pub fn on_demand(
-    title: &str,
-    episode: Option<u32>,
-    strategy: Option<&str>,
-    link: Option<&str>,
-    kind: Option<&str>,
-) -> Result<()> {
-    let config = Config::load()?;
-    let state = Arc::new(State::open(&config.state_dir)?);
-    let registry = Arc::new(ExtensionRegistry::load(&config, state.clone())?);
-    let engine = Engine::new(config.clone(), state, registry);
-    let kind = match kind {
-        Some("movie") => MediaKind::Movie,
-        Some("anime") => MediaKind::Anime,
-        Some("tv") | None => {
-            let is_anime = config
-                .envs
-                .get("ANIME_TITLES")
-                .is_some_and(|v| v.split(',').any(|t| t.trim() == title));
-            if is_anime {
-                MediaKind::Anime
-            } else {
-                MediaKind::Tv
-            }
-        }
-        Some(other) => bail!("未知媒体类型:{other}(tv/movie/anime)"),
-    };
-    let req = TaskRequest {
-        title: title.to_string(),
-        episode,
-        kind,
-        decision_strategy: strategy.map(String::from),
-        share_url: link.map(String::from),
-        decision_params: None,
-    };
-    let id = engine.start_task_sync(req)?;
-    let rec = engine
-        .state
-        .get_task(&id)?
-        .ok_or_else(|| anyhow!("任务记录丢失"))?;
-    println!(
-        "任务 {id} 阶段:{} 进度:{}% 消息:{}",
-        rec.stage.as_str(),
-        rec.progress,
-        rec.message.unwrap_or_default()
-    );
-    if rec.stage == TaskStage::Failed {
-        bail!(rec.error.unwrap_or_else(|| "任务失败".into()));
-    }
-    if rec.stage == TaskStage::Deciding {
-        println!("（决策策略等待用户选择候选：请在 serve 模式下通过 HTTP 接口确认）");
-    }
-    Ok(())
 }

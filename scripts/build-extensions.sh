@@ -47,4 +47,4 @@ for name in $names; do
     echo "   已安装 $out/$name.wasm"
 done
 
-echo "完成。运行 cargo run -p guyu -- doctor 自检。"
+echo "完成。运行 cargo run -p guyu-cli -- doctor 自检。"

@@ -79,7 +79,7 @@ async fn websocket_sends_snapshot_then_increments() {
     let created: Value = client
         .post(api(&addr, "/api/v1/tasks"))
         .bearer_auth(TOKEN)
-        .json(&json!({"title": "新任务", "kind": "tv"}))
+        .json(&json!({"title": "新任务", "kind": "tv", "episode": 1}))
         .send()
         .await
         .expect("创建请求")

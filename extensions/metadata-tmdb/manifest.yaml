@@ -1,0 +1,8 @@
+name: metadata-tmdb
+kind: metadata
+abi: guyu:abi@0.1.0
+default: true
+config:
+  description: "从 TMDb 查一部剧已播出到第几集（补全缺集用）"
+  env_keys: [TMDB_API_KEY, TMDB_BASE_URL, TMDB_LANGUAGE]
+  http_allowlist: [api.themoviedb.org]

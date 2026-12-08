@@ -16,9 +16,14 @@ Queued → Searching → Validating → Deciding → Transferring
 
 ## 第一步：确认卡在哪
 
+流水线跑在 server 进程里，日志也在那边。开两个终端：
+
 ```sh
-RUST_LOG=guyu=debug cargo run -p guyu -- on-demand "凡人修仙传" 203
+RUST_LOG=guyu=debug cargo run                              # 终端 1：server
+cargo run -p guyu-cli -- on-demand "凡人修仙传" 203          # 终端 2：提交并跟到终态
 ```
+
+CLI 只打印阶段、进度和 server 给的 `message`；每一步的细节在 server 的日志里。
 
 日志里每条都带模块名和阶段。阶段对应的责任方：
 
@@ -44,7 +49,7 @@ sqlite3 state/guyu.db \
 
 `stage` 是当前/最后停留的阶段，`error` 是失败原因。查完就退出，别顺手 `delete`——断点恢复（M3）要用这张表。
 
-`serve` 在跑的时候也可以直接问 HTTP 接口，字段和上面一致（需要 `GUYU_API_TOKEN`）：
+server 在跑的时候也可以直接问 HTTP 接口，字段和上面一致（需要 `GUYU_API_TOKEN`）：
 
 ```sh
 curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
@@ -83,8 +88,8 @@ curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
 缺少 `Authorization` 头、token 不对，都会得到 `unauthorized`。
 
 1. 请求头写成 `Authorization: Bearer <token>`，不是 `Token xxx`，也不能放进 query 参数；
-2. 客户端的 token 和启动 `serve` 时的 `GUYU_API_TOKEN` 完全一致，注意首尾空格和换行；
-3. 修改 `GUYU_API_TOKEN` 后要重启 `serve`，旧进程仍在用旧值；
+2. 客户端的 token 和启动 server 时的 `GUYU_API_TOKEN` 完全一致，注意首尾空格和换行；
+3. 修改 `GUYU_API_TOKEN` 后要重启 server，旧进程仍在用旧值；
 4. 经过反向代理时，确认代理确实把 `Authorization` 头转发过来了。
 
 `GET /healthz` 不需要认证，可以用它先确认服务本身是通的：
@@ -93,9 +98,9 @@ curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
 curl -i http://127.0.0.1:8080/healthz
 ```
 
-### `serve` 启动就退出
+### server 启动就退出
 
-`serve` 会在启动时校验配置，下面几种情况会直接拒绝启动，错误信息里有具体原因：
+server 会在启动时校验配置，下面几种情况会直接拒绝启动，错误信息里有具体原因：
 
 - 没有配置 `GUYU_API_TOKEN`；
 - `GUYU_WEBHOOK_URL` 和 `GUYU_WEBHOOK_SECRET` 只配了其中一个，二者必须成对；
@@ -130,7 +135,7 @@ curl -i http://127.0.0.1:8080/healthz
 4. 接收端是否在合理时间内返回了 2xx。非 2xx 或超时视为失败，宿主按 1 秒、5 秒、30 秒退避重试 3 次，之后放弃，只在日志里记一条 `warn`：
 
    ```sh
-   RUST_LOG=guyu=warn cargo run -p guyu -- serve
+   RUST_LOG=guyu=warn cargo run
    ```
 
 5. 接收端验签是否失败并返回了 401。验签要对**请求体原始字节**算 HMAC-SHA256，不能解析后再序列化，方法见[接入方开发指南](/docs/integration/#7-webhook-推送可选)。
@@ -160,9 +165,11 @@ curl -i http://127.0.0.1:8080/healthz
 宿主统一用 `tracing`，级别由 `RUST_LOG` 控制，默认 `guyu=info`：
 
 ```sh
-RUST_LOG=guyu=debug cargo run -p guyu -- serve
-RUST_LOG=guyu=trace cargo run -p guyu -- on-demand "凡人修仙传" 203
+RUST_LOG=guyu=debug cargo run   # HTTP、事件、worker 与流水线各阶段的进出
+RUST_LOG=guyu=trace cargo run   # 再加上扩展调用的细节
 ```
+
+`guyu-cli` 是独立进程，`RUST_LOG` 只影响它自己打印的少量信息；要看流水线，就在 server 那个终端上调级别。
 
 插件里的 `log.info` / `log.error` 会带着插件名混在同一路日志里，一眼能看出是谁打的。
 

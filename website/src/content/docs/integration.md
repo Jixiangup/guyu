@@ -12,7 +12,7 @@ updated: 2026.12.07
 
 ```mermaid
 flowchart LR
-  C[接入方进程<br/>bot / 前端 / 脚本] -->|HTTP 请求| H[宿主 · guyu serve]
+  C[接入方进程<br/>bot / 前端 / 脚本] -->|HTTP 请求| H[宿主 · guyu]
   H -->|WebSocket / SSE| C
   H -->|Webhook POST| C
   H -->|WIT 调用| P[WASM 扩展]
@@ -24,11 +24,11 @@ flowchart LR
 
 ## 0. 准备
 
-在仓库根启动服务。`GUYU_API_TOKEN` 必须先设置，否则 `guyu serve` 拒绝启动；建议用至少 16 个字符的随机串：
+在仓库根启动服务。`GUYU_API_TOKEN` 必须先设置，否则 server 拒绝启动；建议用至少 16 个字符的随机串：
 
 ```sh
 export GUYU_API_TOKEN="$(openssl rand -hex 16)"
-cargo run -p guyu -- serve
+cargo run
 ```
 
 另开一个终端，下面所有示例共用这两个变量：
@@ -62,7 +62,7 @@ curl -i "$GUYU_URL/api/v1/tasks"
 
 ## 2. 创建任务与轮询
 
-创建一个任务。`title`（非空，最多 200 个字符）和 `kind`（`tv` / `movie` / `anime`）必填，`episode` 可选（0 到 9999，超出返回 422 `episode_out_of_range`）；出现未知字段返回 400 `invalid_field`：
+创建一个任务。`title`（非空，最多 200 个字符）和 `kind`（`tv` / `movie` / `anime`）必填，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 插件，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`：
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
@@ -273,7 +273,7 @@ Webhook 适合不想维护长连接的接入方：宿主在**阶段变更和终�
 
 目标地址有两个来源，可以同时存在：
 
-- 环境变量 `GUYU_WEBHOOK_URL` + `GUYU_WEBHOOK_SECRET`，二者必须同时配置，只配一个 `guyu serve` 拒绝启动；
+- 环境变量 `GUYU_WEBHOOK_URL` + `GUYU_WEBHOOK_SECRET`，二者必须同时配置，只配一个 server 拒绝启动；
 - 运行时调接口注册，密钥至少 16 个字符，`url` 必须是 `http` 或 `https`，否则 422 `invalid_field`：
 
 ```sh
@@ -440,6 +440,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 | `invalid_json` / `invalid_field` / `missing_field` | 400 / 422 | 请求本身有问题，修正后再发，不要重试 |
 | `invalid_cursor` | 400 | 丢掉游标，从首页重新翻页 |
 | `episode_out_of_range` | 422 | 集数必须在 0 到 9999 |
+| `episode_required` | 422 | tv/anime 没有指定集数，且没有安装 metadata 插件，无法补全 |
 | `payload_too_large` | 413 | 请求体超过 1 MiB，拆分请求 |
 | `task_not_found` / `candidate_not_found` / `webhook_not_found` | 404 | 资源不存在，不要重试 |
 | `task_finished` / `task_not_failed` / `task_not_deciding` | 409 | 任务状态不允许，读一次任务最新状态再决定 |

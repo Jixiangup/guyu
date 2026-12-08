@@ -67,3 +67,27 @@ fn webhook_needs_url_and_secret_together() {
             .expect("有效");
     assert!(only_secret.webhook_target().is_err());
 }
+
+#[test]
+fn complete_limit_defaults_to_ten_and_rejects_out_of_range_values() {
+    assert_eq!(
+        Config::from_envs(envs(&[]))
+            .expect("默认配置")
+            .complete_limit,
+        10
+    );
+    assert_eq!(
+        Config::from_envs(envs(&[("GUYU_COMPLETE_LIMIT", "25")]))
+            .expect("合法值")
+            .complete_limit,
+        25
+    );
+    for bad in ["0", "101", "abc", "-1"] {
+        let error = Config::from_envs(envs(&[("GUYU_COMPLETE_LIMIT", bad)]))
+            .expect_err("越界或非数字应报错");
+        assert!(
+            error.to_string().contains("GUYU_COMPLETE_LIMIT"),
+            "报错应点名变量：{error}"
+        );
+    }
+}

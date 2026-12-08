@@ -42,6 +42,7 @@ updated: 2026.12.07
 | `decider` | `decider-user-choice` / `decider-auto` / `decider-ai` | 点选（候选推给接入方，由它调 confirm 接口）/ 追更自动 / LLM 决策 |
 | `transfer` | `transfer-quark` | 夸克 Cookie 转存（分享 → 中转目录） |
 | `downloader` | `downloader-openlist` | OpenList 下载 + 大小核对 |
+| `metadata` | `metadata-tmdb` | 从 TMDb 查已播出到第几集，用于补全缺集 |
 | `publisher` | `publisher-openlist` | 把成品经 OpenList 送到媒体库所在的机器 |
 | `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
 
@@ -52,14 +53,14 @@ updated: 2026.12.07
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
 | M0 | workspace、WIT ABI、默认插件、宿主骨架 | 已完成 |
-| M1 | 本地全链路 e2e（真实凭据） | 进行中 |
+| M1 | 本地全链路 e2e（真实凭据） | 已完成（第 201、202 集） |
 | M2 | HTTP/WS 事件边界 + 外部 Telegram bot 示例 | 进行中 |
 | M3 | 追更订阅、缺集检测、断点恢复 | 未开始 |
 | M4 | 服务器部署 | 未开始 |
 
-已经实测过的：workspace 构建、9 个插件编译成组件、`doctor` 加载全部插件、xuwe-250 上 Jellyfin / PanSou / OpenList 三件套健康。
+已经实测过的：workspace 构建、10 个插件编译成组件、`doctor` 加载全部插件、xuwe-250 上 Jellyfin / PanSou / OpenList 三件套健康，以及 2026-12-08 用真实凭据把第 201、202 集从搜索跑到 Jellyfin 索引完成（任务 `done`）。
 
-**未实测**的是完整点播链路——它需要真实的 PanSou、夸克、OpenList、Jellyfin 凭据。本文档里凡是写「未实测」的地方，都是这个含义，不是谦虚。
+**未实测**的是经 HTTP 提交后的完整流水线（CLI 改成 HTTP 客户端后还没用真实凭据重跑）、部署镜像和浏览器侧长连接示例。本文档里凡是写「未实测」的地方都是这个含义，不是谦虚。
 
 ## 不能做的事
 

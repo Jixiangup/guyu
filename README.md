@@ -28,12 +28,12 @@
 ════════╪═════════ HTTP API 边界 ═══════════
         ▼
  ┌──────────────┐
- │  guyu serve  │ 状态机 / SQLite / 事件总线 / 插件注册
+ │  guyu server │ 状态机 / SQLite / 事件总线 / 插件注册
  └──────┬───────┘
         │ WIT ABI（wasmtime 组件模型）
  ┌──────┴──┬─────────┬─────────┬──────────┬──────────┐
- search  validator  decider  transfer  downloader  publisher  notifier
- pansou   pansou   3 种策略   夸克      OpenList   OpenList   Jellyfin
+ search  validator  decider  transfer  downloader  publisher  metadata  notifier
+ pansou   pansou   3 种策略   夸克      OpenList   OpenList   TMDb      Jellyfin
 ```
 
 宿主不内置任何聊天平台：所有接入方都是外部进程，自己负责出网和代理。接入方怎么写见[接入方开发指南](website/src/content/docs/integration.md)，接口形状见 [`openapi.yaml`](website/src/openapi/openapi.yaml)。
@@ -46,6 +46,7 @@
 | `transfer` | `transfer-quark` | 夸克 Cookie 转存（分享 → 中转目录） |
 | `downloader` | `downloader-openlist` | OpenList 下载 + 大小核对 |
 | `publisher` | `publisher-openlist` | 把成品经 OpenList 送到媒体库所在的机器（同机部署时不配置即跳过） |
+| `metadata` | `metadata-tmdb` | 从 TMDb 查已播出到第几集，用于补全缺集 |
 | `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
 
 新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 装进 `dist/extensions/`，宿主重启即生效，不改宿主代码。
@@ -56,7 +57,8 @@
 Cargo.toml            Rust workspace（crates/* + extensions/*）
 crates/core           领域类型、流水线状态机、插件注册表、整理规则
 crates/wasm-abi       WIT 绑定（宿主编译期生成）
-crates/guyu           编排引擎、SQLite、wasmtime、HTTP 服务与事件、CLI（二进制名 guyu）
+crates/guyu           编排引擎、SQLite、wasmtime、HTTP 服务与事件（二进制名 guyu，库名 guyu_host）
+crates/cli            命令行工具（二进制名 guyu-cli）：on-demand 调试与 doctor 自检
 extensions/           8 个默认插件（各含 manifest.yaml）
 examples/telegram-bot/ 外部 Telegram bot 示例（HTTP 接入方）
 wit/                  插件 ABI（宿主与插件共享，语义化版本）
@@ -74,16 +76,17 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-tools
 
 ./scripts/build-extensions.sh                  # 插件 → dist/extensions/
-cargo run -p guyu -- doctor                    # 配置 + 插件加载自检
-cargo run -p guyu -- on-demand "凡人修仙传" 203 --strategy auto   # 本地命令，不需要 token
+cargo run -p guyu-cli -- doctor                # 配置 + 插件加载自检
 
-export GUYU_API_TOKEN="$(openssl rand -hex 16)"   # serve 必填，否则拒绝启动
-cargo run -p guyu -- serve                     # 启动 HTTP 服务，默认 127.0.0.1:8080
+export GUYU_API_TOKEN="$(openssl rand -hex 16)"   # 必填，否则拒绝启动
+cargo run                                     # 启动 HTTP 服务，默认 127.0.0.1:8080
 ```
 
-另开终端，用 curl 调用：
+另开终端，CLI 与 curl 都是 server 的客户端：
 
 ```sh
+cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto   # 提交任务并跟踪到终态
+
 curl -s http://127.0.0.1:8080/healthz          # {"status":"ok"}
 
 curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
@@ -106,6 +109,8 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
 | `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | search-pansou 与 validator-pansou |
 | `QUARK_COOKIE` / `QUARK_STAGE_FID` | transfer-quark 的凭证与中转目录 |
 | `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | downloader-openlist |
+| `TMDB_API_KEY` | metadata-tmdb（补全缺集必需；可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`） |
+| `GUYU_COMPLETE_LIMIT` | 一次补全任务最多补几集，默认 10 |
 | `PUBLISH_OPENLIST_ROOT` | publisher-openlist（可选，宿主与媒体库不在同一台机器时填） |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin |
 | `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:8080`，可选 |
