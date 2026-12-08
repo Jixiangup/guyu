@@ -34,6 +34,10 @@ guyu  CNAME  Jixiangup.github.io
 DNS 生效前，站点暂用默认地址 `https://jixiangup.github.io/guyu/` 访问；
 生效后（`nslookup guyu.liujixiang.me` 出现 185.199.108.153 等 Pages 地址）即切换到自定义域名。
 
+> 注意：`jixiangup.github.io/guyu/` 与 `liujixiang.me/guyu/`（用户站域名下的项目镜像）
+> 是子路径，而站点按域名根路径构建（`base: '/'`），所以镜像里的样式和搜索会 404。
+> 正式入口只有 <https://guyu.liujixiang.me/>，镜像仅用于确认"部署成功了"。
+
 ## 结构
 
 ```text
