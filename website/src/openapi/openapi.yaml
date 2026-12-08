@@ -3,27 +3,42 @@ openapi: 3.1.0
 info:
   title: 谷雨（guyu）HTTP API
   version: 0.1.0-draft
-  summary: 全自动点播引擎的任务接口。
+  summary: 全自动点播引擎的任务、事件与 Webhook 接口。
   description: |
-    谷雨的 HTTP 接口契约。
+    谷雨的 HTTP 接口契约。宿主（`guyu serve`）监听 HTTP，接入方（聊天机器人、
+    社区前端、脚本）都是外部客户端进程：入站走 HTTP，出站事件走 WebSocket（主）、
+    SSE（备）、Webhook（可选）或轮询（兜底）。
 
-    **状态：草案。** 服务端尚未实现 HTTP 监听，本文件先固定对外形状：
-    路径、方法、状态码、请求与响应结构。实现落地前不对外承诺可用性。
+    **状态：草案。** 接口已在 `guyu serve` 中实现，版本号仍是 `0.1.0-draft`，
+    正式版本前字段与状态码可能调整。
 
     形状遵循仓库的接口规范，与本文件冲突时以本文件为准：
 
     - 时间为毫秒时间戳，字段名以 `_at` 结尾；
     - 字段名 snake_case，可选字段缺失时省略，不返回 `null`；
+    - 任务 id 是数字字符串，例如 `"42"`；
     - 错误统一为 `{"error": {"code", "message", "details"}}`；
     - 列表统一为游标分页 `{"items", "limit", "cursor", "next_cursor"}`；
     - 批量操作是显式命令资源，逐条返回结果。
+
+    通用约定：
+
+    - 认证：除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_TOKEN>`。
+      `GUYU_API_TOKEN` 未配置时 `guyu serve` 拒绝启动。
+    - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
+    - 不启用 CORS。浏览器直连需要自建反向代理，由代理注入 `Authorization` 头。
+    - 限流：每个 token 固定窗口 60 秒 600 次。批量接口每个元素单独计一次。
+      超限返回 429 与 `Retry-After`；批量里的单条超限是该条 429，
+      `error.details.retry_after` 给出等待秒数。
+    - 未知路径返回 404 `route_not_found`，方法不支持返回 405 `method_not_allowed` 并带
+      `Allow` 头，响应体都是统一的错误结构。
   license:
     name: MIT
     identifier: MIT
 
 servers:
   - url: http://127.0.0.1:8080
-    description: 本地开发
+    description: 本地开发（`GUYU_LISTEN_ADDR` 默认值）
   - url: https://guyu.internal:8080
     description: 内网部署（仅 LAN，不映射公网端口）
 
@@ -32,9 +47,13 @@ security:
 
 tags:
   - name: 任务
-    description: 单条任务的创建、查询、取消与重试。
+    description: 单条任务的创建、查询、取消、重试，以及候选的查看与确认。
   - name: 组合操作
     description: 一次请求处理多条任务。逐条返回结果，不做整体回滚。
+  - name: 事件
+    description: 任务状态变化的实时推送。WebSocket 为主，SSE 为备，两者同一套鉴权、过滤与快照；事件结构见 `TaskEvent`。
+  - name: Webhook
+    description: 宿主主动把阶段变更与终态事件 POST 到接入方的地址。这里是注册与管理接口，推送本身的格式见文末 `webhooks` 与「接入方开发指南」。
   - name: 元信息
     description: 健康检查。这类探针接口不带版本前缀，见各接口说明。
 
@@ -46,13 +65,12 @@ paths:
       summary: 健康检查
       description: |
         进程存活即返回 200，不检查下游依赖。用于容器 healthcheck 与负载均衡探针。
+        不需要认证。
 
         路径不带 `/api/v1` 前缀：这类运维探针接口不是业务 API 的一部分，
         版本化只会让探针配置随版本升级而失效。
       security: []
       responses:
-        '429':
-          $ref: '#/components/responses/TooManyRequests'
         '200':
           description: 进程存活
           content:
@@ -68,6 +86,8 @@ paths:
                 alive:
                   value:
                     status: ok
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
 
   /api/v1/tasks:
     get:
@@ -77,6 +97,7 @@ paths:
       description: |
         游标分页。`next_cursor` 为 `null` 表示已到末页。
         过滤参数为空字符串与不传等价，都表示该条件不参与过滤。
+        `stage` 不是合法阶段时返回 400 `invalid_field`；`cursor` 无效返回 400 `invalid_cursor`。
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
@@ -88,17 +109,17 @@ paths:
             $ref: '#/components/schemas/TaskStage'
         - name: title
           in: query
-          description: 按标题模糊匹配；不传或传空字符串表示不过滤。
+          description: 按标题子串匹配；不传或传空字符串表示不过滤。
           required: false
           schema:
             type: string
         - name: sort
           in: query
-          description: 排序字段，前缀 `-` 表示倒序。只支持单字段。
+          description: 排序字段，前缀 `-` 表示倒序。只支持单字段，默认 `-created_at`。
           required: false
           schema:
             type: string
-            enum: [created_at, updated_at]
+            enum: [created_at, updated_at, '-created_at', '-updated_at']
             default: '-created_at'
       responses:
         '200':
@@ -107,8 +128,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskList'
+        '400':
+          $ref: '#/components/responses/InvalidQuery'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -121,6 +146,12 @@ paths:
       description: |
         任务进入队列后由引擎异步执行，本接口立即返回 201，
         `Location` 指向可轮询的任务资源。
+
+        带 `Idempotency-Key` 时，24 小时内同键同请求体返回首次的响应并附 `Idempotent-Replayed: true`；
+        同键不同请求体返回 409 `idempotency_key_reused`。只缓存成功响应，失败的请求可以原样重试。
+
+        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；
+        `title` 为空或超过 200 个字符返回 422 `invalid_field`。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -129,6 +160,12 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/TaskCreate'
+            examples:
+              onDemand:
+                value:
+                  title: 凡人修仙传
+                  kind: anime
+                  episode: 203
       responses:
         '201':
           $ref: '#/components/responses/TaskCreated'
@@ -136,6 +173,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '409':
           description: 相同的 `Idempotency-Key` 对应不同请求体。
           content:
@@ -148,6 +187,8 @@ paths:
                     error:
                       code: idempotency_key_reused
                       message: 该 Idempotency-Key 已用于另一个请求
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
@@ -176,6 +217,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -185,14 +230,16 @@ paths:
       summary: 删除任务
       description: |
         软删除。任务不存在时同样返回 204，重复调用不报错。
-        需要物理删除时使用 `/purge` 命令，仅管理员可用。
+        对尚未结束的任务，宿主先取消它，再软删除。
       responses:
         '204':
           description: 已删除，无响应体
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -205,8 +252,8 @@ paths:
       operationId: retryTask
       summary: 重试任务
       description: |
-        只允许对 `failed` 阶段的任务重试，其它阶段返回 409。
-        命令资源不接受请求体。
+        只允许对 `failed` 阶段的任务重试：任务重置为 `queued`，候选与已选择的候选都被清空。
+        其它阶段返回 409 `task_not_failed`。命令资源不接受请求体。
       responses:
         '202':
           description: 已重新入队
@@ -223,8 +270,22 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: 任务不在 `failed` 阶段。`error.code` 为 `task_not_failed`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notFailed:
+                  value:
+                    error:
+                      code: task_not_failed
+                      message: 任务 42 当前阶段是 downloading，只有 failed 的任务可以重试
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -236,10 +297,12 @@ paths:
       tags: [任务]
       operationId: cancelTask
       summary: 取消任务
-      description: 已结束的任务返回 409；取消是幂等的，重复取消不报错。
+      description: |
+        已完成或已失败（`done` / `failed`）的任务返回 409 `task_finished`。
+        已经是 `cancelled` 的任务重复取消返回 200，取消是幂等的。
       responses:
         '200':
-          description: 已取消
+          description: 已取消（包括重复取消）
           content:
             application/json:
               schema:
@@ -248,8 +311,120 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: 任务已完成或已失败。`error.code` 为 `task_finished`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                finished:
+                  value:
+                    error:
+                      code: task_finished
+                      message: 任务 42 已结束（done），不能取消
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/candidates:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+
+    get:
+      tags: [任务]
+      operationId: listTaskCandidates
+      summary: 列出任务的候选
+      description: |
+        任务当前的候选资源，游标分页，结构与任务列表相同。
+        任务还没产生候选，或候选已被清空（例如重试后）时，`items` 为空数组。
+        任务进入 `deciding` 阶段时，同样的候选也会随事件推给订阅者。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 候选列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateList'
+        '400':
+          $ref: '#/components/responses/InvalidQuery'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/candidates/{candidate_id}/confirm:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - $ref: '#/components/parameters/CandidateId'
+
+    post:
+      tags: [任务]
+      operationId: confirmCandidate
+      summary: 确认候选
+      description: |
+        `decider-user-choice` 把候选交给用户时，接入方展示候选，用户选定后调用本接口。
+        命令资源不接受请求体。成功返回 202，任务继续往转存阶段推进，`Location` 指向任务资源。
+
+        检查顺序固定：任务不存在返回 404 `task_not_found`；任务已有选定候选返回 409 `candidate_already_chosen`；
+        任务不在 `deciding` 阶段返回 409 `task_not_deciding`；候选 id 不存在返回 404 `candidate_not_found`。
+
+        多个客户端同时确认时先到先得，后到者得到 `candidate_already_chosen`，
+        即使任务此时已经推进到后续阶段也是这个码。超时未确认的任务由 fallback decider 接手。
+      responses:
+        '202':
+          description: 已接受选择，任务继续执行
+          headers:
+            Location:
+              description: 任务资源地址
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 任务或候选不存在。`error.code` 为 `task_not_found` 或 `candidate_not_found`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                candidateMissing:
+                  value:
+                    error:
+                      code: candidate_not_found
+                      message: 任务 42 没有候选 c9
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: 任务已有选定候选，或不在 `deciding` 阶段。`error.code` 为 `candidate_already_chosen` 或 `task_not_deciding`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                alreadyChosen:
+                  value:
+                    error:
+                      code: candidate_already_chosen
+                      message: 任务 42 已经选定了候选 c2
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -261,6 +436,11 @@ paths:
       description: |
         上限 100 条。元素不得携带 `id`，`id` 一律由服务端生成。
         每条独立计入限流，100 条就是 100 次调用。
+
+        以下情况整个请求失败，返回 4xx 与单条错误结构，不返回 `results`：
+        `items` 为空（422 `invalid_field`）、超过 100 条（422 `batch_too_large`）、
+        元素带了 `id`（422 `id_not_allowed`）。单个元素自身校验失败（例如 `title` 为空）
+        只让该条返回 422 `invalid_field`，其它元素照常处理。成功的元素是 201，`id` 为新任务的 id。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -288,11 +468,15 @@ paths:
                       kind: tv
       responses:
         '200':
-          $ref: '#/components/responses/BatchResult'
+          $ref: '#/components/responses/BatchCreateResult'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
@@ -308,8 +492,13 @@ paths:
       operationId: batchUpdateTasks
       summary: 批量修改任务
       description: |
-        上限 100 条，元素必须带 `id`。每个元素可以给不同的 `fields`。
-        只允许修改白名单字段，未列入的字段返回 `field_not_batchable`。
+        上限 100 条，元素必须带 `id`（缺失返回 400 `missing_field`）。每个元素可以给不同的 `fields`。
+        `fields` 只允许 `title` 与 `episode`，其它字段返回 422 `field_not_batchable`；
+        同一请求内 `id` 重复返回 422 `duplicate_id`。这几类错误让整个请求失败，不返回 `results`。
+
+        只允许修改处于 `queued` 或 `failed` 的任务。运行中的任务（`searching` 到 `notifying`，含 `deciding`）
+        该条返回 409 `task_running`；`done`、`cancelled` 的任务该条返回 409 `task_finished`。
+        元素自身校验失败（例如 `title` 为空）该条返回 422 `invalid_field`。成功的元素是 200。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -338,11 +527,15 @@ paths:
                         episode: 11
       responses:
         '200':
-          $ref: '#/components/responses/BatchResult'
+          $ref: '#/components/responses/BatchUpdateResult'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
@@ -358,8 +551,9 @@ paths:
       operationId: batchDeleteTasks
       summary: 批量删除任务
       description: |
-        上限 100 条，元素必须带 `id`。软删除，与单条 `DELETE` 行为一致。
-        不存在的 `id` 记为 skipped，不报错。
+        上限 100 条，元素必须带 `id`（缺失返回 400 `missing_field`）。软删除，与单条 `DELETE` 行为一致，
+        未结束的任务先取消再删除。不存在的 `id` 该条返回 404，计为 skipped，不报错；成功的元素是 204。
+        同一请求内 `id` 重复返回 422 `duplicate_id`，整个请求失败。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -389,11 +583,15 @@ paths:
                     - id: '44'
       responses:
         '200':
-          $ref: '#/components/responses/BatchResult'
+          $ref: '#/components/responses/BatchDeleteResult'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '422':
           $ref: '#/components/responses/UnprocessableContent'
         '429':
@@ -403,13 +601,289 @@ paths:
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
 
+  /api/v1/events:
+    get:
+      tags: [事件]
+      operationId: subscribeEvents
+      summary: 订阅事件（WebSocket）
+      description: |
+        把连接升级为 WebSocket，推送任务事件。只认 `Authorization: Bearer`。浏览器的 WebSocket API 不能设请求头，
+        所以浏览器端无法直连，需要反向代理注入请求头。
+
+        连接建立后先补发快照：每个匹配任务的最新状态，最多最近更新的 500 条，快照事件的 `at` 取任务的 `updated_at`；
+        之后推增量。重连后会重新补发快照，客户端要容忍重复事件。
+
+        服务端到客户端：每个 text 帧是一个 `TaskEvent` JSON。客户端到服务端：协议层 Ping 帧回 Pong 帧；
+        另支持文本帧 `{"type":"ping"}`（浏览器类客户端发不了协议层 Ping），服务端回 `{"type":"pong"}`。
+        服务端不主动断开，也不做空闲超时，超时策略由客户端决定。
+
+        背压：每个连接有 256 条的有界队列，队满时丢弃最旧的进度事件（同阶段内的 `progress`、`message` 更新）。
+        阶段变更与终态事件（`done`、`failed`、`cancelled`）不丢，也不会因为客户端慢而断开连接。
+        节流：同一任务同一阶段内的进度更新最多每 250 毫秒推一次（取最新值），阶段变更立即推送。
+
+        握手前的非法升级请求返回 JSON 错误，而不是升级。
+      parameters:
+        - $ref: '#/components/parameters/EventTaskId'
+        - $ref: '#/components/parameters/EventStage'
+      responses:
+        '101':
+          description: 已切换到 WebSocket 协议。之后连接上的 text 帧是下面三种 JSON 之一，服务端发 `TaskEvent` 与 `WebSocketPong`，客户端发 `WebSocketPing`。
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/TaskEvent'
+                  - $ref: '#/components/schemas/WebSocketPing'
+                  - $ref: '#/components/schemas/WebSocketPong'
+              examples:
+                event:
+                  value:
+                    task_id: '42'
+                    stage: downloading
+                    progress: 35
+                    message: 正在下载
+                    at: 1796630760000
+        '400':
+          description: |
+            `stage` 不是合法阶段（`invalid_field`），或握手请求不合法（`invalid_websocket_handshake`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalidStage:
+                  value:
+                    error:
+                      code: invalid_field
+                      message: stage 不是合法阶段
+                      details:
+                        stage: 可选值为 queued、searching、validating、deciding、transferring、downloading、organizing、publishing、notifying、done、failed、cancelled
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '426':
+          description: 不是 WebSocket 升级请求，或协议版本不受支持。`error.code` 为 `invalid_websocket_handshake`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notUpgrade:
+                  value:
+                    error:
+                      code: invalid_websocket_handshake
+                      message: 这是 WebSocket 接口，请求缺少 Upgrade 头
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/events/stream:
+    get:
+      tags: [事件]
+      operationId: streamEvents
+      summary: 订阅事件（SSE）
+      description: |
+        WebSocket 之外的备选，鉴权、过滤与快照都和 `/api/v1/events` 相同。
+        响应是 `text/event-stream`，每条消息三行：`event: task`、`id: <序号>`、`data: <TaskEvent JSON>`。
+
+        `id` 是本连接内递增的序号，从 1 开始。它不跨连接，所以不支持 `Last-Event-ID` 续传；
+        断线重连后服务端重新补发快照，客户端要容忍重复事件。
+        每 15 秒发一条以 `:` 开头的心跳注释，防止中间层因空闲断开连接。
+
+        背压与节流规则同 WebSocket 接口。
+      parameters:
+        - $ref: '#/components/parameters/EventTaskId'
+        - $ref: '#/components/parameters/EventStage'
+      responses:
+        '200':
+          description: 事件流，连接保持打开
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: 由 `event`、`id`、`data` 行组成的 SSE 消息流，`data` 是 `TaskEvent` JSON。
+              examples:
+                stream:
+                  value: |
+                    event: task
+                    id: 1
+                    data: {"task_id":"42","stage":"downloading","progress":35,"message":"正在下载","at":1796630760000}
+
+                    :
+        '400':
+          $ref: '#/components/responses/InvalidQuery'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/webhooks:
+    post:
+      tags: [Webhook]
+      operationId: createWebhook
+      summary: 注册 Webhook
+      description: |
+        注册后，宿主在任务阶段变更与终态时向 `url` 推送事件，不推送进度更新。
+        除了本接口，也可以用环境变量 `GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET` 配置一个目标。
+
+        注册信息持久化在宿主的 SQLite 里，重启不丢。`secret` 以明文存放（签名需要它），
+        响应不会回显 `secret`。`url` 必须是 `http` 或 `https`，否则返回 422 `invalid_field`；
+        `secret` 至少 16 个字符。
+
+        `url` 由已认证的调用方指定，宿主会向该地址发请求，部署时注意网络边界。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookCreate'
+            examples:
+              bot:
+                value:
+                  url: https://bot.example.com/hooks/guyu
+                  secret: change-me-to-a-random-string
+      responses:
+        '201':
+          description: 已注册
+          headers:
+            Location:
+              description: 新 Webhook 资源地址
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Webhook'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/webhooks/{webhook_id}:
+    parameters:
+      - $ref: '#/components/parameters/WebhookId'
+
+    get:
+      tags: [Webhook]
+      operationId: getWebhook
+      summary: 获取 Webhook
+      description: 返回注册信息，不含 `secret`。
+      responses:
+        '200':
+          description: Webhook 详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Webhook'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Webhook 不存在。`error.code` 为 `webhook_not_found`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missing:
+                  value:
+                    error:
+                      code: webhook_not_found
+                      message: Webhook 1 不存在
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    delete:
+      tags: [Webhook]
+      operationId: deleteWebhook
+      summary: 删除 Webhook
+      description: Webhook 不存在时同样返回 204，重复调用不报错。删除后不再向该地址推送。
+      responses:
+        '204':
+          description: 已删除，无响应体
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+webhooks:
+  taskEvent:
+    post:
+      tags: [Webhook]
+      operationId: receiveTaskEvent
+      summary: 宿主推送任务事件
+      description: |
+        这是宿主向接入方发出的请求，由接入方实现。宿主在任务阶段变更与终态时推送，不推送进度更新。
+        请求体是 `TaskEvent` JSON，与 WebSocket、SSE 同一结构。
+
+        `X-Guyu-Signature` 的值是 `sha256=<hex>`，`hex` 是以 Webhook 密钥为 key、对请求体原始字节做 HMAC-SHA256 的小写十六进制。
+        验签要用原始字节，不能先解析再重新序列化。
+
+        接入方返回任意 2xx 视为成功。失败时宿主按 1 秒、5 秒、30 秒退避最多重试 3 次，仍失败只记一条 warn 日志，不影响任务。
+      security: []
+      parameters:
+        - name: X-Guyu-Event
+          in: header
+          required: true
+          description: 事件类型，当前固定为 `task`。
+          schema:
+            type: string
+            const: task
+        - name: X-Guyu-Signature
+          in: header
+          required: true
+          description: 请求体原始字节的 HMAC-SHA256 签名，形如 `sha256=<hex>`。
+          schema:
+            type: string
+            pattern: '^sha256=[0-9a-f]{64}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskEvent'
+            examples:
+              failed:
+                value:
+                  task_id: '42'
+                  stage: failed
+                  progress: 35
+                  error: 下载的文件大小与网盘记录不一致
+                  at: 1796630880000
+      responses:
+        '200':
+          description: 接入方已处理。任意 2xx 都视为成功。
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       description: |
-        认证信息只从 `Authorization` 头读取，不接受 query 参数传 token。
+        令牌是启动 `guyu serve` 时配置的 `GUYU_API_TOKEN`。认证信息只从 `Authorization` 头读取，不接受 query 参数传 token。
 
   parameters:
     TaskId:
@@ -420,11 +894,27 @@ components:
       schema:
         $ref: '#/components/schemas/TaskId'
 
+    CandidateId:
+      name: candidate_id
+      in: path
+      required: true
+      description: 候选标识，取自候选列表或事件里的 `candidates[].id`。
+      schema:
+        type: string
+
+    WebhookId:
+      name: webhook_id
+      in: path
+      required: true
+      description: Webhook 标识，注册时由服务端生成。
+      schema:
+        type: string
+
     Limit:
       name: limit
       in: query
       required: false
-      description: 每页条数上限。超过 100 按 100 处理，不报错。
+      description: 每页条数上限，默认 20。超过 100 按 100 处理，不报错。
       schema:
         type: integer
         minimum: 1
@@ -435,31 +925,65 @@ components:
       name: cursor
       in: query
       required: false
-      description: 上一页返回的 `next_cursor`，原样回传。首页不传。
+      description: 上一页返回的 `next_cursor`，原样回传。首页不传。无效的游标返回 400 `invalid_cursor`。
       schema:
         type: string
+
+    EventTaskId:
+      name: task_id
+      in: query
+      required: false
+      description: 只订阅这个任务；不传或传空字符串表示所有任务。
+      schema:
+        type: string
+
+    EventStage:
+      name: stage
+      in: query
+      required: false
+      description: |
+        只订阅这个阶段的事件，按「事件的阶段」匹配；不传或传空字符串表示不过滤。
+        不是合法阶段返回 400 `invalid_field`。
+      schema:
+        $ref: '#/components/schemas/TaskStage'
 
     IdempotencyKey:
       name: Idempotency-Key
       in: header
       required: false
-      description: 防重放的请求标识。24 小时内同键返回首次结果。
+      description: 防重放的请求标识，最长 255 个字符。24 小时内同键同请求体返回首次结果。
       schema:
         type: string
-        format: uuid
+        maxLength: 255
 
   responses:
     TaskCreated:
       description: 已创建
       headers:
         Location:
-          description: 新任务资源地址
+          description: 新任务资源地址，形如 `/api/v1/tasks/42`
           schema:
             type: string
+        Idempotent-Replayed:
+          description: 仅在重放 `Idempotency-Key` 的首次结果时出现，值为 `true`。
+          schema:
+            type: string
+            const: 'true'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Task'
+          examples:
+            created:
+              value:
+                id: '42'
+                title: 凡人修仙传
+                episode: 203
+                kind: anime
+                stage: queued
+                progress: 0
+                created_at: 1796630700000
+                updated_at: 1796630700000
 
     InternalError:
       description: 服务端自身故障。`error.code` 为 `internal_error`，不含堆栈与内部路径。
@@ -495,7 +1019,7 @@ components:
                   message: 搜索服务暂时不可用
 
     BadRequest:
-      description: 请求体不是合法 JSON，或必填字段缺失、类型错误。`error.code` 为 `invalid_json` 或 `invalid_field`。
+      description: 请求体不是合法 JSON、必填字段缺失、类型错误或出现未知字段。`error.code` 为 `invalid_json`、`missing_field` 或 `invalid_field`。
       content:
         application/json:
           schema:
@@ -506,9 +1030,36 @@ components:
                 error:
                   code: invalid_json
                   message: 请求体不是合法 JSON
+            unknownField:
+              value:
+                error:
+                  code: invalid_field
+                  message: 请求体包含未知字段
+                  details:
+                    colour: 未知字段
+
+    InvalidQuery:
+      description: 查询参数无效。`error.code` 为 `invalid_cursor`（游标无效）或 `invalid_field`（例如 `stage` 不是合法阶段）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            invalidCursor:
+              value:
+                error:
+                  code: invalid_cursor
+                  message: cursor 无效，请使用上一页返回的 next_cursor
+            invalidStage:
+              value:
+                error:
+                  code: invalid_field
+                  message: stage 不是合法阶段
+                  details:
+                    stage: 可选值为 queued、searching、validating、deciding、transferring、downloading、organizing、publishing、notifying、done、failed、cancelled
 
     Unauthorized:
-      description: 未认证。缺少 `Authorization` 头、token 无效或已过期。`error.code` 为 `unauthorized`。
+      description: 未认证。缺少 `Authorization` 头或 token 无效。`error.code` 为 `unauthorized`。
       content:
         application/json:
           schema:
@@ -520,21 +1071,8 @@ components:
                   code: unauthorized
                   message: 缺少 Authorization 头
 
-    Forbidden:
-      description: 已认证但无权限。`error.code` 为 `forbidden`。
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-          examples:
-            forbidden:
-              value:
-                error:
-                  code: forbidden
-                  message: 没有该操作的权限
-
     NotFound:
-      description: 资源不存在。`error.code` 形如 `task_not_found`。
+      description: 资源不存在。`error.code` 为 `task_not_found`；路径本身不存在时为 `route_not_found`。
       content:
         application/json:
           schema:
@@ -546,21 +1084,42 @@ components:
                   code: task_not_found
                   message: 任务 42 不存在
 
-    Conflict:
-      description: 与当前状态冲突，例如任务运行中不能删除、状态机不允许的转换。`error.code` 形如 `task_running`。
+    MethodNotAllowed:
+      description: 路径存在但不支持该方法。`error.code` 为 `method_not_allowed`，`Allow` 头列出支持的方法。
+      headers:
+        Allow:
+          description: 该路径支持的方法，逗号分隔
+          schema:
+            type: string
+            examples: ['GET, POST']
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
           examples:
-            running:
+            wrongMethod:
               value:
                 error:
-                  code: task_running
-                  message: 任务运行中，不能删除
+                  code: method_not_allowed
+                  message: 该路径不支持 PUT
+
+    PayloadTooLarge:
+      description: 请求体超过 1 MiB。`error.code` 为 `payload_too_large`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            tooBig:
+              value:
+                error:
+                  code: payload_too_large
+                  message: 请求体超过 1 MiB 上限
 
     UnprocessableContent:
-      description: 请求格式正确但违反业务规则。`error.code` 形如 `batch_too_large`、`duplicate_id`、`id_not_allowed`、`field_not_batchable`。
+      description: |
+        请求格式正确但违反业务规则。`error.code` 形如 `invalid_field`、`episode_out_of_range`、
+        `batch_too_large`、`duplicate_id`、`id_not_allowed`、`field_not_batchable`。
       content:
         application/json:
           schema:
@@ -571,9 +1130,16 @@ components:
                 error:
                   code: batch_too_large
                   message: 一次最多 100 条，请求包含 250 条
+            episodeOutOfRange:
+              value:
+                error:
+                  code: episode_out_of_range
+                  message: episode 必须在 0 到 9999 之间
 
     TooManyRequests:
-      description: 触发限流。`error.code` 为 `too_many_requests`，同时返回 `Retry-After`。
+      description: |
+        触发限流：每个 token 固定窗口 60 秒 600 次。`error.code` 为 `too_many_requests`，
+        同时返回 `Retry-After`，调用方应等待该秒数后再试。
       headers:
         Retry-After:
           description: 建议等待的秒数
@@ -590,7 +1156,41 @@ components:
                   code: too_many_requests
                   message: 请求过于频繁
 
-    BatchResult:
+    BatchCreateResult:
+      description: |
+        整个请求可处理时返回 200，逐条结果在 `results` 里。
+        部分失败仍是 200，客户端必须读 `summary` 或 `results`。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BatchResult'
+          examples:
+            mixed:
+              value:
+                results:
+                  - index: 0
+                    id: '45'
+                    status: 201
+                  - index: 1
+                    status: 422
+                    error:
+                      code: invalid_field
+                      message: title 不能为空
+                      details:
+                        title: 不能为空
+                  - index: 2
+                    status: 429
+                    error:
+                      code: too_many_requests
+                      message: 请求过于频繁
+                      details:
+                        retry_after: 12
+                summary:
+                  succeeded: 1
+                  failed: 2
+                  skipped: 0
+
+    BatchUpdateResult:
       description: |
         整个请求可处理时返回 200，逐条结果在 `results` 里。
         部分失败仍是 200，客户端必须读 `summary` 或 `results`。
@@ -604,32 +1204,61 @@ components:
                 results:
                   - index: 0
                     id: '42'
-                    status: 204
+                    status: 200
                   - index: 1
                     id: '43'
                     status: 409
                     error:
                       code: task_running
-                      message: 任务运行中，不能删除
+                      message: 任务 43 正在 downloading，不能修改
+                  - index: 2
+                    id: '44'
+                    status: 409
+                    error:
+                      code: task_finished
+                      message: 任务 44 已结束（done），不能修改
+                summary:
+                  succeeded: 1
+                  failed: 2
+                  skipped: 0
+
+    BatchDeleteResult:
+      description: |
+        整个请求可处理时返回 200，逐条结果在 `results` 里。
+        不存在的任务该条是 404，计为 skipped，其余成功的是 204。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BatchResult'
+          examples:
+            mixed:
+              value:
+                results:
+                  - index: 0
+                    id: '42'
+                    status: 204
+                  - index: 1
+                    id: '43'
+                    status: 204
                   - index: 2
                     id: '44'
                     status: 404
                 summary:
-                  succeeded: 1
-                  failed: 1
+                  succeeded: 2
+                  failed: 0
                   skipped: 1
 
   schemas:
     TaskId:
       type: string
-      description: 对外任务标识。内部主键不对外暴露。
+      description: 对外任务标识，数字字符串。内部主键不对外暴露。
       examples: ['42']
 
     TaskStage:
       type: string
       description: |
         管线阶段。任务从 `queued` 开始，按声明顺序推进；`done`、`failed`、`cancelled`
-        是终态，到达后不再变化。`failed` 可以重试回到队尾，`cancelled` 不可恢复。
+        是终态。`failed` 可以通过 `/retry` 回到 `queued`，`cancelled` 不可恢复。
       enum:
         - queued
         - searching
@@ -638,6 +1267,7 @@ components:
         - transferring
         - downloading
         - organizing
+        - publishing
         - notifying
         - done
         - failed
@@ -646,10 +1276,11 @@ components:
         queued: 已入队，等工作线程取走
         searching: 搜索插件在找候选资源
         validating: 校验链接有效性，按规则过滤与排序
-        deciding: 决策插件在选候选，可能等待用户点选
+        deciding: 决策插件在选候选，可能等待接入方调用 confirm 接口点选
         transferring: 转存插件把分享内容秒传到网盘中转目录
         downloading: 下载插件拉取到暂存目录，并核对大小
         organizing: 宿主内置整理，按命名规则落到媒体库
+        publishing: 发布插件把成品送到媒体库所在的机器；没有安装发布插件时跳过这一阶段
         notifying: 通知插件触发 Jellyfin 扫描并验证已索引
         done: 全部阶段完成
         failed: 某一阶段失败，`error` 给出原因，可重试
@@ -676,12 +1307,15 @@ components:
       properties:
         title:
           type: string
-          description: 剧名或片名。
+          minLength: 1
+          maxLength: 200
+          description: 剧名或片名，非空，最多 200 个字符。
           examples: ['凡人修仙传']
         episode:
           type: integer
           minimum: 0
-          description: 指定集数；不传表示由决策阶段确定。可选字段缺失时省略，不返回 `null`。
+          maximum: 9999
+          description: 指定集数，范围 0 到 9999，超出返回 422 `episode_out_of_range`；不传表示由决策阶段确定。可选字段缺失时省略，不返回 `null`。
         kind:
           $ref: '#/components/schemas/MediaKind'
         decision_strategy:
@@ -690,7 +1324,8 @@ components:
         share_url:
           type: string
           format: uri
-          description: 直接提供分享链接，跳过搜索阶段。
+          pattern: '^https?://'
+          description: 直接提供分享链接（`http` 或 `https`），跳过搜索阶段。
         decision_params:
           type: string
           description: 决策参数，JSON 字符串，由决策扩展自行解释。
@@ -705,16 +1340,19 @@ components:
         fields:
           type: object
           description: |
-            要写入的字段集合。白名单由接口文档维护，未列入的字段返回
-            `field_not_batchable`。状态机字段（`stage`）不在白名单内，
+            要写入的字段集合，只允许 `title` 与 `episode`，其它字段返回
+            `field_not_batchable`。状态机字段（`stage`）不能在这里改，
             必须走 `/retry` 或 `/cancel` 命令。
           additionalProperties: false
           properties:
             title:
               type: string
+              minLength: 1
+              maxLength: 200
             episode:
               type: integer
               minimum: 0
+              maximum: 9999
 
     Task:
       type: object
@@ -741,7 +1379,7 @@ components:
           description: 当前阶段的进度描述。
         candidates:
           type: array
-          description: 搜索阶段返回的候选，未到该阶段时省略。
+          description: 搜索阶段产出的候选，未到该阶段时省略。完整、可分页的列表用 `GET /api/v1/tasks/{task_id}/candidates`。
           items:
             $ref: '#/components/schemas/Candidate'
         chosen:
@@ -787,6 +1425,92 @@ components:
           type: string
           description: 附加元数据，JSON 字符串。
 
+    TaskEvent:
+      type: object
+      description: |
+        统一的任务事件。WebSocket 的每个 text 帧、SSE 的 `data`、Webhook 的请求体都是这个结构。
+        可选字段缺失时省略，不返回 `null`。连接建立后的快照事件也是这个结构，`at` 取任务的 `updated_at`。
+      required: [task_id, stage, progress, at]
+      properties:
+        task_id:
+          $ref: '#/components/schemas/TaskId'
+        stage:
+          $ref: '#/components/schemas/TaskStage'
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: 阶段内进度，百分比。
+        message:
+          type: string
+          description: 当前阶段的进度描述。
+        candidates:
+          type: array
+          description: 候选列表。**仅在 `stage` 为 `deciding` 时携带**，接入方据此展示选项，再调用 confirm 接口。
+          items:
+            $ref: '#/components/schemas/Candidate'
+        chosen:
+          type: string
+          description: 已选定的候选标识。
+        error:
+          type: string
+          description: 失败原因，仅在 `stage` 为 `failed` 时出现。
+        at:
+          type: integer
+          format: int64
+          description: 事件时间，Unix epoch 毫秒。
+          examples: [1796630760000]
+
+    WebSocketPing:
+      type: object
+      description: 客户端发给服务端的文本帧，用于浏览器类客户端无法发协议层 Ping 帧的场景。服务端回 `WebSocketPong`。
+      required: [type]
+      properties:
+        type:
+          type: string
+          const: ping
+
+    WebSocketPong:
+      type: object
+      description: 服务端对 `WebSocketPing` 的回复。协议层 Ping 帧则回协议层 Pong 帧。
+      required: [type]
+      properties:
+        type:
+          type: string
+          const: pong
+
+    WebhookCreate:
+      type: object
+      required: [url, secret]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          format: uri
+          pattern: '^https?://'
+          description: 接收事件的地址，必须是 `http` 或 `https`，否则返回 422 `invalid_field`。
+        secret:
+          type: string
+          minLength: 16
+          writeOnly: true
+          description: 签名密钥，至少 16 个字符。宿主明文存放并用它对请求体做 HMAC-SHA256，响应不会回显。
+
+    Webhook:
+      type: object
+      required: [id, url, created_at]
+      properties:
+        id:
+          type: string
+          description: Webhook 标识。
+        url:
+          type: string
+          format: uri
+        created_at:
+          type: integer
+          format: int64
+          description: 注册时间，Unix epoch 毫秒。
+          examples: [1796630700000]
+
     TaskList:
       type: object
       required: [items, limit, cursor, next_cursor]
@@ -795,6 +1519,25 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Task'
+        limit:
+          type: integer
+          description: 本页实际生效的条数上限，不是请求里传的值。
+          examples: [20]
+        cursor:
+          type: [string, 'null']
+          description: 产生本页的游标，原样回显请求里的 `cursor`；首页为 `null`。
+        next_cursor:
+          type: [string, 'null']
+          description: 翻下一页用的游标；没有下一页时为 `null`。
+
+    CandidateList:
+      type: object
+      required: [items, limit, cursor, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Candidate'
         limit:
           type: integer
           description: 本页实际生效的条数上限，不是请求里传的值。
@@ -824,12 +1567,22 @@ components:
       enum:
         - invalid_json
         - invalid_field
+        - invalid_cursor
         - missing_field
         - unauthorized
         - forbidden
+        - route_not_found
+        - method_not_allowed
+        - payload_too_large
         - task_not_found
         - task_running
         - task_finished
+        - task_not_failed
+        - task_not_deciding
+        - candidate_not_found
+        - candidate_already_chosen
+        - webhook_not_found
+        - invalid_websocket_handshake
         - idempotency_key_reused
         - episode_out_of_range
         - duplicate_id
@@ -841,18 +1594,28 @@ components:
         - upstream_unavailable
       x-enum-descriptions:
         invalid_json: 请求体不是合法 JSON（400）
-        invalid_field: 字段类型错误或超出取值范围（400 / 422）
-        missing_field: 必填字段缺失（400）
-        unauthorized: 缺少 Authorization 头、token 无效或已过期（401）
-        forbidden: 已认证但没有该操作的权限（403）
+        invalid_field: 字段类型错误、出现未知字段或超出取值范围；未知字段与非法 stage 是 400，值校验失败是 422（400 / 422）
+        invalid_cursor: cursor 无效，应使用上一页返回的 next_cursor（400）
+        missing_field: 必填字段缺失，例如批量更新、批量删除的元素缺 id（400）
+        unauthorized: 缺少 Authorization 头或 token 无效（401）
+        forbidden: 已认证但没有该操作的权限；当前所有已认证调用方权限相同，保留此码（403）
+        route_not_found: 路径不存在（404）
+        method_not_allowed: 路径存在但不支持该方法，Allow 头列出支持的方法（405）
+        payload_too_large: 请求体超过 1 MiB（413）
         task_not_found: 指定的任务不存在（404）
-        task_running: 任务正在执行，当前不允许该操作（409）
-        task_finished: 任务已结束（done / failed / cancelled），不能取消（409）
+        task_running: 任务正在执行（searching 到 notifying，含 deciding），batch-update 不允许修改；只出现在 batch-update 的逐条结果里（409）
+        task_finished: 任务已进入不允许该操作的终态（409）。cancel 接口里指 done / failed，重复取消 cancelled 不报错；batch-update 里指 done / cancelled
+        task_not_failed: 只有 failed 的任务可以重试（409）
+        task_not_deciding: 任务不在 deciding 阶段，不能确认候选（409）
+        candidate_not_found: 指定的候选不存在（404）
+        candidate_already_chosen: 任务已经有选定的候选。多个客户端同时确认时后到者得到它，任务已推进到后续阶段时也是它（409）
+        webhook_not_found: 指定的 Webhook 不存在（404）
+        invalid_websocket_handshake: WebSocket 握手请求不合法，例如缺少 Upgrade 头或协议版本不受支持（400 / 426）
         idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
-        episode_out_of_range: 集数超出该作品的有效范围（422）
+        episode_out_of_range: 集数超出 0 到 9999（422）
         duplicate_id: 同一批量请求内出现重复的 id（422）
         id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）
-        field_not_batchable: fields 里出现不在批量白名单内的字段（422）
+        field_not_batchable: fields 里出现不在批量白名单（title、episode）内的字段（422）
         batch_too_large: 批量请求的元素数量超过上限 100（422）
         too_many_requests: 触发限流，配合 Retry-After（429）
         internal_error: 服务端自身故障，未预期异常（500）
@@ -872,7 +1635,9 @@ components:
         details:
           type: object
           additionalProperties: true
-          description: 字段级校验错误，键为字段名、值为原因；无内容时省略。
+          description: |
+            字段级校验错误，键为字段名、值为原因；无内容时省略。
+            批量结果里被限流的元素，`details.retry_after` 是等待的秒数。
 
     BatchItemResult:
       type: object
@@ -884,12 +1649,12 @@ components:
           description: 对应请求 `items` 的下标，便于在批量创建这类还没有 `id` 的场景对齐。
         id:
           type: string
-          description: 该条操作的资源标识；批量创建时是服务端新生成的 `id`。
+          description: 该条操作的资源标识；批量创建成功时是服务端新生成的 `id`，失败的元素没有。
         status:
           type: integer
           description: |
             该条作为单条请求时会返回的 HTTP 状态码。
-            `201` 与 `204` 计为成功；`404` 计为 skipped；
+            `200`、`201` 与 `204` 计为成功；`404` 计为 skipped；
             `403`、`409`、`422`、`429`、`5xx` 计为失败。
           examples: [409]
         error:

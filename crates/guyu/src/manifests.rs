@@ -27,11 +27,10 @@ pub fn load_manifests(dir: &Path) -> Result<Vec<LoadedManifest>> {
         if !mpath.exists() {
             continue;
         }
-        let raw = std::fs::read_to_string(&mpath).with_context(|| {
-            format!("无法读取 manifest:{}", mpath.display())
-        })?;
-        let manifest: ExtensionManifest =
-            serde_yaml::from_str(&raw).with_context(|| format!("manifest 解析失败:{}", mpath.display()))?;
+        let raw = std::fs::read_to_string(&mpath)
+            .with_context(|| format!("无法读取 manifest:{}", mpath.display()))?;
+        let manifest: ExtensionManifest = serde_yaml::from_str(&raw)
+            .with_context(|| format!("manifest 解析失败:{}", mpath.display()))?;
         if let Err(e) = manifest.check_abi() {
             tracing::warn!("{}", e);
             continue;

@@ -2,12 +2,21 @@
 package guyu:abi;
 
 interface filesystem {
+  // 上传请求的响应
+  record upload-response {
+    status: u16,
+    body: list<u8>,
+  }
+
   // 路径拼接
   join: func(base: string, rel: string) -> string;
   // 创建目录（递归）
   create-dir-all: func(path: string) -> result<_, string>;
   // 流式下载 URL 到 dest（宿主执行字节搬运，dest 必须位于暂存目录内），返回实际字节数
   download: func(url: string, headers: list<tuple<string, string>>, dest: string) -> result<u64, string>;
+  // 流式上传：把暂存目录内的 src 文件作为请求体发给 url（宿主执行字节搬运），
+  // 返回状态码与响应体。HTTP 状态码本身不会被当成错误，由调用方判断。
+  upload: func(src: string, url: string, method: string, headers: list<tuple<string, string>>) -> result<upload-response, string>;
   // 文件/目录是否存在
   exists: func(path: string) -> bool;
   // 列出目录下的文件名（仅文件名）

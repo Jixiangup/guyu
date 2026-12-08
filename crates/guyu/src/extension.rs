@@ -1,8 +1,11 @@
-//! WASM 运行时：组件加载、宿主能力（kv/http/log/pipeline）实现、按 kind 调用扩展。
+//! WASM 运行时：组件加载、宿主能力（kv/http/log/filesystem）实现、按 kind 调用扩展。
 
-use std::{collections::HashMap, sync::Mutex, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
@@ -22,7 +25,6 @@ pub struct HostState {
     pub extension_name: Arc<str>,
     pub config: Config,
     pub state: Arc<State>,
-    pub engine: Arc<EngineHandle>,
     pub http: Arc<reqwest::blocking::Client>,
     pub allowlist: Arc<[String]>,
     /// 扩展可访问的本地暂存目录（文件系统操作被限制在其中）
@@ -64,18 +66,22 @@ impl HostState {
 
 /// 为每个 world 实现宿主能力 trait。
 /// bindgen! 为每个 world 生成独立的 kv/http/log 接口模块与 trait，
-/// 因此用宏展开 7 份实现（方法体相同，类型来自各自模块）。
+/// 因此用宏展开 6 份实现（方法体相同，类型来自各自模块）。
 macro_rules! impl_host_traits {
-    ($m:ident, $with_pipeline:tt, $with_fs:tt) => {
+    ($m:ident, $with_fs:tt) => {
         impl abi::$m::guyu::abi::kv::Host for HostState {
             fn get(&mut self, k: String) -> Option<String> {
                 self.state.kv_get(&self.kv_key(&k))
             }
             fn set(&mut self, k: String, v: String) -> Result<(), String> {
-                self.state.kv_set(&self.kv_key(&k), &v).map_err(|e| e.to_string())
+                self.state
+                    .kv_set(&self.kv_key(&k), &v)
+                    .map_err(|e| e.to_string())
             }
             fn delete(&mut self, k: String) -> Result<(), String> {
-                self.state.kv_delete(&self.kv_key(&k)).map_err(|e| e.to_string())
+                self.state
+                    .kv_delete(&self.kv_key(&k))
+                    .map_err(|e| e.to_string())
             }
         }
 
@@ -83,10 +89,8 @@ macro_rules! impl_host_traits {
             fn fetch(
                 &mut self,
                 req: abi::$m::guyu::abi::http::HttpRequest,
-            ) -> Result<
-                abi::$m::guyu::abi::http::HttpResponse,
-                abi::$m::guyu::abi::http::HttpError,
-            > {
+            ) -> Result<abi::$m::guyu::abi::http::HttpResponse, abi::$m::guyu::abi::http::HttpError>
+            {
                 use abi::$m::guyu::abi::http::{HttpError, HttpResponse};
                 let url = match url::Url::parse(&req.url) {
                     Ok(u) => u,
@@ -120,7 +124,10 @@ macro_rules! impl_host_traits {
                             .headers()
                             .iter()
                             .map(|(k, v)| {
-                                (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string())
+                                (
+                                    k.as_str().to_string(),
+                                    v.to_str().unwrap_or_default().to_string(),
+                                )
                             })
                             .collect();
                         match resp.bytes() {
@@ -157,7 +164,6 @@ macro_rules! impl_host_traits {
 
         impl abi::$m::guyu::abi::types::Host for HostState {}
 
-        define_pipeline_host!($m, $with_pipeline);
         define_fs_host!($m, $with_fs);
     };
 }
@@ -206,9 +212,53 @@ macro_rules! define_fs_host {
                     return Err(format!("下载失败:HTTP {}", resp.status()));
                 }
                 let mut file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
-                let total =
-                    std::io::copy(&mut resp, &mut file).map_err(|e| e.to_string())?;
+                let total = std::io::copy(&mut resp, &mut file).map_err(|e| e.to_string())?;
                 Ok(total)
+            }
+
+            fn upload(
+                &mut self,
+                src: String,
+                url: String,
+                method: String,
+                headers: Vec<(String, String)>,
+            ) -> Result<abi::$m::guyu::abi::filesystem::UploadResponse, String> {
+                let parsed = url::Url::parse(&url).map_err(|e| format!("上传地址无效:{e}"))?;
+                if !self.check_allowlist(&parsed) {
+                    return Err(format!(
+                        "域名 {} 不在扩展 {} 的 http_allowlist 内",
+                        parsed.host_str().unwrap_or_default(),
+                        self.extension_name
+                    ));
+                }
+                let src_path = self.staging_path(&src)?;
+                let file = std::fs::File::open(&src_path)
+                    .map_err(|e| format!("无法读取待上传文件 {src}:{e}"))?;
+                let length = file
+                    .metadata()
+                    .map_err(|e| format!("无法获取待上传文件 {src} 的大小:{e}"))?
+                    .len();
+                let method = reqwest::Method::from_bytes(method.as_bytes())
+                    .map_err(|e| format!("上传方法无效:{e}"))?;
+
+                tracing::debug!(extension = %self.extension_name, %src, length, %url, "开始上传");
+                // 大文件上传耗时由网速决定，默认的 30 秒总超时会把正常上传截断。
+                let mut request = self
+                    .http
+                    .request(method, parsed)
+                    .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS))
+                    .body(reqwest::blocking::Body::sized(file, length));
+                for (key, value) in headers {
+                    request = request.header(key, value);
+                }
+                let response = request.send().map_err(|e| format!("上传请求失败:{e}"))?;
+                let status = response.status().as_u16();
+                let body = response
+                    .bytes()
+                    .map_err(|e| format!("读取上传响应失败:{e}"))?
+                    .to_vec();
+                tracing::debug!(extension = %self.extension_name, %src, status, "上传完成");
+                Ok(abi::$m::guyu::abi::filesystem::UploadResponse { status, body })
             }
 
             fn exists(&mut self, path: String) -> bool {
@@ -243,63 +293,20 @@ macro_rules! define_fs_host {
                 std::fs::write(&p, data).map_err(|e| e.to_string())
             }
         }
-
     };
     ($m:ident, false) => {};
 }
 
-/// frontend world 额外 import 了 pipeline 接口
-macro_rules! define_pipeline_host {
-    ($m:ident, true) => {
-        impl abi::$m::guyu::abi::pipeline::Host for HostState {
-            fn start_task(
-                &mut self,
-                req: abi::$m::guyu::abi::types::TaskRequest,
-            ) -> Result<String, String> {
-                let req: TaskRequest = req.into();
-                self.engine.start_task(req).map_err(|e| e.to_string())
-            }
-            fn get_status(
-                &mut self,
-                id: String,
-            ) -> Option<abi::$m::guyu::abi::types::TaskStatus> {
-                match self.state.get_task(&id) {
-                    Ok(Some(rec)) => {
-                        let status = TaskStatus {
-                            id: rec.id,
-                            stage: rec.stage,
-                            progress: rec.progress,
-                            message: rec.message,
-                            candidates: rec.candidates,
-                            chosen: rec.chosen,
-                            error: rec.error,
-                        };
-                        Some(status.into())
-                    }
-                    Ok(None) => None,
-                    Err(_) => None,
-                }
-            }
-            fn confirm_candidate(&mut self, id: String, candidate_id: String) -> Result<(), String> {
-                self.engine
-                    .confirm_candidate(&id, &candidate_id)
-                    .map_err(|e| e.to_string())
-            }
-            fn cancel_task(&mut self, id: String) -> Result<(), String> {
-                self.engine.cancel_task(&id).map_err(|e| e.to_string())
-            }
-        }
-    };
-    ($m:ident, false) => {};
-}
+impl_host_traits!(search, false);
+impl_host_traits!(validator, false);
+impl_host_traits!(decider, false);
+impl_host_traits!(transfer, true);
+impl_host_traits!(downloader, true);
+impl_host_traits!(publisher, true);
+impl_host_traits!(notifier, false);
 
-impl_host_traits!(search, false, false);
-impl_host_traits!(validator, false, false);
-impl_host_traits!(decider, false, false);
-impl_host_traits!(transfer, false, true);
-impl_host_traits!(downloader, false, true);
-impl_host_traits!(notifier, false, false);
-impl_host_traits!(frontend, true, false);
+/// 单次上传请求的总超时（秒）。
+const UPLOAD_TIMEOUT_SECS: u64 = 4 * 60 * 60;
 
 /// 一个已加载的扩展组件
 pub struct LoadedExtension {
@@ -341,7 +348,10 @@ impl LoadedExtension {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::search::SearchExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
+        abi::search::SearchExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(
+            &mut linker,
+            |x| x,
+        )?;
         let bindings =
             abi::search::SearchExtension::instantiate(&mut store, &self.component, &linker)?;
         let wit_q: abi::search::guyu::abi::types::SearchQuery = q.into();
@@ -353,11 +363,18 @@ impl LoadedExtension {
 
     // ---------- validator ----------
 
-    pub fn call_validate(&self, q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>> {
+    pub fn call_validate(
+        &self,
+        q: SearchQuery,
+        candidates: Vec<Candidate>,
+    ) -> Result<Vec<Candidate>> {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::validator::ValidatorExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
+        abi::validator::ValidatorExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
         let bindings =
             abi::validator::ValidatorExtension::instantiate(&mut store, &self.component, &linker)?;
         let wit_q: abi::validator::guyu::abi::types::SearchQuery = q.into();
@@ -375,7 +392,10 @@ impl LoadedExtension {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::decider::DeciderExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
+        abi::decider::DeciderExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(
+            &mut linker,
+            |x| x,
+        )?;
         let bindings =
             abi::decider::DeciderExtension::instantiate(&mut store, &self.component, &linker)?;
         let wit_ctx: abi::decider::guyu::abi::types::DecisionContext = ctx.into();
@@ -391,7 +411,10 @@ impl LoadedExtension {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::transfer::TransferExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
+        abi::transfer::TransferExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
         let bindings =
             abi::transfer::TransferExtension::instantiate(&mut store, &self.component, &linker)?;
         let wit_c: abi::transfer::guyu::abi::types::Candidate = c.clone().into();
@@ -412,9 +435,15 @@ impl LoadedExtension {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::downloader::DownloaderExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
-        let bindings =
-            abi::downloader::DownloaderExtension::instantiate(&mut store, &self.component, &linker)?;
+        abi::downloader::DownloaderExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
+        let bindings = abi::downloader::DownloaderExtension::instantiate(
+            &mut store,
+            &self.component,
+            &linker,
+        )?;
         let wit_files: Vec<abi::downloader::guyu::abi::types::CloudFile> =
             files.into_iter().map(Into::into).collect();
         let res = bindings
@@ -423,13 +452,35 @@ impl LoadedExtension {
         Ok(res.into_iter().map(Into::into).collect())
     }
 
+    // ---------- publisher ----------
+
+    pub fn call_publish(&self, files: Vec<PublishedFile>, params: &str) -> Result<()> {
+        let mut store = Store::new(&self.engine, self.state.clone());
+        store.set_fuel(FUEL_PER_CALL).ok();
+        let mut linker = Linker::new(&self.engine);
+        abi::publisher::PublisherExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
+        let bindings =
+            abi::publisher::PublisherExtension::instantiate(&mut store, &self.component, &linker)?;
+        let wit_files: Vec<abi::publisher::guyu::abi::types::PublishedFile> =
+            files.into_iter().map(Into::into).collect();
+        bindings
+            .call_publish(&mut store, &wit_files, params)?
+            .map_err(|e| anyhow!("publisher 扩展返回错误:{e}"))
+    }
+
     // ---------- notifier ----------
 
     pub fn call_notify_scan(&self, lib: &str, params: &str) -> Result<()> {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::notifier::NotifierExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
+        abi::notifier::NotifierExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
         let bindings =
             abi::notifier::NotifierExtension::instantiate(&mut store, &self.component, &linker)?;
         bindings
@@ -441,50 +492,15 @@ impl LoadedExtension {
         let mut store = Store::new(&self.engine, self.state.clone());
         store.set_fuel(FUEL_PER_CALL).ok();
         let mut linker = Linker::new(&self.engine);
-        abi::notifier::NotifierExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
+        abi::notifier::NotifierExtension::add_to_linker::<
+            _,
+            wasmtime::component::HasSelf<HostState>,
+        >(&mut linker, |x| x)?;
         let bindings =
             abi::notifier::NotifierExtension::instantiate(&mut store, &self.component, &linker)?;
         bindings
             .call_verify_indexed(&mut store, path, params)?
             .map_err(|e| anyhow!("notifier 扩展返回错误:{e}"))
-    }
-
-    // ---------- frontend ----------
-
-    pub fn call_init(&self, config_json: &str) -> Result<()> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::frontend::FrontendExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
-        let bindings =
-            abi::frontend::FrontendExtension::instantiate(&mut store, &self.component, &linker)?;
-        bindings
-            .call_init(&mut store, config_json)?
-            .map_err(|e| anyhow!("frontend 扩展返回错误:{e}"))
-    }
-
-    pub fn call_handle_message(&self, ev: MessageEvent) -> Result<Vec<Action>> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::frontend::FrontendExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
-        let bindings =
-            abi::frontend::FrontendExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_ev: abi::frontend::guyu::abi::types::MessageEvent = ev.into();
-        let res = bindings.call_handle_message(&mut store, &wit_ev)?;
-        Ok(res.into_iter().map(Into::into).collect())
-    }
-
-    pub fn call_handle_task_event(&self, ev: TaskEvent) -> Result<Vec<Action>> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::frontend::FrontendExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(&mut linker, |x| x)?;
-        let bindings =
-            abi::frontend::FrontendExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_ev: abi::frontend::guyu::abi::types::TaskEvent = ev.into();
-        let res = bindings.call_handle_task_event(&mut store, &wit_ev)?;
-        Ok(res.into_iter().map(Into::into).collect())
     }
 }
 
@@ -495,7 +511,7 @@ pub struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    pub fn load(config: &Config, state: Arc<State>, engine: Arc<EngineHandle>) -> Result<Self> {
+    pub fn load(config: &Config, state: Arc<State>) -> Result<Self> {
         let http = Arc::new(
             reqwest::blocking::Client::builder()
                 .user_agent("guyu/0.1")
@@ -529,19 +545,30 @@ impl ExtensionRegistry {
                 extension_name: name.clone().into(),
                 config: config.clone(),
                 state: state.clone(),
-                engine: engine.clone(),
                 http: http.clone(),
                 allowlist: allowlist.into(),
                 staging_root: config.staging_dir.clone(),
             };
-            let extension = LoadedExtension::load(&loaded.component_path, loaded.manifest, host_state)?;
+            let extension =
+                LoadedExtension::load(&loaded.component_path, loaded.manifest, host_state)?;
             if extension.manifest.default {
                 defaults.insert(kind, name.clone());
             }
             tracing::info!("已加载扩展 {name}（{kind:?}）");
             extensions.insert(name, extension);
         }
-        Ok(Self { extensions, defaults })
+        Ok(Self {
+            extensions,
+            defaults,
+        })
+    }
+
+    /// 不含任何扩展的注册表，用于只验证 HTTP 层的测试与示例。
+    pub fn empty() -> Self {
+        Self {
+            extensions: HashMap::new(),
+            defaults: HashMap::new(),
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -583,7 +610,7 @@ impl ExtensionRegistry {
             .ok_or_else(|| anyhow!("默认 {} 扩展 {default} 未找到", kind.as_str()))
     }
 
-    /// 该 kind 的所有扩展（frontend 事件广播用）
+    /// 该 kind 的所有扩展，按名字排序
     pub fn by_kind(&self, kind: ExtensionKind) -> Vec<&LoadedExtension> {
         let mut out: Vec<_> = self
             .extensions
@@ -595,69 +622,38 @@ impl ExtensionRegistry {
     }
 }
 
-/// 供扩展（pipeline host 函数）反向驱动的引擎句柄。
-/// 循环引用解耦：句柄只持 state + 唤醒回调，注册表由 Engine 顶层持有。
+/// 引擎唤醒句柄：新任务、重试、确认候选之后通知 serve 模式的 worker 去执行。
+/// 与注册表解耦（不持有 Engine），所以没有循环引用。
 pub struct EngineHandle {
-    pub state: Arc<State>,
     wake: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl EngineHandle {
-    pub fn new(state: Arc<State>) -> Self {
+    pub fn new() -> Self {
         Self {
-            state,
             wake: Mutex::new(None),
         }
     }
 
+    /// 注册唤醒回调。没有注册（`on-demand` CLI、测试）时 [`EngineHandle::wake`] 什么都不做。
     pub fn set_wake(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
-        *self.wake.lock().unwrap() = Some(f);
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
     }
 
-    fn wake(&self, id: &str) {
-        if let Some(f) = self.wake.lock().unwrap().as_ref() {
-            f(id);
+    pub fn wake(&self, id: &str) {
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake(id);
         }
     }
+}
 
-    pub fn start_task(&self, req: TaskRequest) -> Result<String> {
-        let id = self.state.create_task(&req)?;
-        self.wake(&id);
-        Ok(id)
-    }
-
-    /// 启动任务并关联聊天会话(事件回流用),先落库再唤醒,避免事件丢失
-    pub fn start_task_with_chat(&self, req: TaskRequest, chat: &str) -> Result<String> {
-        let id = self.state.create_task(&req)?;
-        self.state.kv_set(&format!("host/task/{id}/chat"), chat)?;
-        self.wake(&id);
-        Ok(id)
-    }
-
-    pub fn confirm_candidate(&self, id: &str, candidate_id: &str) -> Result<()> {
-        let Some(rec) = self.state.get_task(id)? else {
-            anyhow::bail!("任务 {id} 不存在");
-        };
-        if rec.stage != TaskStage::Deciding {
-            anyhow::bail!("任务 {id} 不在决策等待阶段");
-        }
-        if !rec.candidates.iter().any(|c| c.id == candidate_id) {
-            anyhow::bail!("候选 {candidate_id} 不在任务 {id} 的候选列表");
-        }
-        self.state.update_task(
-            id,
-            TaskStage::Deciding,
-            25,
-            None,
-            None,
-            Some(candidate_id),
-            None,
-        )?;
-        self.wake(id);
-        Ok(())
-    }
-
-    pub fn cancel_task(&self, id: &str) -> Result<()> {
-        self.state.mark_cancelled(id)
+impl Default for EngineHandle {
+    fn default() -> Self {
+        Self::new()
     }
 }

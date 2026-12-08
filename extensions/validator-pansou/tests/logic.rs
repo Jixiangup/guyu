@@ -7,7 +7,14 @@ use guyu_validator_pansou::{
     candidate_episodes, contains_full_keyword, dedup, episode_number, is_full, is_noise, rank,
 };
 
-fn candidate(id: &str, title: &str, url: &str, size: Option<u64>, files: &[&str], meta: &str) -> Candidate {
+fn candidate(
+    id: &str,
+    title: &str,
+    url: &str,
+    size: Option<u64>,
+    files: &[&str],
+    meta: &str,
+) -> Candidate {
     Candidate {
         id: id.to_string(),
         title: title.to_string(),
@@ -60,13 +67,34 @@ fn contains_full_keyword_matches_chinese_and_english() {
 
 #[test]
 fn is_full_prefers_meta_flag_then_title() {
-    let flagged = candidate("c1", "凡人修仙传", "https://pan.quark.cn/s/a", None, &[], r#"{"full":true}"#);
+    let flagged = candidate(
+        "c1",
+        "凡人修仙传",
+        "https://pan.quark.cn/s/a",
+        None,
+        &[],
+        r#"{"full":true}"#,
+    );
     assert!(is_full(&flagged));
 
-    let by_title = candidate("c2", "凡人修仙传 全季", "https://pan.quark.cn/s/b", None, &[], "{}");
+    let by_title = candidate(
+        "c2",
+        "凡人修仙传 全季",
+        "https://pan.quark.cn/s/b",
+        None,
+        &[],
+        "{}",
+    );
     assert!(is_full(&by_title));
 
-    let single = candidate("c3", "凡人修仙传 S01E203", "https://pan.quark.cn/s/c", None, &[], "{}");
+    let single = candidate(
+        "c3",
+        "凡人修仙传 S01E203",
+        "https://pan.quark.cn/s/c",
+        None,
+        &[],
+        "{}",
+    );
     assert!(!is_full(&single));
 }
 
@@ -77,7 +105,11 @@ fn candidate_episodes_collects_and_sorts_files() {
         "凡人修仙传",
         "https://pan.quark.cn/s/a",
         None,
-        &["凡人修仙传.S01E203.mkv", "凡人修仙传.S01E201.mkv", "凡人修仙传.S01E203.1080p.mkv"],
+        &[
+            "凡人修仙传.S01E203.mkv",
+            "凡人修仙传.S01E201.mkv",
+            "凡人修仙传.S01E203.1080p.mkv",
+        ],
         "{}",
     );
     assert_eq!(candidate_episodes(&c), vec![201, 203]);
@@ -85,14 +117,35 @@ fn candidate_episodes_collects_and_sorts_files() {
 
 #[test]
 fn candidate_episodes_falls_back_to_title() {
-    let c = candidate("c1", "凡人修仙传 第 12 集", "https://pan.quark.cn/s/a", None, &[], "{}");
+    let c = candidate(
+        "c1",
+        "凡人修仙传 第 12 集",
+        "https://pan.quark.cn/s/a",
+        None,
+        &[],
+        "{}",
+    );
     assert_eq!(candidate_episodes(&c), vec![12]);
 }
 
 #[test]
 fn rank_puts_episode_match_first() {
-    let matched = candidate("a", "S01E203", "u1", Some(100), &["凡人修仙传.S01E203.mkv"], "{}");
-    let unmatched = candidate("b", "全集", "u2", Some(100), &["凡人修仙传.S01E201.mkv"], "{}");
+    let matched = candidate(
+        "a",
+        "S01E203",
+        "u1",
+        Some(100),
+        &["凡人修仙传.S01E203.mkv"],
+        "{}",
+    );
+    let unmatched = candidate(
+        "b",
+        "全集",
+        "u2",
+        Some(100),
+        &["凡人修仙传.S01E201.mkv"],
+        "{}",
+    );
 
     let key_matched = rank(&matched, Some(203));
     let key_unmatched = rank(&unmatched, Some(203));
@@ -101,8 +154,22 @@ fn rank_puts_episode_match_first() {
 
 #[test]
 fn rank_prefers_larger_size_when_otherwise_equal() {
-    let small = candidate("a", "凡人修仙传.S01E203", "u1", Some(100), &["凡人修仙传.S01E203.mkv"], "{}");
-    let large = candidate("b", "凡人修仙传.S01E203", "u2", Some(999), &["凡人修仙传.S01E203.mkv"], "{}");
+    let small = candidate(
+        "a",
+        "凡人修仙传.S01E203",
+        "u1",
+        Some(100),
+        &["凡人修仙传.S01E203.mkv"],
+        "{}",
+    );
+    let large = candidate(
+        "b",
+        "凡人修仙传.S01E203",
+        "u2",
+        Some(999),
+        &["凡人修仙传.S01E203.mkv"],
+        "{}",
+    );
 
     let key_small = rank(&small, Some(203));
     let key_large = rank(&large, Some(203));
@@ -111,7 +178,14 @@ fn rank_prefers_larger_size_when_otherwise_equal() {
 
 #[test]
 fn rank_uses_reverse_for_size_ordering() {
-    let c = candidate("a", "S01E203", "u1", Some(100), &["凡人修仙传.S01E203.mkv"], "{}");
+    let c = candidate(
+        "a",
+        "S01E203",
+        "u1",
+        Some(100),
+        &["凡人修仙传.S01E203.mkv"],
+        "{}",
+    );
     let key = rank(&c, Some(203));
     assert_eq!(key.3, Reverse(100));
 }

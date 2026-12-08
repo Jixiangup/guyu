@@ -1,7 +1,7 @@
 //! PanSou 网盘搜索源（search 扩展）。
 //!
 //! 接口依据旧实现（已删）的 main.rs：
-//! - 搜索请求：`GET {base}/api/search?kw={title}&res=merge&src=tg`（main.rs:595-602），
+//! - 搜索请求：`GET {base}/api/search?kw={title}&res=merge&src=all`（main.rs:595-602 原为 src=tg；服务器连不上 Telegram 时 tg 恒为空，所以改用 all），
 //!   启用认证时携带 `Authorization: Bearer <token>`（main.rs:600-602）；
 //! - 结果解析：`merged_by_type.<网盘类型>[]`，条目字段 url/password/note/datetime/source
 //!   （main.rs:1092-1112），note 与片名用 matches_title 过滤（main.rs:394-403）；
@@ -47,7 +47,9 @@ pub fn share_url(input: &str) -> Option<Url> {
         && url.username().is_empty()
         && url.password().is_none()
         && !id.is_empty()
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
     .then_some(url)
 }
 
@@ -82,14 +84,14 @@ fn pansou_login(base: &str, user: &str, password: &str) -> Result<String, String
         .ok_or_else(|| "PanSou 登录响应缺少 token".to_string())
 }
 
-/// PanSou 搜索：legacy main.rs:595-602 的 `GET /api/search?kw&res=merge&src=tg`
+/// PanSou 搜索：legacy main.rs:595-602 的 `GET /api/search?kw&res=merge&src=all`
 fn pansou_search(base: &str, token: Option<&str>, title: &str) -> Result<Value, String> {
     let mut url = Url::parse(&format!("{}/api/search", base.trim_end_matches('/')))
         .map_err(|_| "PANSOU_BASE_URL 无效".to_string())?;
     url.query_pairs_mut()
         .append_pair("kw", title)
         .append_pair("res", "merge")
-        .append_pair("src", "tg");
+        .append_pair("src", "all");
     let mut headers = Vec::new();
     if let Some(token) = token {
         headers.push(("Authorization".to_string(), format!("Bearer {token}")));
@@ -137,7 +139,10 @@ pub fn entries_of(root: &Value) -> Vec<(String, Value)> {
         .flatten()
     {
         let msg_title = res.get("title").and_then(Value::as_str).unwrap_or_default();
-        let msg_datetime = res.get("datetime").and_then(Value::as_str).unwrap_or_default();
+        let msg_datetime = res
+            .get("datetime")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         for link in res
             .get("links")
             .and_then(Value::as_array)
@@ -159,7 +164,10 @@ pub fn entries_of(root: &Value) -> Vec<(String, Value)> {
                     obj.insert("note".to_string(), Value::String(work_title.to_string()));
                 }
                 if !obj.contains_key("datetime") && !msg_datetime.is_empty() {
-                    obj.insert("datetime".to_string(), Value::String(msg_datetime.to_string()));
+                    obj.insert(
+                        "datetime".to_string(),
+                        Value::String(msg_datetime.to_string()),
+                    );
                 }
             }
             pairs.push((disk_type, entry));
@@ -170,22 +178,38 @@ pub fn entries_of(root: &Value) -> Vec<(String, Value)> {
 
 pub fn is_full(text: &str) -> bool {
     let lower = text.to_lowercase();
-    ["全集", "合集", "全季", "完整", "full"].iter().any(|k| lower.contains(k))
+    ["全集", "合集", "全季", "完整", "full"]
+        .iter()
+        .any(|k| lower.contains(k))
 }
 
 /// 单个条目 → Candidate。字段缺失时不 panic，直接跳过或留空。
-pub fn entry_candidate(idx: &mut u32, disk_type: &str, entry: &Value, query_title: &str) -> Option<Candidate> {
+pub fn entry_candidate(
+    idx: &mut u32,
+    disk_type: &str,
+    entry: &Value,
+    query_title: &str,
+) -> Option<Candidate> {
     let raw_url = entry.get("url")?.as_str()?.trim();
     if raw_url.is_empty() {
         return None;
     }
-    let note = entry.get("note").and_then(Value::as_str).unwrap_or_default();
+    let note = entry
+        .get("note")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     // legacy main.rs:1100-1101：note 与片名不匹配的条目跳过
     if !note.is_empty() && !matches_title(note, query_title) {
         return None;
     }
-    let password = entry.get("password").and_then(Value::as_str).unwrap_or_default();
-    let source = entry.get("source").and_then(Value::as_str).unwrap_or_default();
+    let password = entry
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let source = entry
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let base_title = if note.is_empty() { query_title } else { note };
 
     // 夸克：校验并规范化分享链接（缺提取码时拼 pwd，同 legacy main.rs:1104-1108）；
@@ -213,33 +237,49 @@ pub fn entry_candidate(idx: &mut u32, disk_type: &str, entry: &Value, query_titl
         Some(obj) => obj.clone(),
         None => Map::new(),
     };
-    meta.insert("disk_type".to_string(), Value::String(disk_type.to_string()));
+    meta.insert(
+        "disk_type".to_string(),
+        Value::String(disk_type.to_string()),
+    );
     // 分享者：优先响应自带的 sharer/owner/author，否则从 source 去掉 tg:/plugin: 前缀
     let sharer = entry
         .get("sharer")
         .or_else(|| entry.get("owner"))
         .or_else(|| entry.get("author"))
         .and_then(Value::as_str)
-        .unwrap_or_else(|| source.split_once(':').map(|(_, name)| name).unwrap_or(source));
+        .unwrap_or_else(|| {
+            source
+                .split_once(':')
+                .map(|(_, name)| name)
+                .unwrap_or(source)
+        });
     if !sharer.is_empty() {
         meta.insert("sharer".to_string(), Value::String(sharer.to_string()));
     }
-    meta.insert("full".to_string(), Value::Bool(is_full(note) || is_full(base_title)));
+    meta.insert(
+        "full".to_string(),
+        Value::Bool(is_full(note) || is_full(base_title)),
+    );
 
     // size：响应里有数字（或数字字符串）则填
-    let size = ["size", "file_size", "size_bytes"].iter().find_map(|key| {
-        match entry.get(key) {
+    let size = ["size", "file_size", "size_bytes"]
+        .iter()
+        .find_map(|key| match entry.get(key) {
             Some(Value::Number(n)) => n.as_u64(),
             Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
             _ => None,
-        }
-    });
+        });
     // files：响应有文件名列表则填
     let files = entry
         .get("files")
         .or_else(|| entry.get("file_names"))
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
 
     *idx += 1;
@@ -256,7 +296,8 @@ pub fn entry_candidate(idx: &mut u32, disk_type: &str, entry: &Value, query_titl
 
 impl Guest for Component {
     fn perform_search(q: SearchQuery) -> Result<Vec<Candidate>, String> {
-        let base = env_get("PANSOU_BASE_URL").ok_or_else(|| "未配置 PANSOU_BASE_URL".to_string())?;
+        let base =
+            env_get("PANSOU_BASE_URL").ok_or_else(|| "未配置 PANSOU_BASE_URL".to_string())?;
         if !base.starts_with("http://") && !base.starts_with("https://") {
             return Err("PANSOU_BASE_URL 必须是 http(s) 地址".to_string());
         }
@@ -279,11 +320,19 @@ impl Guest for Component {
             if candidates.len() >= 30 {
                 break;
             }
+            // 目前只有 transfer-quark 一个转存扩展，其它网盘的候选选中后必然转存失败，
+            // 所以在这里丢掉，也免得它们占满 30 条上限。
+            if disk_type != "quark" {
+                continue;
+            }
             if let Some(c) = entry_candidate(&mut idx, &disk_type, &entry, title) {
                 candidates.push(c);
             }
         }
-        log::info(&format!("PanSou 搜索 {title} 得到 {} 个候选", candidates.len()));
+        log::info(&format!(
+            "PanSou 搜索 {title} 得到 {} 个候选",
+            candidates.len()
+        ));
         Ok(candidates)
     }
 }

@@ -11,8 +11,8 @@ pub enum ExtensionKind {
     Decider,
     Transfer,
     Downloader,
+    Publisher,
     Notifier,
-    Frontend,
 }
 
 impl ExtensionKind {
@@ -22,8 +22,8 @@ impl ExtensionKind {
         ExtensionKind::Decider,
         ExtensionKind::Transfer,
         ExtensionKind::Downloader,
+        ExtensionKind::Publisher,
         ExtensionKind::Notifier,
-        ExtensionKind::Frontend,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -33,8 +33,8 @@ impl ExtensionKind {
             ExtensionKind::Decider => "decider",
             ExtensionKind::Transfer => "transfer",
             ExtensionKind::Downloader => "downloader",
+            ExtensionKind::Publisher => "publisher",
             ExtensionKind::Notifier => "notifier",
-            ExtensionKind::Frontend => "frontend",
         }
     }
 
@@ -45,8 +45,8 @@ impl ExtensionKind {
             "decider" => Some(ExtensionKind::Decider),
             "transfer" => Some(ExtensionKind::Transfer),
             "downloader" => Some(ExtensionKind::Downloader),
+            "publisher" => Some(ExtensionKind::Publisher),
             "notifier" => Some(ExtensionKind::Notifier),
-            "frontend" => Some(ExtensionKind::Frontend),
             _ => None,
         }
     }
@@ -59,8 +59,8 @@ impl ExtensionKind {
             ExtensionKind::Decider => "default_decider",
             ExtensionKind::Transfer => "default_transfer",
             ExtensionKind::Downloader => "default_downloader",
+            ExtensionKind::Publisher => "default_publisher",
             ExtensionKind::Notifier => "default_notifier",
-            ExtensionKind::Frontend => "default_frontend",
         }
     }
 }

@@ -55,14 +55,15 @@ media root:   media
 extensions:   dist/extensions
 state dir:    state
 staging dir:  staging
-telegram:      未配置（本地 CLI 模式）
+listen addr:  127.0.0.1:8080
+api token:    未配置（serve 将拒绝启动）
 == 插件检查 ==
   [ok] search-pansou  kind=search (default)
   ...
 doctor 完成:9 个插件已加载
 ```
 
-看到 `9 个插件已加载` 就算过了这一关。配置项都在仓库根的 `.env.example`，一项项说明见[配置参考](/docs/configuration/)。
+看到 `9 个插件已加载` 就算过了这一关。`api token` 一行显示「未配置」只是提示：`doctor` 不强制，但 `serve` 必须有它（第 6 节）。配置项都在仓库根的 `.env.example`，一项项说明见[配置参考](/docs/configuration/)。
 
 ## 4. 填配置
 
@@ -98,13 +99,35 @@ on-demand <剧名> [集号]
 
 **这一步依赖真实凭据，截至 2026-12-07 仍是未实测状态**（M1 进行中）。失败时先看[运行与排障](/docs/operations/)，不要先去改代码。
 
-## 6. 聊天模式（可选）
+## 6. 启动服务并用 HTTP 调用（可选）
+
+`serve` 启动 HTTP 服务，聊天机器人、前端等接入方都是外部进程，通过 HTTP 调用它。**先设置 `GUYU_API_TOKEN`**，未配置时 `serve` 拒绝启动。在仓库根执行：
 
 ```sh
+export GUYU_API_TOKEN="$(openssl rand -hex 16)"
 cargo run -p guyu -- serve
 ```
 
-需要 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_ADMIN_ID`，并且本机能直连 `api.telegram.org`；国内或服务器环境要配 `TELEGRAM_PROXY_URL`。消息回环（M2）还没做，这一步目前只验证传输器能收到消息。
+默认监听 `127.0.0.1:8080`，可用 `GUYU_LISTEN_ADDR` 修改。保持它运行，另开一个终端，把同一个 token 设进去：
+
+```sh
+export GUYU_API_TOKEN=<与服务端相同的值>
+
+# 健康检查，不需要 token
+curl -s http://127.0.0.1:8080/healthz
+# {"status":"ok"}
+
+# 创建任务，返回 201 和任务对象
+curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
+  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
+
+# 查询任务（把 42 换成上一步返回的 id）
+curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" http://127.0.0.1:8080/api/v1/tasks/42
+```
+
+缺少 token 或 token 不对返回 401。任务能否一路走到 `done` 取决于第 4 节的凭据，没填的话会在对应阶段进入 `failed`，这是预期行为。事件订阅、Webhook、幂等与错误处理见[接入方开发指南](/docs/integration/)，全部接口见 [API 参考](/api/)。
 
 ## 完成标志
 
@@ -112,3 +135,4 @@ cargo run -p guyu -- serve
 - [ ] `doctor` 输出 `9 个插件已加载`
 - [ ] `.env` 里四段凭据已填，且没有提交进 git
 - [ ] `on-demand` 的输出能说明卡在哪一阶段（哪怕失败）
+- [ ] 可选：`serve` 启动后 `curl /healthz` 返回 `{"status":"ok"}`

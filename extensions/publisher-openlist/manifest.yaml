@@ -1,0 +1,8 @@
+name: publisher-openlist
+kind: publisher
+abi: guyu:abi@0.1.0
+default: true
+config:
+  description: "经 OpenList 把成品上传到媒体库所在的机器（宿主与媒体库不在同一台机器时使用）"
+  env_keys: [OPENLIST_URL, OPENLIST_TOKEN, PUBLISH_OPENLIST_ROOT]
+  http_allowlist: []

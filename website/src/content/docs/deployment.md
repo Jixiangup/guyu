@@ -71,7 +71,7 @@ cd /opt/docker/<服务名> && docker compose logs -f
 
 ## 3. 引擎（草案，未实测）
 
-宿主需要同时访问三个内网服务，还要能出网到夸克和 Telegram（后者通常要走代理）。引擎镜像还没发布（M4 落地），下面按"自己构建镜像"来写，`image` 换成你实际构建出的 tag。
+宿主需要同时访问三个内网服务，还要能出网到夸克，并向接入方暴露 HTTP 接口。引擎镜像还没发布（M4 落地），下面按"自己构建镜像"来写，`image` 换成你实际构建出的 tag。
 
 ```yaml
 # /opt/docker/guyu/compose.yaml
@@ -80,13 +80,15 @@ services:
     image: guyu:0.1.0
     container_name: guyu
     restart: unless-stopped
-    env_file: .env
+    env_file: .env          # 含 GUYU_API_TOKEN，权限 600
     environment:
       MEDIA_ROOT: /library
       STATE_DIR: /state
       STAGING_DIR: /staging
       EXTENSIONS_DIR: /extensions
-      TELEGRAM_PROXY_URL: http://192.0.2.10:7890
+      GUYU_LISTEN_ADDR: 0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
       - /data/media/jellyfin:/library
       - ./state:/state
@@ -94,19 +96,32 @@ services:
       - ./extensions:/extensions:ro
 ```
 
-注意三点：
+注意四点：
 
+- `GUYU_API_TOKEN` 必须配置（放在 `.env` 里），否则 `serve` 拒绝启动。容器内要监听 `0.0.0.0` 才能被端口映射访问，所以把 `GUYU_LISTEN_ADDR` 设成 `0.0.0.0:8080`；对外的范围由 `ports` 左边的地址决定，上面只映射到宿主机本机；
 - `/library` 要**读写**（整理阶段写入）；Jellyfin 那边挂同一个目录但只读；
 - `EXTENSIONS_DIR` 里放构建好的插件目录，每个插件一个子目录，含 `.wasm` 和 `manifest.yaml`；
 - 容器内路径和 `JELLYFIN_MEDIA_ROOT` 必须对得上：Jellyfin 看到的是 `/media/tv/...`，而谷雨写的是 `/library/tv/...`，所以 `JELLYFIN_MEDIA_ROOT=/media`、`MEDIA_ROOT=/library`。
 
-## 4. 出网与代理
+## 4. 出网与接入方
 
-- 夸克、PanSou 的插件源都能直连；
-- `api.telegram.org` 在多数服务器上不可直连，**必须**给宿主配 `TELEGRAM_PROXY_URL`，否则 `serve` 模式收不到任何消息；
-- PanSou 的 Telegram 频道源同理，需要给 PanSou 容器单独配代理才会返回 `tg.reachable: true`，否则只有插件源可用。
+宿主自己只需要三类网络：
 
-代理填 `http`、`https`、`socks5` 三种形式都行，宿主用的是 reqwest 的代理支持。
+- 出网到夸克、PanSou 的插件源，都能直连；
+- 访问内网的 Jellyfin / PanSou / OpenList；
+- 对接入方暴露 `GUYU_LISTEN_ADDR` 指定的 HTTP 端口。
+
+**接入方自己负责出网。** Telegram bot、社区前端这类接入方是独立进程，宿主不内置任何聊天平台，也不替它们代理流量。如果接入方所在网络访问 `api.telegram.org` 这类外部服务需要代理，把代理配在接入方进程上，不要配给宿主。接入方怎么调用宿主，见[接入方开发指南](/docs/integration/)。
+
+**别把宿主直接暴露到公网。** HTTP 接口只靠 `GUYU_API_TOKEN` 一道认证，也没有 TLS，默认的 `127.0.0.1:8080` 只接受本机连接。接入方和宿主不在同一台机器时：
+
+- 优先放在内网或 WireGuard 隧道里，只让接入方所在的网段访问；
+- 必须经过公网时，前面放反向代理，由它终止 TLS、做额外的访问控制，再转发到宿主；
+- 浏览器页面要访问宿主，也只能经过这样的反向代理，因为接口不启用 CORS，浏览器的 WebSocket 也设不了 `Authorization` 头。
+
+如果注册了 Webhook，宿主会向调用方指定的地址发请求，容器的出站网络范围就是它的网络边界，按需限制。
+
+PanSou 的 Telegram 频道源是 PanSou 自己的出网，与谷雨宿主无关：需要给 PanSou 容器单独配代理才会返回 `tg.reachable: true`，否则只有插件源可用。
 
 ## 5. 镜像
 

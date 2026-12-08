@@ -1,0 +1,275 @@
+//! HTTP 边界：路由组装、鉴权、限流与共享 extractor。
+//!
+//! 接口形状以 `website/src/openapi/openapi.yaml` 为准，约定见 `.agents/rules/http-api-conventions.md`。
+//! 宿主不关心谁在调用：Telegram bot、社区前端、脚本都是同样的外部客户端。
+//!
+//! # Examples
+//!
+//! 用 `tower::ServiceExt::oneshot` 不监听端口即可调用路由，见 `crates/guyu/tests/`。
+
+pub mod error;
+pub mod stream;
+pub mod tasks;
+pub mod webhooks;
+
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State},
+    http::{HeaderMap, header, request::Parts},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{engine::Engine, events::EventBus};
+
+use self::error::ApiError;
+
+/// 请求体上限。
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// 默认限流：每个令牌每 60 秒 600 次，批量接口里每个元素单独计一次。
+pub const DEFAULT_RATE_LIMIT: u32 = 600;
+pub const DEFAULT_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// 固定窗口限流器。当前只有一个令牌，所以「按身份」等价于全局一个桶。
+pub struct RateLimiter {
+    limit: u32,
+    window: Duration,
+    bucket: Mutex<(Instant, u32)>,
+}
+
+impl RateLimiter {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            bucket: Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    /// 取一个名额。超限时返回建议等待的秒数（至少 1）。
+    pub fn try_acquire(&self) -> Result<(), u64> {
+        let mut bucket = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if now.duration_since(bucket.0) >= self.window {
+            *bucket = (now, 0);
+        }
+        if bucket.1 >= self.limit {
+            let remaining = self.window.saturating_sub(now.duration_since(bucket.0));
+            return Err(remaining.as_secs().max(1));
+        }
+        bucket.1 += 1;
+        Ok(())
+    }
+}
+
+/// 路由共享状态。
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub bus: Arc<EventBus>,
+    api_token_digest: Arc<[u8; 32]>,
+    pub limiter: Arc<RateLimiter>,
+    /// 带 Idempotency-Key 的请求串行执行，避免同键并发请求都判定「没见过」而重复创建。
+    idempotency_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    pub fn new(engine: Arc<Engine>, bus: Arc<EventBus>, api_token: impl AsRef<str>) -> Self {
+        Self {
+            engine,
+            bus,
+            api_token_digest: Arc::new(Sha256::digest(api_token.as_ref().as_bytes()).into()),
+            limiter: Arc::new(RateLimiter::new(DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW)),
+            idempotency_gate: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// 替换限流参数，测试里用来快速触达 429。
+    pub fn with_rate_limit(mut self, limit: u32, window: Duration) -> Self {
+        self.limiter = Arc::new(RateLimiter::new(limit, window));
+        self
+    }
+
+    /// 在阻塞线程里访问引擎。状态库与扩展调用都是同步阻塞的，不能占着异步运行时的工作线程。
+    pub async fn blocking<T, F>(&self, work: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Engine) -> Result<T, ApiError> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        tokio::task::spawn_blocking(move || work(&engine))
+            .await
+            .map_err(|error| ApiError::internal(format!("阻塞任务线程异常退出:{error}")))?
+    }
+
+    fn token_matches(&self, presented: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        // 比较摘要而不是原文，且不提前返回，避免通过耗时差异逐字节猜令牌。
+        digest
+            .iter()
+            .zip(self.api_token_digest.iter())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+    }
+}
+
+/// 组装完整路由：`/healthz` 与受保护的 `/api/v1/*`。
+pub fn router(app: AppState) -> Router {
+    let api = Router::new()
+        .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
+        .route("/tasks/batch-create", post(tasks::batch_create))
+        .route("/tasks/batch-update", post(tasks::batch_update))
+        .route("/tasks/batch-delete", post(tasks::batch_delete))
+        .route(
+            "/tasks/{task_id}",
+            get(tasks::get_task).delete(tasks::delete_task),
+        )
+        .route("/tasks/{task_id}/retry", post(tasks::retry_task))
+        .route("/tasks/{task_id}/cancel", post(tasks::cancel_task))
+        .route("/tasks/{task_id}/candidates", get(tasks::list_candidates))
+        .route(
+            "/tasks/{task_id}/candidates/{candidate_id}/confirm",
+            post(tasks::confirm_candidate),
+        )
+        .route("/events", get(stream::events_ws))
+        .route("/events/stream", get(stream::events_sse))
+        .route("/webhooks", post(webhooks::create_webhook))
+        .route(
+            "/webhooks/{webhook_id}",
+            get(webhooks::get_webhook).delete(webhooks::delete_webhook),
+        )
+        // 后加的 layer 在外层：先鉴权，再限流，未认证的请求不消耗限流额度。
+        .route_layer(middleware::from_fn_with_state(app.clone(), rate_limit))
+        .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .nest("/api/v1", api)
+        .fallback(error::route_not_found)
+        .method_not_allowed_fallback(error::method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(app)
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn authenticate(
+    State(app): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .ok_or_else(|| ApiError::unauthorized("缺少 Authorization 头"))?
+        .to_str()
+        .map_err(|_| ApiError::unauthorized("Authorization 头不是合法文本"))?;
+
+    let token = presented
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+        .ok_or_else(|| ApiError::unauthorized("Authorization 必须是 Bearer 令牌"))?;
+
+    if !app.token_matches(token) {
+        return Err(ApiError::unauthorized("令牌无效"));
+    }
+    Ok(next.run(request).await)
+}
+
+async fn rate_limit(
+    State(app): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    app.limiter
+        .try_acquire()
+        .map_err(ApiError::too_many_requests)?;
+    Ok(next.run(request).await)
+}
+
+/// 请求体原始字节。幂等键要对原始字节取指纹，所以 handler 自己解析 JSON，
+/// 这样 400 / 413 的形状也能统一。
+pub struct RawBody(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RawBody {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        Bytes::from_request(request, state)
+            .await
+            .map(RawBody)
+            .map_err(ApiError::from)
+    }
+}
+
+/// 把请求体解析成 `T`；错误按 400 的三种 code 归类。
+pub fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Err(ApiError::invalid_json("请求体为空，需要 JSON 对象"));
+    }
+    serde_json::from_slice(body).map_err(|error| error::json_error(&error))
+}
+
+/// 路径参数，解析失败走统一错误结构。
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(ApiError))]
+pub struct ApiPath<T>(pub T);
+
+/// 查询参数。同名参数只取第一个值；空字符串与不传等价，两者都读作 `None`。
+pub struct QueryParams(HashMap<String, String>);
+
+impl QueryParams {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for QueryParams {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
+        let mut values = HashMap::new();
+        if let Some(query) = parts.uri.query() {
+            for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                values
+                    .entry(name.into_owned())
+                    .or_insert(value.into_owned());
+            }
+        }
+        Ok(QueryParams(values))
+    }
+}
+
+/// 读取并校验 `Idempotency-Key` 头。
+pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get("Idempotency-Key") else {
+        return Ok(None);
+    };
+    let key = value
+        .to_str()
+        .map_err(|_| ApiError::invalid_field("Idempotency-Key 必须是可见 ASCII 字符"))?;
+    if key.is_empty() || key.len() > 255 {
+        return Err(ApiError::invalid_field(
+            "Idempotency-Key 长度必须在 1 到 255 个字符之间",
+        ));
+    }
+    Ok(Some(key.to_string()))
+}

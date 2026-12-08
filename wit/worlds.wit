@@ -47,6 +47,16 @@ world downloader-extension {
   export download: func(files: list<cloud-file>, staging: string, params: string) -> result<list<downloaded-file>, string>;
 }
 
+world publisher-extension {
+  import types;
+  import kv;
+  import http;
+  import log;
+  import filesystem;
+  use types.{published-file};
+  export publish: func(files: list<published-file>, params: string) -> result<_, string>;
+}
+
 world notifier-extension {
   import types;
   import kv;
@@ -54,16 +64,4 @@ world notifier-extension {
   import log;
   export notify-scan: func(lib: string, params: string) -> result<_, string>;
   export verify-indexed: func(path: string, params: string) -> result<bool, string>;
-}
-
-world frontend-extension {
-  import types;
-  import pipeline;
-  import kv;
-  import http;
-  import log;
-  use types.{message-event, task-event, action};
-  export init: func(config-json: string) -> result<_, string>;
-  export handle-message: func(ev: message-event) -> list<action>;
-  export handle-task-event: func(ev: task-event) -> list<action>;
 }

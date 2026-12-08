@@ -7,7 +7,7 @@ order: 1
 updated: 2026.12.07
 ---
 
-插件是宿主和业务之间的唯一接口。换搜索源、换下载器、加一个聊天平台，都只动插件，不动宿主。
+插件是宿主和业务之间的唯一接口。换搜索源、换下载器，都只动插件，不动宿主。聊天平台不是插件：Telegram 等接入方是外部进程，走 HTTP 接口，见[接入方开发指南](/docs/integration/)。
 
 ## 宿主与插件的关系
 
@@ -47,15 +47,15 @@ config:
 
 | kind | WIT world | 插件导出 |
 | --- | --- | --- |
-| `search` | `search-plugin` | `perform-search(query) -> list<candidate>` |
-| `validator` | `validator-plugin` | `validate(query, candidates) -> list<candidate>` |
-| `decider` | `decider-plugin` | `decide(context) -> decision` |
-| `transfer` | `transfer-plugin` | `transfer(candidate, dest, params) -> transfer-result` |
-| `downloader` | `downloader-plugin` | `download(files, staging, params) -> list<downloaded-file>` |
-| `notifier` | `notifier-plugin` | `notify-scan(lib, params)`、`verify-indexed(path, params)` |
-| `frontend` | `frontend-plugin` | `init(config-json)`、`handle-message(ev)`、`handle-task-event(ev)` |
+| `search` | `search-extension` | `perform-search(query) -> list<candidate>` |
+| `validator` | `validator-extension` | `validate(query, candidates) -> list<candidate>` |
+| `decider` | `decider-extension` | `decide(context) -> decision` |
+| `transfer` | `transfer-extension` | `transfer(candidate, dest, params) -> transfer-result` |
+| `downloader` | `downloader-extension` | `download(files, staging, params) -> list<downloaded-file>` |
+| `publisher` | `publisher-extension` | `publish(files, params)`，`files` 里每项带暂存里的 `source` 和媒体库内的 `target` |
+| `notifier` | `notifier-extension` | `notify-scan(lib, params)`、`verify-indexed(path, params)` |
 
-宿主导入给插件的能力：`kv`（按插件名前缀隔离）、`http.fetch`（走白名单）、`log`、`filesystem`（只允许写暂存目录）、`pipeline`（frontend 用，反向驱动任务）。
+宿主导入给插件的能力：`kv`（按插件名前缀隔离）、`http.fetch`（走白名单）、`log`、`filesystem`（只允许写暂存目录，转存、下载、发布 world 才导入；发布插件用 `upload` 把暂存里的文件流式发给 HTTP 目标）。
 
 ## 能力边界
 

@@ -1,8 +1,0 @@
-name: frontend-telegram
-kind: frontend
-abi: guyu:abi@0.1.0
-default: true
-config:
-  description: "Telegram 聊天前端（传输适配器由宿主原生提供）"
-  env_keys: [TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_ID]
-  http_allowlist: [api.telegram.org]

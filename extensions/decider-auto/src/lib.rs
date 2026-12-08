@@ -65,7 +65,9 @@ pub fn is_full(c: &Candidate) -> bool {
 
 pub fn is_full_keyword(text: &str) -> bool {
     let lower = text.to_lowercase();
-    ["全集", "合集", "全季", "完整", "full"].iter().any(|k| lower.contains(k))
+    ["全集", "合集", "全季", "完整", "full"]
+        .iter()
+        .any(|k| lower.contains(k))
 }
 
 /// 文件名含 4K/2160（files 为空时用 title 兜底）
@@ -110,9 +112,7 @@ impl Guest for Component {
             pool = preferred;
         }
 
-        let chosen = pool
-            .first()
-            .ok_or_else(|| "没有候选".to_string())?;
+        let chosen = pool.first().ok_or_else(|| "没有候选".to_string())?;
         log::info(&format!("自动选择候选 {}:{}", chosen.id, chosen.title));
         Ok(Decision::Pick(chosen.id.clone()))
     }

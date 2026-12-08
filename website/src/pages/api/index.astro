@@ -46,7 +46,7 @@ function schemasFieldsFor(schema: Record<string, any>) {
 const draft = info.version as string;
 ---
 
-<Site title="API 参考" description="谷雨的 HTTP 接口：任务、组合操作与元信息，形状来自 openapi.yaml。">
+<Site title="API 参考" description="谷雨的 HTTP 接口：任务、组合操作、事件、Webhook 与元信息，形状来自 openapi.yaml。">
   <div class="mx-auto flex max-w-7xl px-4 sm:px-6">
     <aside
       id="doc-sidebar"
@@ -132,14 +132,25 @@ const draft = info.version as string;
           <div
             class="not-prose rounded-sm border border-amber-200 bg-amber-50/60 p-4 text-sm leading-relaxed text-amber-900 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-200"
           >
-            <strong class="font-medium">草案</strong>：服务端尚未实现 HTTP 监听，本页固定的是对外形状。
-            实现落地前不对外承诺可用性。
+            <strong class="font-medium">草案</strong>：接口已在 <code>guyu serve</code> 中实现，版本号仍是
+            <code>{draft}</code>，正式版本前字段与状态码可能调整。
           </div>
 
           <h2 id="overview">概述</h2>
           <p>所有接口遵循下面的公共约定。</p>
           <ul>
-            <li>认证：<code>Authorization: Bearer &lt;token&gt;</code>，不接受 query 参数传 token。</li>
+            <li>
+              认证：<code>Authorization: Bearer &lt;GUYU_API_TOKEN&gt;</code>，不接受 query 参数传
+              token；<code>GET /healthz</code> 无需认证。
+            </li>
+            <li>
+              限流：每个 token 固定窗口 60 秒 600 次，批量接口每个元素单独计一次；超限返回 429 与
+              <code>Retry-After</code>。请求体上限 1 MiB。不启用 CORS。
+            </li>
+            <li>
+              事件：WebSocket（<code>/api/v1/events</code>）为主，SSE 为备，Webhook 可选；三者同一个
+              <a href="#schema-TaskEvent">TaskEvent</a> 结构。
+            </li>
             <li>
               时间：Unix epoch 毫秒整数，字段名以 <code>_at</code> 结尾，时区换算由客户端负责。
             </li>

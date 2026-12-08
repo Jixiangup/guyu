@@ -2,7 +2,9 @@
 //!
 //! 这些函数不碰网络与宿主能力，可以在宿主上直接跑，不需要 wasm 运行时。
 
-use guyu_transfer_quark::{ShareEntry, category_name, episode_number, is_video, parse_share, select};
+use guyu_transfer_quark::{
+    ShareEntry, category_name, episode_number, is_video, parse_share, select,
+};
 
 fn entry(name: &str, size: u64, dir: bool) -> ShareEntry {
     ShareEntry {
@@ -86,31 +88,24 @@ fn select_keeps_largest_duplicate_episode() {
 }
 
 #[test]
-fn select_falls_back_to_packed_directory() {
+fn select_returns_nothing_when_episode_is_missing() {
     let share = vec![
         entry("凡人修仙传 全集", 0, true),
+        entry("凡人修仙传.S01E30.mkv", 1000, false),
         entry("说明.txt", 10, false),
     ];
-    let picked = select(&share, Some(203), &[]);
-    assert_eq!(picked.len(), 1);
-    assert!(picked[0].dir);
+    assert!(select(&share, Some(203), &[]).is_empty());
 }
 
 #[test]
 fn select_without_episode_takes_whole_share() {
-    let share = vec![
-        entry("a.mkv", 100, false),
-        entry("b.mkv", 200, false),
-    ];
+    let share = vec![entry("a.mkv", 100, false), entry("b.mkv", 200, false)];
     assert_eq!(select(&share, None, &[]).len(), 2);
 }
 
 #[test]
 fn select_honours_explicit_wanted_files() {
-    let share = vec![
-        entry("a.mkv", 100, false),
-        entry("b.mkv", 200, false),
-    ];
+    let share = vec![entry("a.mkv", 100, false), entry("b.mkv", 200, false)];
     let picked = select(&share, Some(203), &["b.mkv".to_string()]);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].name, "b.mkv");

@@ -55,7 +55,7 @@ struct Listing {
     total: usize,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct Entry {
     name: String,
     size: u64,
@@ -81,7 +81,10 @@ fn list_dir(base: &str, token: &str, path: &str) -> Result<Vec<Entry>, String> {
         let resp = http::fetch(&http::HttpRequest {
             method: "POST".to_string(),
             url: url.clone(),
-            headers: vec![("Authorization".to_string(), token.to_string())],
+            headers: vec![
+                ("Authorization".to_string(), token.to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
             body: Some(body),
             timeout_ms: Some(30_000),
         })
@@ -102,7 +105,9 @@ fn list_dir(base: &str, token: &str, path: &str) -> Result<Vec<Entry>, String> {
                 ));
             }
         }
-        let data = parsed.data.ok_or_else(|| "OpenList 缺少目录数据".to_string())?;
+        let data = parsed
+            .data
+            .ok_or_else(|| "OpenList 缺少目录数据".to_string())?;
         let empty = data.content.is_empty();
         entries.extend(data.content);
         if entries.len() >= data.total {
@@ -113,6 +118,35 @@ fn list_dir(base: &str, token: &str, path: &str) -> Result<Vec<Entry>, String> {
         }
     }
     Err("OpenList 目录条目过多,请为剧集设置独立的存放目录".to_string())
+}
+
+/// OpenList 按目录缓存列表，`refresh` 只刷新被列的那一层。刚转存出来的目录如果挂在
+/// 已缓存的旧父目录下，会报「object not found」，所以从挂载根逐层往下刷新到 `parent` 的上一层。
+fn refresh_ancestors(base: &str, token: &str, root: &str, parent: &str) -> Result<(), String> {
+    let root = root.trim_end_matches('/');
+    let relative = parent
+        .strip_prefix(root)
+        .unwrap_or_default()
+        .trim_matches('/');
+    let parts: Vec<&str> = relative
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((_, ancestors)) = parts.split_last() else {
+        return Ok(());
+    };
+
+    let mut current = if root.is_empty() {
+        "/".to_string()
+    } else {
+        root.to_string()
+    };
+    list_dir(base, token, &current)?;
+    for part in ancestors {
+        current = filesystem::join(&current, part);
+        list_dir(base, token, &current)?;
+    }
+    Ok(())
 }
 
 fn http_error(error: http::HttpError) -> String {
@@ -154,12 +188,14 @@ pub fn download_url(base: &str, path: &str, sign: &str) -> String {
     url
 }
 
+/// 目录列表里等待新文件出现的最多尝试次数。
+const LIST_ATTEMPTS: usize = 8;
+
 fn download_one(
     base: &str,
     token: &str,
     root: &str,
     file: &CloudFile,
-    staging: &str,
 ) -> Result<DownloadedFile, String> {
     if file.id.is_empty() {
         return Err("云内路径为空".to_string());
@@ -172,23 +208,38 @@ fn download_one(
         Some(pos) => mounted[..pos].to_string(),
         None => root.to_string(),
     };
-    let entries = list_dir(base, token, &parent)?;
     let last = mounted.rsplit('/').next().unwrap_or_default();
-    let entry = entries
-        .iter()
-        .find(|e| !e.is_dir && e.name == last)
-        .or_else(|| entries.iter().find(|e| !e.is_dir && e.name == file.name));
+    // 夸克刚转存完的文件要隔一会儿才出现在目录列表里。扩展里没有 sleep，
+    // 每次重试自带的几次网络往返就是间隔。
+    let mut entry = None;
+    let mut listed: Vec<String> = Vec::new();
+    for _ in 0..LIST_ATTEMPTS {
+        refresh_ancestors(base, token, root, &parent)?;
+        let entries = list_dir(base, token, &parent)?;
+        listed = entries.iter().map(|e| e.name.clone()).collect();
+        entry = entries
+            .iter()
+            .find(|e| !e.is_dir && e.name == last)
+            .or_else(|| entries.iter().find(|e| !e.is_dir && e.name == file.name))
+            .cloned();
+        if entry.is_some() {
+            break;
+        }
+    }
     let Some(entry) = entry else {
         return Err(format!(
-            "OpenList 挂载目录下未找到文件 {}({mounted})",
-            file.name
+            "OpenList 挂载目录下未找到文件 {}({mounted})，列目录 {parent} 实际有 {} 个条目：{}",
+            file.name,
+            listed.len(),
+            listed.join(" | ")
         ));
     };
-    // 本地目标:staging + 文件名,子目录按需创建。
-    let dest = filesystem::join(staging, &file.name);
+    // 宿主的文件接口把相对路径解析到暂存根目录下，所以这里只传文件名；
+    // 再拼上 staging 参数会得到 staging/staging/<文件>，宿主后续整理时就找不到了。
+    let dest = file.name.clone();
     if let Some(pos) = file.name.rfind('/') {
         if pos > 0 {
-            filesystem::create_dir_all(&filesystem::join(staging, &file.name[..pos]))
+            filesystem::create_dir_all(&file.name[..pos])
                 .map_err(|e| format!("无法创建暂存子目录:{e}"))?;
         }
     }
@@ -229,7 +280,7 @@ fn download_one(
 impl Guest for Component {
     fn download(
         files: Vec<CloudFile>,
-        staging: String,
+        _staging: String,
         _params: String,
     ) -> Result<Vec<DownloadedFile>, String> {
         let cfg = config();
@@ -245,7 +296,7 @@ impl Guest for Component {
         let mut downloaded = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         for file in &files {
-            match download_one(&base, &token, &root, file, &staging) {
+            match download_one(&base, &token, &root, file) {
                 Ok(df) => downloaded.push(df),
                 Err(reason) => failures.push(format!("{}:{reason}", file.name)),
             }

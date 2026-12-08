@@ -10,7 +10,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 运行引擎与聊天传输器（Telegram long-poll 等）
+    /// 运行引擎与 HTTP 服务（需要 GUYU_API_TOKEN）
     Serve,
     /// 点播一集：搜索 → 校验 → 决策 → 转存 → 下载 → 整理 → 通知
     OnDemand {

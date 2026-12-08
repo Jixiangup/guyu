@@ -14,12 +14,7 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "validator-extension" });
 
-use std::{
-    cmp::Reverse,
-    collections::HashSet,
-    path::Path,
-    sync::LazyLock,
-};
+use std::{cmp::Reverse, collections::HashSet, path::Path, sync::LazyLock};
 
 use guyu::abi::{http, kv, log};
 use regex::Regex;
@@ -32,7 +27,9 @@ struct Component;
 static SEASON_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:$|[^a-z0-9])"));
 static EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:第\s*(\d{1,4})\s*[集话話]|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,4})(?:$|[^a-z0-9]))")
+    Regex::new(
+        r"(?i)(?:第\s*(\d{1,4})\s*[集话話]|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,4})(?:$|[^a-z0-9]))",
+    )
 });
 static BARE_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^\s*(\d{1,4})(?:$|\s|[.\-_(\[])"));
@@ -189,7 +186,9 @@ pub fn is_noise(name: &str) -> bool {
 
 pub fn contains_full_keyword(text: &str) -> bool {
     let lower = text.to_lowercase();
-    ["全集", "合集", "全季", "完整", "full"].iter().any(|k| lower.contains(k))
+    ["全集", "合集", "全季", "完整", "full"]
+        .iter()
+        .any(|k| lower.contains(k))
 }
 
 /// meta 全集标记（搜索扩展写入 meta.full=true）；其它来源按 note/title 关键词兜底

@@ -7,14 +7,14 @@
 仓库名 `guyu` 取自二十四节气（谷雨），工程、二进制与 WIT ABI 包名统一为 `guyu`。
 
 ```
-/OnDemand 凡人修仙传
+点播：凡人修仙传
   → PanSou 搜出候选（夸克分享）
   → 校验链接有效性、按规则过滤排序
-  → 用户点选 / 自动选 / AI 选
+  → 接入方展示候选由用户点选 / 自动选 / AI 选
   → 夸克秒传到自己网盘的中转目录
   → OpenList 直链下载到暂存目录（大小核对）
   → 按累计集数命名，落到 /data/media/jellyfin
-  → Jellyfin 扫描 + 验证已入库，回消息附播放入口
+  → Jellyfin 扫描 + 验证已入库，事件推给接入方，由它回消息附播放入口
 ```
 
 全程只有 HTTPS 下行和云内秒传，不碰 BT/PT，没有上传做种。
@@ -22,27 +22,31 @@
 ## 架构：宿主只做编排，业务全是插件
 
 ```text
-Tg/钉钉消息 ──> 宿主传输器（原生，带代理）
-                    │
-                    ▼
-             ┌──────────────┐
-             │  wasm_host   │ 状态机 / SQLite / 事件分发 / 插件注册
-             └──────┬───────┘
-                    │ WIT ABI（wasmtime 组件模型）
-   ┌────────┬───────┼────────┬─────────┬──────────┬──────────┐
- search  validator decider transfer downloader notifier  frontend
- pansou   pansou   3 种策略  夸克      OpenList   Jellyfin  Telegram
+接入方进程（Telegram bot / 社区前端 / 脚本）
+        │  HTTP 请求（Bearer token）
+        │  WebSocket / SSE / Webhook 事件
+════════╪═════════ HTTP API 边界 ═══════════
+        ▼
+ ┌──────────────┐
+ │  guyu serve  │ 状态机 / SQLite / 事件总线 / 插件注册
+ └──────┬───────┘
+        │ WIT ABI（wasmtime 组件模型）
+ ┌──────┴──┬─────────┬─────────┬──────────┬──────────┐
+ search  validator  decider  transfer  downloader  publisher  notifier
+ pansou   pansou   3 种策略   夸克      OpenList   OpenList   Jellyfin
 ```
+
+宿主不内置任何聊天平台：所有接入方都是外部进程，自己负责出网和代理。接入方怎么写见[接入方开发指南](website/src/content/docs/integration.md)，接口形状见 [`openapi.yaml`](website/src/openapi/openapi.yaml)。
 
 | kind | 默认插件 | 职责 |
 | --- | --- | --- |
 | `search` | `search-pansou` | 调 PanSou 搜资源 |
 | `validator` | `validator-pansou` | 链接有效性 + 规则过滤 + 排序 |
-| `decider` | `decider-user-choice` / `-auto` / `-ai` | 点选 / 追更自动 / LLM 决策 |
+| `decider` | `decider-user-choice` / `-auto` / `-ai` | 点选（候选推给接入方）/ 追更自动 / LLM 决策 |
 | `transfer` | `transfer-quark` | 夸克 Cookie 转存（分享 → 中转目录） |
 | `downloader` | `downloader-openlist` | OpenList 下载 + 大小核对 |
+| `publisher` | `publisher-openlist` | 把成品经 OpenList 送到媒体库所在的机器（同机部署时不配置即跳过） |
 | `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
-| `frontend` | `frontend-telegram` | 消息 → 动作（传输器在宿主原生） |
 
 新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 装进 `dist/extensions/`，宿主重启即生效，不改宿主代码。
 
@@ -52,8 +56,9 @@ Tg/钉钉消息 ──> 宿主传输器（原生，带代理）
 Cargo.toml            Rust workspace（crates/* + extensions/*）
 crates/core           领域类型、流水线状态机、插件注册表、整理规则
 crates/wasm-abi       WIT 绑定（宿主编译期生成）
-crates/guyu           编排引擎、SQLite、wasmtime、传输器、CLI（二进制名 guyu）
-extensions/           9 个默认插件（各含 manifest.yaml）
+crates/guyu           编排引擎、SQLite、wasmtime、HTTP 服务与事件、CLI（二进制名 guyu）
+extensions/           8 个默认插件（各含 manifest.yaml）
+examples/telegram-bot/ 外部 Telegram bot 示例（HTTP 接入方）
 wit/                  插件 ABI（宿主与插件共享，语义化版本）
 dist/extensions/      安装目录：构建产物 .wasm + manifest
 scripts/              build-extensions.sh 构建、test.sh 跑测试
@@ -69,14 +74,27 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-tools
 
 ./scripts/build-extensions.sh                  # 插件 → dist/extensions/
-cargo run -p guyu -- doctor              # 配置 + 插件加载自检
-cargo run -p guyu -- on-demand "凡人修仙传" 203 --strategy auto
-cargo run -p guyu -- serve               # 聊天模式
+cargo run -p guyu -- doctor                    # 配置 + 插件加载自检
+cargo run -p guyu -- on-demand "凡人修仙传" 203 --strategy auto   # 本地命令，不需要 token
+
+export GUYU_API_TOKEN="$(openssl rand -hex 16)"   # serve 必填，否则拒绝启动
+cargo run -p guyu -- serve                     # 启动 HTTP 服务，默认 127.0.0.1:8080
+```
+
+另开终端，用 curl 调用：
+
+```sh
+curl -s http://127.0.0.1:8080/healthz          # {"status":"ok"}
+
+curl -s -X POST http://127.0.0.1:8080/api/v1/tasks \
+  -H "Authorization: Bearer $GUYU_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
 ```
 
 插件以 `wasm32-unknown-unknown` 编译后由 `wasm-tools component new` 打成组件，**不要**换成 `cargo-component`：它带的 WASI 适配器会让 wasmtime 实例化报 `get-environment has the wrong type`。
 
-配置复制 `.env.example` 为 `.env`，填 PanSou / 夸克 Cookie / OpenList / Jellyfin / Telegram 凭据。**`.env` 永不进 git。**
+配置复制 `.env.example` 为 `.env`，填 PanSou / 夸克 Cookie / OpenList / Jellyfin 凭据与 `GUYU_API_TOKEN`。**`.env` 永不进 git。**
 
 插件在 `manifest.yaml` 里声明 `env_keys`，宿主只注入声明过的变量；HTTP 出站只放行 `http_allowlist` 里的域名。
 
@@ -88,8 +106,11 @@ cargo run -p guyu -- serve               # 聊天模式
 | `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | search-pansou 与 validator-pansou |
 | `QUARK_COOKIE` / `QUARK_STAGE_FID` | transfer-quark 的凭证与中转目录 |
 | `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | downloader-openlist |
+| `PUBLISH_OPENLIST_ROOT` | publisher-openlist（可选，宿主与媒体库不在同一台机器时填） |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | notifier-jellyfin |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_ADMIN_ID` / `TELEGRAM_PROXY_URL` | 聊天前端与宿主传输器 |
+| `GUYU_LISTEN_ADDR` | HTTP 监听地址，默认 `127.0.0.1:8080`，可选 |
+| `GUYU_API_TOKEN` | `/api/v1/*` 的 Bearer token，`serve` 必填 |
+| `GUYU_WEBHOOK_URL` / `GUYU_WEBHOOK_SECRET` | 事件 Webhook 目标与签名密钥，可选，必须成对 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | decider-ai（可选，不填只注册不启用） |
 | `ANIME_TITLES` | 逗号分隔片名，建任务时自动归为 `anime` |
 
@@ -97,15 +118,15 @@ cargo run -p guyu -- serve               # 聊天模式
 
 ```text
 Queued → Searching → Validating → Deciding → Transferring
-       → Downloading → Organizing → Notifying → Done / Failed / Cancelled
+       → Downloading → Organizing → Publishing → Notifying → Done / Failed / Cancelled
 ```
 
 决策策略由任务的 `decision-strategy` 指定：`decider-user-choice`（交互点选，超时交 fallback）、
 `decider-auto`（追更自动选）、`decider-ai`（LLM 决策）。详见 [DESIGN.md](DESIGN.md) §5。
 
-### Telegram 出站
+### 接入方
 
-宿主传输器原生支持 `TELEGRAM_PROXY_URL`（http/https/socks5）。本地直连不填；部署到服务器时填可用代理——这是 xuwe-250 上跑通 TG 的前置条件。
+宿主不再内置 Telegram。机器人、前端等都是外部进程：用 HTTP 创建任务，用 WebSocket / SSE / Webhook 收事件，出网与代理由接入方自己负责。宿主只需暴露 `GUYU_LISTEN_ADDR`，**不要直接对公网**。
 
 ## 部署
 
@@ -115,16 +136,16 @@ Queued → Searching → Validating → Deciding → Transferring
 
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
-| M0 | 仓库重组、workspace 骨架、WIT 定稿、9 个插件、宿主骨架 | ✅ 2026-12-07 |
+| M0 | 仓库重组、workspace 骨架、WIT 定稿、默认插件、宿主骨架 | ✅ 2026-12-07 |
 | M1 | 本地全链路 e2e（真实凭据） | 进行中 |
-| M2 | Telegram 回环：点选交互 + 进度推送 | 待开始 |
+| M2 | HTTP/WS 事件边界 + 外部 Telegram bot 示例 | 进行中 |
 | M3 | 追更订阅、缺集检测、断点恢复、失效换链 | 待开始 |
-| M4 | xuwe-250 部署 + 代理方案 | 待开始 |
+| M4 | xuwe-250 部署 | 待开始 |
 | M5 | 文档收尾、旧代码清理 | 待开始 |
 
 ## 文档
 
-使用文档（快速开始、配置、插件开发、部署、排障）在 [`website/`](website/README.md)，本地预览：
+使用文档（快速开始、配置、插件开发、接入方开发指南、部署、排障）在 [`website/`](website/README.md)，本地预览：
 
 ```sh
 cd website
@@ -148,4 +169,4 @@ bun install && bun run dev
 - [排障清单](https://jixiangup.github.io/blog/home-net-troubleshooting/)
 - [家庭 NAS 装机](https://jixiangup.github.io/blog/home-nas-build/)
 
-这些设备仍是本项目的运行时依赖：软路由的 HomeProxy 提供 Telegram 出站代理，WireGuard 提供外网播放入口。
+这些设备仍是本项目的运行时依赖：WireGuard 提供外网播放入口。接入方（如 Telegram bot）的出网代理由接入方自己负责，不是宿主的依赖。

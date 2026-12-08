@@ -1,0 +1,904 @@
+//! HTTP 层集成测试：用 `oneshot` 直接调用装配好的路由，不监听端口。
+
+mod support;
+
+use axum::http::{Method, StatusCode};
+use guyu_core::TaskStage;
+use serde_json::{Value, json};
+use std::time::Duration;
+use support::{
+    TOKEN, delete, get, harness, harness_with, post, request, seed_deciding, seed_task, send,
+};
+
+fn new_task(title: &str) -> Value {
+    json!({"title": title, "kind": "anime"})
+}
+
+// ---------- 健康检查与鉴权 ----------
+
+#[tokio::test]
+async fn healthz_is_public_and_unversioned() {
+    let h = harness();
+    let reply = send(&h.app, request(Method::GET, "/healthz", None, None)).await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json(), json!({"status": "ok"}));
+}
+
+#[tokio::test]
+async fn api_requires_bearer_token() {
+    let h = harness();
+
+    let missing = send(&h.app, request(Method::GET, "/api/v1/tasks", None, None)).await;
+    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing.error_code(), "unauthorized");
+    assert_eq!(missing.header("www-authenticate"), "Bearer");
+
+    let wrong = send(
+        &h.app,
+        request(Method::GET, "/api/v1/tasks", Some("wrong-token"), None),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+
+    let in_query = send(
+        &h.app,
+        request(
+            Method::GET,
+            &format!("/api/v1/tasks?token={TOKEN}"),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        in_query.status,
+        StatusCode::UNAUTHORIZED,
+        "不接受 query 传 token"
+    );
+
+    let ok = get(&h.app, "/api/v1/tasks").await;
+    assert_eq!(ok.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn write_endpoints_require_auth_too() {
+    let h = harness();
+    let reply = send(
+        &h.app,
+        request(Method::POST, "/api/v1/tasks", None, Some(&new_task("x"))),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+// ---------- 创建 ----------
+
+#[tokio::test]
+async fn create_task_returns_201_with_location() {
+    let h = harness();
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "kind": "anime", "episode": 10})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let body = reply.json();
+    let id = body["id"].as_str().expect("id 是字符串");
+    assert_eq!(reply.header("location"), format!("/api/v1/tasks/{id}"));
+    assert_eq!(body["stage"], "queued");
+    assert_eq!(body["episode"], 10);
+    assert_eq!(body["kind"], "anime");
+    assert!(body["created_at"].is_i64());
+    assert!(
+        body.get("message").is_none(),
+        "可选字段缺失时应省略而不是 null"
+    );
+
+    let fetched = get(&h.app, reply.header("location")).await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.json()["id"], id);
+}
+
+#[tokio::test]
+async fn create_task_validates_input() {
+    let h = harness();
+
+    let broken = send(
+        &h.app,
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/tasks")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(axum::body::Body::from("{not json"))
+            .expect("请求应能构造"),
+    )
+    .await;
+    assert_eq!(broken.status, StatusCode::BAD_REQUEST);
+    assert_eq!(broken.error_code(), "invalid_json");
+
+    let missing = post(&h.app, "/api/v1/tasks", Some(&json!({"kind": "tv"}))).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert_eq!(missing.error_code(), "missing_field");
+
+    let wrong_type = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "x", "kind": "podcast"})),
+    )
+    .await;
+    assert_eq!(wrong_type.status, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong_type.error_code(), "invalid_field");
+
+    let unknown = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "x", "kind": "tv", "nope": 1})),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+
+    let blank = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "   ", "kind": "tv"})),
+    )
+    .await;
+    assert_eq!(blank.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(blank.json()["error"]["details"]["title"], "不能为空");
+
+    let episode = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "x", "kind": "tv", "episode": 10000})),
+    )
+    .await;
+    assert_eq!(episode.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(episode.error_code(), "episode_out_of_range");
+
+    let link = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "x", "kind": "tv", "share_url": "ftp://x"})),
+    )
+    .await;
+    assert_eq!(link.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn oversized_body_is_rejected_with_json_error() {
+    let h = harness();
+    let big = "x".repeat(1024 * 1024 + 1);
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": big, "kind": "tv"})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.error_code(), "payload_too_large");
+}
+
+#[tokio::test]
+async fn idempotency_key_replays_first_result_within_window() {
+    let h = harness();
+    let body = new_task("三体");
+    let call = |key: &'static str, body: Value| {
+        let mut req = request(Method::POST, "/api/v1/tasks", Some(TOKEN), Some(&body));
+        req.headers_mut()
+            .insert("Idempotency-Key", key.parse().expect("合法头值"));
+        send(&h.app, req)
+    };
+
+    let first = call("key-1", body.clone()).await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    assert!(first.headers.get("idempotent-replayed").is_none());
+
+    let second = call("key-1", body.clone()).await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    assert_eq!(second.header("idempotent-replayed"), "true");
+    assert_eq!(second.json()["id"], first.json()["id"]);
+    assert_eq!(second.header("location"), first.header("location"));
+
+    let reused = call("key-1", new_task("别的剧")).await;
+    assert_eq!(reused.status, StatusCode::CONFLICT);
+    assert_eq!(reused.error_code(), "idempotency_key_reused");
+
+    let listed = get(&h.app, "/api/v1/tasks").await.json();
+    assert_eq!(
+        listed["items"].as_array().map(Vec::len),
+        Some(1),
+        "重放不应重复建任务"
+    );
+}
+
+#[tokio::test]
+async fn failed_requests_are_not_cached_by_idempotency_key() {
+    let h = harness();
+    let call = |body: Value| {
+        let mut req = request(Method::POST, "/api/v1/tasks", Some(TOKEN), Some(&body));
+        req.headers_mut()
+            .insert("Idempotency-Key", "retry-me".parse().expect("合法头值"));
+        send(&h.app, req)
+    };
+
+    let bad = call(json!({"title": "", "kind": "tv"})).await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let fixed = call(json!({"title": "修正后", "kind": "tv"})).await;
+    assert_eq!(
+        fixed.status,
+        StatusCode::CREATED,
+        "失败不缓存，同键可以用修正后的请求重试"
+    );
+}
+
+// ---------- 读取、删除 ----------
+
+#[tokio::test]
+async fn get_unknown_task_is_404() {
+    let h = harness();
+    for id in ["999", "abc", "042"] {
+        let reply = get(&h.app, &format!("/api/v1/tasks/{id}")).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "id={id}");
+        assert_eq!(reply.error_code(), "task_not_found");
+    }
+}
+
+#[tokio::test]
+async fn delete_is_idempotent_and_soft() {
+    let h = harness();
+    let id = seed_task(&h, "待删除", TaskStage::Queued);
+    let uri = format!("/api/v1/tasks/{id}");
+
+    let first = delete(&h.app, &uri).await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT);
+    assert!(first.body.is_empty());
+
+    assert_eq!(delete(&h.app, &uri).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        delete(&h.app, "/api/v1/tasks/424242").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get(&h.app, &uri).await.status, StatusCode::NOT_FOUND);
+
+    let row_count: i64 = h
+        .engine
+        .state
+        .conn()
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .expect("查询应成功");
+    assert_eq!(row_count, 1, "软删除保留记录");
+}
+
+#[tokio::test]
+async fn deleting_a_running_task_cancels_it_first() {
+    let h = harness();
+    let id = seed_task(&h, "进行中", TaskStage::Transferring);
+    let subscription = h
+        .bus
+        .subscribe(guyu_host::events::EventFilter::default())
+        .await
+        .expect("订阅应成功");
+    // 丢掉快照，只看删除引发的增量。
+    let _snapshot = subscription.recv().await;
+
+    assert_eq!(
+        delete(&h.app, &format!("/api/v1/tasks/{id}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    let event = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+        .await
+        .expect("应收到取消事件")
+        .expect("总线未关闭");
+    assert_eq!(event.stage, TaskStage::Cancelled);
+}
+
+// ---------- 列表 ----------
+
+#[tokio::test]
+async fn list_paginates_with_cursor_echo() {
+    let h = harness();
+    for index in 0..5 {
+        seed_task(&h, &format!("任务{index}"), TaskStage::Queued);
+    }
+
+    let page1 = get(&h.app, "/api/v1/tasks?limit=2&sort=created_at")
+        .await
+        .json();
+    assert_eq!(page1["limit"], 2);
+    assert_eq!(page1["cursor"], Value::Null);
+    let titles: Vec<_> = page1["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|t| t["title"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(titles, ["任务0", "任务1"]);
+    let cursor1 = page1["next_cursor"]
+        .as_str()
+        .expect("还有下一页")
+        .to_string();
+
+    let page2 = get(
+        &h.app,
+        &format!("/api/v1/tasks?limit=2&sort=created_at&cursor={cursor1}"),
+    )
+    .await
+    .json();
+    assert_eq!(page2["cursor"], cursor1.as_str(), "cursor 原样回显");
+    assert_eq!(page2["items"][0]["title"], "任务2");
+    let cursor2 = page2["next_cursor"]
+        .as_str()
+        .expect("还有下一页")
+        .to_string();
+
+    let page3 = get(
+        &h.app,
+        &format!("/api/v1/tasks?limit=2&sort=created_at&cursor={cursor2}"),
+    )
+    .await
+    .json();
+    assert_eq!(page3["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page3["next_cursor"], Value::Null);
+}
+
+#[tokio::test]
+async fn list_defaults_sort_limit_and_filters() {
+    let h = harness();
+    seed_task(&h, "凡人修仙传", TaskStage::Queued);
+    seed_task(&h, "三体", TaskStage::Done);
+    seed_task(&h, "100% 纯_真", TaskStage::Done);
+
+    let all = get(&h.app, "/api/v1/tasks").await.json();
+    assert_eq!(all["limit"], 20);
+    assert_eq!(all["items"][0]["title"], "100% 纯_真", "默认 -created_at");
+
+    let capped = get(&h.app, "/api/v1/tasks?limit=1000").await.json();
+    assert_eq!(capped["limit"], 100, "超限压到上限并回显");
+
+    let by_stage = get(&h.app, "/api/v1/tasks?stage=done").await.json();
+    assert_eq!(by_stage["items"].as_array().map(Vec::len), Some(2));
+
+    let empty_filter = get(&h.app, "/api/v1/tasks?stage=&title=").await.json();
+    assert_eq!(
+        empty_filter["items"].as_array().map(Vec::len),
+        Some(3),
+        "空字符串等于不过滤"
+    );
+
+    let by_title = get(&h.app, "/api/v1/tasks?title=%E4%BD%93").await.json();
+    assert_eq!(by_title["items"][0]["title"], "三体");
+
+    let wildcard = get(&h.app, "/api/v1/tasks?title=%25").await.json();
+    assert_eq!(
+        wildcard["items"].as_array().map(Vec::len),
+        Some(1),
+        "% 按字面匹配而不是通配"
+    );
+
+    let ignored_sort = get(&h.app, "/api/v1/tasks?sort=bogus").await;
+    assert_eq!(
+        ignored_sort.status,
+        StatusCode::OK,
+        "未列出的排序字段忽略而不是报错"
+    );
+}
+
+#[tokio::test]
+async fn list_rejects_bad_stage_limit_and_cursor() {
+    let h = harness();
+
+    let stage = get(&h.app, "/api/v1/tasks?stage=sleeping").await;
+    assert_eq!(stage.status, StatusCode::BAD_REQUEST);
+    assert_eq!(stage.error_code(), "invalid_field");
+
+    assert_eq!(
+        get(&h.app, "/api/v1/tasks?limit=abc").await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let cursor = get(&h.app, "/api/v1/tasks?cursor=not-a-cursor").await;
+    assert_eq!(cursor.status, StatusCode::BAD_REQUEST);
+    assert_eq!(cursor.error_code(), "invalid_cursor");
+}
+
+// ---------- 重试与取消 ----------
+
+#[tokio::test]
+async fn retry_only_allowed_for_failed() {
+    let h = harness();
+    let queued = seed_task(&h, "排队中", TaskStage::Queued);
+    let reply = post(&h.app, &format!("/api/v1/tasks/{queued}/retry"), None).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.error_code(), "task_not_failed");
+
+    let failed = seed_task(&h, "失败了", TaskStage::Queued);
+    h.engine
+        .state
+        .mark_failed(&failed, "网络错误")
+        .expect("标记失败");
+    let retried = post(&h.app, &format!("/api/v1/tasks/{failed}/retry"), None).await;
+    assert_eq!(retried.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        retried.header("location"),
+        format!("/api/v1/tasks/{failed}")
+    );
+    let body = retried.json();
+    assert_eq!(body["stage"], "queued");
+    assert!(body.get("error").is_none());
+
+    assert_eq!(
+        post(&h.app, "/api/v1/tasks/9999/retry", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn cancel_is_idempotent_and_rejects_finished() {
+    let h = harness();
+    let id = seed_task(&h, "取消我", TaskStage::Searching);
+    let uri = format!("/api/v1/tasks/{id}/cancel");
+
+    let first = post(&h.app, &uri, None).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.json()["stage"], "cancelled");
+
+    let again = post(&h.app, &uri, None).await;
+    assert_eq!(again.status, StatusCode::OK, "重复取消不报错");
+
+    let done = seed_task(&h, "已完成", TaskStage::Done);
+    let reply = post(&h.app, &format!("/api/v1/tasks/{done}/cancel"), None).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.error_code(), "task_finished");
+
+    assert_eq!(
+        post(&h.app, "/api/v1/tasks/9999/cancel", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+// ---------- 候选 ----------
+
+#[tokio::test]
+async fn candidates_listing_is_paginated() {
+    let h = harness();
+    let id = seed_deciding(&h, "选一个", &["a", "b", "c"]);
+
+    let page = get(&h.app, &format!("/api/v1/tasks/{id}/candidates?limit=2"))
+        .await
+        .json();
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(page["limit"], 2);
+    let next = page["next_cursor"].as_str().expect("还有一页");
+
+    let rest = get(
+        &h.app,
+        &format!("/api/v1/tasks/{id}/candidates?limit=2&cursor={next}"),
+    )
+    .await
+    .json();
+    assert_eq!(rest["items"][0]["id"], "c");
+    assert_eq!(rest["next_cursor"], Value::Null);
+
+    assert_eq!(
+        get(&h.app, "/api/v1/tasks/9999/candidates").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn confirm_candidate_follows_state_rules() {
+    let h = harness();
+    let id = seed_deciding(&h, "选一个", &["a", "b"]);
+    let confirm = |candidate: &str| format!("/api/v1/tasks/{id}/candidates/{candidate}/confirm");
+
+    let unknown = post(&h.app, &confirm("zzz"), None).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.error_code(), "candidate_not_found");
+
+    let ok = post(&h.app, &confirm("a"), None).await;
+    assert_eq!(ok.status, StatusCode::ACCEPTED);
+    assert_eq!(ok.header("location"), format!("/api/v1/tasks/{id}"));
+    assert_eq!(ok.json()["chosen"], "a");
+
+    let late = post(&h.app, &confirm("b"), None).await;
+    assert_eq!(late.status, StatusCode::CONFLICT);
+    assert_eq!(late.error_code(), "candidate_already_chosen");
+
+    let missing = post(&h.app, "/api/v1/tasks/9999/candidates/a/confirm", None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.error_code(), "task_not_found");
+}
+
+#[tokio::test]
+async fn confirm_outside_deciding_is_conflict() {
+    let h = harness();
+    let id = seed_task(&h, "还没到决策", TaskStage::Searching);
+    let reply = post(
+        &h.app,
+        &format!("/api/v1/tasks/{id}/candidates/a/confirm"),
+        None,
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.error_code(), "task_not_deciding");
+}
+
+#[tokio::test]
+async fn concurrent_confirms_have_exactly_one_winner() {
+    let h = harness();
+    let id = seed_deciding(&h, "抢确认", &["a", "b", "c", "d"]);
+
+    let mut handles = Vec::new();
+    for candidate in ["a", "b", "c", "d"] {
+        let app = h.app.clone();
+        let uri = format!("/api/v1/tasks/{id}/candidates/{candidate}/confirm");
+        handles.push(tokio::spawn(async move { post(&app, &uri, None).await }));
+    }
+
+    let mut winners = 0;
+    let mut losers = 0;
+    for handle in handles {
+        let reply = handle.await.expect("请求任务不应 panic");
+        match reply.status {
+            StatusCode::ACCEPTED => winners += 1,
+            StatusCode::CONFLICT => {
+                assert_eq!(reply.error_code(), "candidate_already_chosen");
+                losers += 1;
+            }
+            other => panic!("意外的状态码 {other}"),
+        }
+    }
+    assert_eq!((winners, losers), (1, 3));
+}
+
+// ---------- 批量 ----------
+
+#[tokio::test]
+async fn batch_create_reports_each_item() {
+    let h = harness();
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks/batch-create",
+        Some(&json!({"items": [
+            {"title": "凡人修仙传", "kind": "anime"},
+            {"title": "", "kind": "tv"},
+            {"title": "三体", "kind": "tv", "episode": 3},
+        ]})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "部分失败仍是 200");
+    let body = reply.json();
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["status"], 201);
+    assert!(results[0]["id"].is_string());
+    assert_eq!(results[1]["status"], 422);
+    assert_eq!(results[1]["index"], 1);
+    assert_eq!(results[1]["error"]["code"], "invalid_field");
+    assert_eq!(
+        body["summary"],
+        json!({"succeeded": 2, "failed": 1, "skipped": 0})
+    );
+}
+
+#[tokio::test]
+async fn batch_rejects_whole_request_when_unprocessable() {
+    let h = harness();
+    let url = "/api/v1/tasks/batch-create";
+
+    let empty = post(&h.app, url, Some(&json!({"items": []}))).await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        empty.json().get("results").is_none(),
+        "整体失败时不返回 results"
+    );
+
+    let too_many: Vec<Value> = (0..101).map(|i| new_task(&format!("t{i}"))).collect();
+    let big = post(&h.app, url, Some(&json!({"items": too_many}))).await;
+    assert_eq!(big.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(big.error_code(), "batch_too_large");
+
+    let with_id = post(
+        &h.app,
+        url,
+        Some(&json!({"items": [{"id": "1", "title": "x", "kind": "tv"}]})),
+    )
+    .await;
+    assert_eq!(with_id.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(with_id.error_code(), "id_not_allowed");
+
+    let list = get(&h.app, "/api/v1/tasks").await.json();
+    assert_eq!(
+        list["items"].as_array().map(Vec::len),
+        Some(0),
+        "被拒绝的批量不应创建任何任务"
+    );
+}
+
+#[tokio::test]
+async fn batch_update_edits_only_idle_tasks() {
+    let h = harness();
+    let queued = seed_task(&h, "旧名", TaskStage::Queued);
+    let running = seed_task(&h, "跑着", TaskStage::Transferring);
+    let done = seed_task(&h, "完事", TaskStage::Done);
+
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks/batch-update",
+        Some(&json!({"items": [
+            {"id": queued, "fields": {"title": "新名", "episode": 5}},
+            {"id": running, "fields": {"title": "改不了"}},
+            {"id": done, "fields": {"episode": 1}},
+            {"id": "9999", "fields": {"title": "不存在"}},
+        ]})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.json();
+    let statuses: Vec<_> = body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| r["status"].as_u64().unwrap_or(0))
+        .collect();
+    assert_eq!(statuses, [200, 409, 409, 404]);
+    assert_eq!(body["results"][1]["error"]["code"], "task_running");
+    assert_eq!(body["results"][2]["error"]["code"], "task_finished");
+    assert_eq!(
+        body["summary"],
+        json!({"succeeded": 1, "failed": 2, "skipped": 1})
+    );
+
+    let edited = get(&h.app, &format!("/api/v1/tasks/{queued}")).await.json();
+    assert_eq!(edited["title"], "新名");
+    assert_eq!(edited["episode"], 5);
+}
+
+#[tokio::test]
+async fn batch_update_validates_request_shape() {
+    let h = harness();
+    let id = seed_task(&h, "x", TaskStage::Queued);
+    let url = "/api/v1/tasks/batch-update";
+
+    let stage = post(
+        &h.app,
+        url,
+        Some(&json!({"items": [{"id": id, "fields": {"stage": "done"}}]})),
+    )
+    .await;
+    assert_eq!(stage.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stage.error_code(), "field_not_batchable");
+
+    let duplicate = post(
+        &h.app,
+        url,
+        Some(&json!({"items": [
+            {"id": id, "fields": {"title": "a"}},
+            {"id": id, "fields": {"title": "b"}},
+        ]})),
+    )
+    .await;
+    assert_eq!(duplicate.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(duplicate.error_code(), "duplicate_id");
+
+    let no_id = post(
+        &h.app,
+        url,
+        Some(&json!({"items": [{"fields": {"title": "a"}}]})),
+    )
+    .await;
+    assert_eq!(no_id.status, StatusCode::BAD_REQUEST);
+    assert_eq!(no_id.error_code(), "missing_field");
+}
+
+#[tokio::test]
+async fn batch_delete_skips_missing_ids() {
+    let h = harness();
+    let a = seed_task(&h, "a", TaskStage::Queued);
+
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks/batch-delete",
+        Some(&json!({"items": [{"id": a}, {"id": "9999"}]})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.json();
+    assert_eq!(body["results"][0]["status"], 204);
+    assert_eq!(body["results"][1]["status"], 404);
+    assert_eq!(
+        body["summary"],
+        json!({"succeeded": 1, "failed": 0, "skipped": 1})
+    );
+    assert_eq!(
+        get(&h.app, &format!("/api/v1/tasks/{a}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn batch_items_are_charged_individually_against_rate_limit() {
+    let h = harness_with(Default::default(), Some((3, Duration::from_secs(60))));
+    // 请求本身占 1 次，剩下 2 次只够前两个元素。
+    let reply = post(
+        &h.app,
+        "/api/v1/tasks/batch-create",
+        Some(&json!({"items": [new_task("a"), new_task("b"), new_task("c")]})),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.json();
+    assert_eq!(body["results"][2]["status"], 429);
+    assert!(body["results"][2]["error"]["details"]["retry_after"].is_u64());
+    assert_eq!(body["summary"]["succeeded"], 2);
+}
+
+// ---------- 限流 ----------
+
+#[tokio::test]
+async fn rate_limit_returns_429_with_retry_after() {
+    let h = harness_with(Default::default(), Some((2, Duration::from_secs(60))));
+    assert_eq!(get(&h.app, "/api/v1/tasks").await.status, StatusCode::OK);
+    assert_eq!(get(&h.app, "/api/v1/tasks").await.status, StatusCode::OK);
+
+    let limited = get(&h.app, "/api/v1/tasks").await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.error_code(), "too_many_requests");
+    assert!(limited.header("retry-after").parse::<u64>().is_ok());
+
+    let health = send(&h.app, request(Method::GET, "/healthz", None, None)).await;
+    assert_eq!(health.status, StatusCode::OK, "探针不受限流影响");
+}
+
+// ---------- 路由兜底 ----------
+
+#[tokio::test]
+async fn unknown_paths_return_json_404() {
+    let h = harness();
+    for uri in ["/nope", "/api/v1/nope", "/api/v2/tasks", "/healthz/extra"] {
+        let reply = get(&h.app, uri).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(reply.error_code(), "route_not_found");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_methods_return_405_with_allow() {
+    let h = harness();
+
+    let reply = delete(&h.app, "/api/v1/tasks").await;
+    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(reply.error_code(), "method_not_allowed");
+    let allow = reply.header("allow");
+    assert!(
+        allow.contains("GET") && allow.contains("POST"),
+        "Allow={allow}"
+    );
+
+    let health = send(&h.app, request(Method::POST, "/healthz", None, None)).await;
+    assert_eq!(health.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(health.header("allow").contains("GET"));
+
+    let put = send(
+        &h.app,
+        request(
+            Method::PUT,
+            "/api/v1/tasks/1",
+            Some(TOKEN),
+            Some(&json!({})),
+        ),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(put.error_code(), "method_not_allowed");
+}
+
+// ---------- webhook 注册 ----------
+
+#[tokio::test]
+async fn webhook_registration_never_echoes_secret() {
+    let h = harness();
+    let created = post(
+        &h.app,
+        "/api/v1/webhooks",
+        Some(&json!({"url": "https://hooks.example/guyu", "secret": "a-very-long-secret-1234"})),
+    )
+    .await;
+
+    assert_eq!(created.status, StatusCode::CREATED);
+    let body = created.json();
+    let id = body["id"].as_str().expect("id");
+    assert_eq!(created.header("location"), format!("/api/v1/webhooks/{id}"));
+    assert!(body.get("secret").is_none());
+
+    let fetched = get(&h.app, created.header("location")).await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert!(fetched.json().get("secret").is_none());
+
+    assert_eq!(
+        delete(&h.app, created.header("location")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        delete(&h.app, created.header("location")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let gone = get(&h.app, created.header("location")).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.error_code(), "webhook_not_found");
+}
+
+#[tokio::test]
+async fn webhook_registration_validates_input() {
+    let h = harness();
+    let url = "/api/v1/webhooks";
+
+    let scheme = post(
+        &h.app,
+        url,
+        Some(&json!({"url": "ftp://x", "secret": "a-very-long-secret-1234"})),
+    )
+    .await;
+    assert_eq!(scheme.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let short = post(
+        &h.app,
+        url,
+        Some(&json!({"url": "https://x.example", "secret": "short"})),
+    )
+    .await;
+    assert_eq!(short.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let creds = post(
+        &h.app,
+        url,
+        Some(&json!({"url": "https://u:p@x.example", "secret": "a-very-long-secret-1234"})),
+    )
+    .await;
+    assert_eq!(creds.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let missing = post(&h.app, url, Some(&json!({"url": "https://x.example"}))).await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+}
+
+// ---------- 事件接口的握手 ----------
+
+#[tokio::test]
+async fn events_endpoint_rejects_plain_http_with_json_error() {
+    let h = harness();
+    let reply = get(&h.app, "/api/v1/events").await;
+
+    assert!(
+        reply.status == StatusCode::BAD_REQUEST || reply.status == StatusCode::UPGRADE_REQUIRED,
+        "非升级请求应是 400 或 426，实际 {}",
+        reply.status
+    );
+    assert_eq!(reply.error_code(), "invalid_websocket_handshake");
+
+    let unauth = send(&h.app, request(Method::GET, "/api/v1/events", None, None)).await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn events_endpoints_validate_stage_filter() {
+    let h = harness();
+    for uri in [
+        "/api/v1/events?stage=nope",
+        "/api/v1/events/stream?stage=nope",
+    ] {
+        let reply = get(&h.app, uri).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(reply.error_code(), "invalid_field");
+    }
+}

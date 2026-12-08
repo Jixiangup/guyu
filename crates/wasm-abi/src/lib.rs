@@ -30,14 +30,14 @@ pub mod downloader {
     wasmtime::component::bindgen!({ path: "../../wit", world: "downloader-extension" });
 }
 
+/// 发布扩展 world
+pub mod publisher {
+    wasmtime::component::bindgen!({ path: "../../wit", world: "publisher-extension" });
+}
+
 /// 媒体库通知扩展 world
 pub mod notifier {
     wasmtime::component::bindgen!({ path: "../../wit", world: "notifier-extension" });
-}
-
-/// 聊天前端扩展 world
-pub mod frontend {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "frontend-extension" });
 }
 
 /// 为每个 world 的生成类型与 guyu_core 本地类型建立双向转换。
@@ -150,6 +150,7 @@ macro_rules! define_conversions {
                     guyu_core::TaskStage::Transferring => Self::Transferring,
                     guyu_core::TaskStage::Downloading => Self::Downloading,
                     guyu_core::TaskStage::Organizing => Self::Organizing,
+                    guyu_core::TaskStage::Publishing => Self::Publishing,
                     guyu_core::TaskStage::Notifying => Self::Notifying,
                     guyu_core::TaskStage::Done => Self::Done,
                     guyu_core::TaskStage::Failed => Self::Failed,
@@ -167,6 +168,7 @@ macro_rules! define_conversions {
                     $m::guyu::abi::types::TaskStage::Transferring => Self::Transferring,
                     $m::guyu::abi::types::TaskStage::Downloading => Self::Downloading,
                     $m::guyu::abi::types::TaskStage::Organizing => Self::Organizing,
+                    $m::guyu::abi::types::TaskStage::Publishing => Self::Publishing,
                     $m::guyu::abi::types::TaskStage::Notifying => Self::Notifying,
                     $m::guyu::abi::types::TaskStage::Done => Self::Done,
                     $m::guyu::abi::types::TaskStage::Failed => Self::Failed,
@@ -198,56 +200,6 @@ macro_rules! define_conversions {
                     candidates: v.candidates.into_iter().map(Into::into).collect(),
                     chosen: v.chosen,
                     error: v.error,
-                }
-            }
-        }
-
-        impl From<guyu_core::TaskEvent> for $m::guyu::abi::types::TaskEvent {
-            fn from(v: guyu_core::TaskEvent) -> Self {
-                Self {
-                    task_id: v.task_id,
-                    stage: v.stage.into(),
-                    progress: v.progress,
-                    message: v.message,
-                    candidates: v.candidates.into_iter().map(Into::into).collect(),
-                    chosen: v.chosen,
-                    error: v.error,
-                }
-            }
-        }
-        impl From<$m::guyu::abi::types::TaskEvent> for guyu_core::TaskEvent {
-            fn from(v: $m::guyu::abi::types::TaskEvent) -> Self {
-                Self {
-                    task_id: v.task_id,
-                    stage: v.stage.into(),
-                    progress: v.progress,
-                    message: v.message,
-                    candidates: v.candidates.into_iter().map(Into::into).collect(),
-                    chosen: v.chosen,
-                    error: v.error,
-                }
-            }
-        }
-
-        impl From<guyu_core::MessageEvent> for $m::guyu::abi::types::MessageEvent {
-            fn from(v: guyu_core::MessageEvent) -> Self {
-                Self {
-                    chat_id: v.chat_id,
-                    sender_id: v.sender_id,
-                    text: v.text,
-                    is_callback: v.is_callback,
-                    callback_data: v.callback_data,
-                }
-            }
-        }
-        impl From<$m::guyu::abi::types::MessageEvent> for guyu_core::MessageEvent {
-            fn from(v: $m::guyu::abi::types::MessageEvent) -> Self {
-                Self {
-                    chat_id: v.chat_id,
-                    sender_id: v.sender_id,
-                    text: v.text,
-                    is_callback: v.is_callback,
-                    callback_data: v.callback_data,
                 }
             }
         }
@@ -343,66 +295,21 @@ macro_rules! define_conversions {
             }
         }
 
-        impl From<guyu_core::Action> for $m::guyu::abi::types::Action {
-            fn from(v: guyu_core::Action) -> Self {
-                use $m::guyu::abi::types as wit;
-                match v {
-                    guyu_core::Action::SendMessage {
-                        text,
-                        parse_mode,
-                        reply_markup,
-                    } => Self::SendMessage(wit::MessageAction {
-                        text,
-                        parse_mode,
-                        reply_markup,
-                    }),
-                    guyu_core::Action::EditMessage {
-                        text,
-                        reply_markup,
-                    } => Self::EditMessage(wit::EditAction {
-                        text,
-                        reply_markup,
-                    }),
-                    guyu_core::Action::AnswerCallback { text } => Self::AnswerCallback(text),
-                    guyu_core::Action::StartTask(req) => Self::StartTask(req.into()),
-                    guyu_core::Action::ConfirmCandidate {
-                        task_id,
-                        candidate_id,
-                    } => Self::ConfirmCandidate(wit::ConfirmAction {
-                        task_id,
-                        candidate_id,
-                    }),
-                    guyu_core::Action::CancelTask { task_id } => Self::CancelTask(task_id),
-                    guyu_core::Action::Noop => Self::Noop,
+        impl From<guyu_core::PublishedFile> for $m::guyu::abi::types::PublishedFile {
+            fn from(v: guyu_core::PublishedFile) -> Self {
+                Self {
+                    source: v.source,
+                    target: v.target,
+                    size: v.size,
                 }
             }
         }
-        impl From<$m::guyu::abi::types::Action> for guyu_core::Action {
-            fn from(v: $m::guyu::abi::types::Action) -> Self {
-                match v {
-                    $m::guyu::abi::types::Action::SendMessage(ma) => Self::SendMessage {
-                        text: ma.text,
-                        parse_mode: ma.parse_mode,
-                        reply_markup: ma.reply_markup,
-                    },
-                    $m::guyu::abi::types::Action::EditMessage(ea) => Self::EditMessage {
-                        text: ea.text,
-                        reply_markup: ea.reply_markup,
-                    },
-                    $m::guyu::abi::types::Action::AnswerCallback(text) => {
-                        Self::AnswerCallback { text }
-                    }
-                    $m::guyu::abi::types::Action::StartTask(req) => Self::StartTask(req.into()),
-                    $m::guyu::abi::types::Action::ConfirmCandidate(ca) => {
-                        Self::ConfirmCandidate {
-                            task_id: ca.task_id,
-                            candidate_id: ca.candidate_id,
-                        }
-                    }
-                    $m::guyu::abi::types::Action::CancelTask(task_id) => {
-                        Self::CancelTask { task_id }
-                    }
-                    $m::guyu::abi::types::Action::Noop => Self::Noop,
+        impl From<$m::guyu::abi::types::PublishedFile> for guyu_core::PublishedFile {
+            fn from(v: $m::guyu::abi::types::PublishedFile) -> Self {
+                Self {
+                    source: v.source,
+                    target: v.target,
+                    size: v.size,
                 }
             }
         }
@@ -415,6 +322,5 @@ define_conversions!(validator);
 define_conversions!(decider);
 define_conversions!(transfer);
 define_conversions!(downloader);
+define_conversions!(publisher);
 define_conversions!(notifier);
-define_conversions!(frontend);
-

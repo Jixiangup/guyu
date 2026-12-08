@@ -31,7 +31,7 @@ interface types {
     meta: string,
   }
 
-  /// 任务请求（frontend → pipeline）
+  /// 任务请求（HTTP API → 宿主引擎）
   record task-request {
     title: string,
     episode: option<u32>,
@@ -53,6 +53,7 @@ interface types {
     transferring,
     downloading,
     organizing,
+    publishing,
     notifying,
     done,
     failed,
@@ -69,26 +70,6 @@ interface types {
     candidates: list<candidate>,
     chosen: option<string>,
     error: option<string>,
-  }
-
-  /// 任务事件（宿主 → frontend）
-  record task-event {
-    task-id: string,
-    stage: task-stage,
-    progress: u8,
-    message: option<string>,
-    candidates: list<candidate>,
-    chosen: option<string>,
-    error: option<string>,
-  }
-
-  /// 聊天消息事件（传输器 → frontend）
-  record message-event {
-    chat-id: string,
-    sender-id: string,
-    text: string,
-    is-callback: bool,
-    callback-data: option<string>,
   }
 
   /// 决策结果（decider 插件 → 宿主）
@@ -129,33 +110,12 @@ interface types {
     size: u64,
   }
 
-  /// 发送消息动作参数
-  record message-action {
-    text: string,
-    parse-mode: option<string>,
-    reply-markup: option<string>,
-  }
-
-  /// 编辑消息动作参数
-  record edit-action {
-    text: string,
-    reply-markup: option<string>,
-  }
-
-  /// 确认候选动作参数
-  record confirm-action {
-    task-id: string,
-    candidate-id: string,
-  }
-
-  /// 界面动作（frontend 插件 → 宿主）
-  variant action {
-    send-message(message-action),
-    edit-message(edit-action),
-    answer-callback(string),
-    start-task(task-request),
-    confirm-candidate(confirm-action),
-    cancel-task(string),
-    noop,
+  /// 待发布文件（宿主 → publisher 插件）
+  record published-file {
+    /// 暂存目录中的相对路径，插件从这里读取要上传的字节
+    source: string,
+    /// 在媒体库根目录下的相对路径，如 tv/凡人修仙传/Season 01/凡人修仙传 S01E202.mp4
+    target: string,
+    size: u64,
   }
 }

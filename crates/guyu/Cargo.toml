@@ -15,10 +15,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
+futures-util.workspace = true
 guyu-core = { path = "../core" }
 guyu-wasm-abi = { path = "../wasm-abi" }
+hex.workspace = true
+hmac.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -31,3 +35,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 wasmtime.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = "0.28"
+tower = { version = "0.5", features = ["util"] }

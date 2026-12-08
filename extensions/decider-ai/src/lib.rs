@@ -110,7 +110,10 @@ impl Guest for Component {
             http::HttpError::Transport(t) => format!("AI 接口请求失败:{t}"),
         })?;
         if !(200..300).contains(&resp.status) {
-            let snippet: String = String::from_utf8_lossy(&resp.body).chars().take(300).collect();
+            let snippet: String = String::from_utf8_lossy(&resp.body)
+                .chars()
+                .take(300)
+                .collect();
             return Err(format!("AI 接口 HTTP {}:{}", resp.status, snippet));
         }
 

@@ -14,3 +14,7 @@
 
 # wit-bindgen 生成的 ABI 绑定（构建产物）
 extensions/*/src/bindings.rs
+
+# 本地点播产物与系统文件
+/media
+.DS_Store

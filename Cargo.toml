@@ -11,8 +11,8 @@ members = [
     "extensions/decider-ai",
     "extensions/transfer-quark",
     "extensions/downloader-openlist",
+    "extensions/publisher-openlist",
     "extensions/notifier-jellyfin",
-    "extensions/frontend-telegram",
 ]
 
 # 扩展是 wasm32-unknown-unknown 组件，宿主机上只编译它们的纯逻辑测试。
@@ -30,8 +30,12 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
+axum = { version = "0.8", features = ["ws", "macros"] }
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "socks"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

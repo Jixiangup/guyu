@@ -11,7 +11,7 @@ updated: 2026.12.07
 
 ```text
 Queued → Searching → Validating → Deciding → Transferring
-       → Downloading → Organizing → Notifying → Done / Failed / Cancelled
+       → Downloading → Organizing → Publishing → Notifying → Done / Failed / Cancelled
 ```
 
 ## 第一步：确认卡在哪
@@ -30,6 +30,7 @@ RUST_LOG=guyu=debug cargo run -p guyu -- on-demand "凡人修仙传" 203
 | `Transferring` | 夸克 Cookie 过期没、中转目录还在不在 |
 | `Downloading` | OpenList Token、挂载路径 `OPENLIST_ROOT`、文件大小是否一致 |
 | `Organizing` | 文件名能不能识别出集号、磁盘空间、目标是否已存在 |
+| `Publishing` | `PUBLISH_OPENLIST_ROOT` 是否对应 OpenList 里可写的 Local 存储、OpenList 令牌权限、目标机器磁盘空间 |
 | `Notifying` | Jellyfin 地址、API Key、`JELLYFIN_MEDIA_ROOT` 路径映射 |
 
 状态存在 `STATE_DIR/guyu.db`，`Failed` 的任务带着最后一次失败原因，可以据此判断要不要重跑、从哪个阶段重跑。
@@ -42,6 +43,13 @@ sqlite3 state/guyu.db \
 ```
 
 `stage` 是当前/最后停留的阶段，`error` 是失败原因。查完就退出，别顺手 `delete`——断点恢复（M3）要用这张表。
+
+`serve` 在跑的时候也可以直接问 HTTP 接口，字段和上面一致（需要 `GUYU_API_TOKEN`）：
+
+```sh
+curl -s -H "Authorization: Bearer $GUYU_API_TOKEN" \
+  "http://127.0.0.1:8080/api/v1/tasks?stage=failed&limit=5"
+```
 
 ## 常见问题
 
@@ -70,9 +78,78 @@ sqlite3 state/guyu.db \
 3. `JELLYFIN_MEDIA_ROOT` 写的是 **Jellyfin 视角**的路径，不是宿主机的路径；
 4. 手动在 Jellyfin 里触发一次「扫描媒体库」，如果手动能扫到，说明是通知环节的问题，不是文件问题。
 
-### Telegram 收不到消息
+### HTTP 接入：请求返回 401
 
-`TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_ADMIN_ID` 都填了吗？服务器上能直连 `api.telegram.org` 吗？不能的话配 `TELEGRAM_PROXY_URL`，`http` / `https` / `socks5` 都支持。另外注意 M2 之前，消息回环本身还没做完。
+缺少 `Authorization` 头、token 不对，都会得到 `unauthorized`。
+
+1. 请求头写成 `Authorization: Bearer <token>`，不是 `Token xxx`，也不能放进 query 参数；
+2. 客户端的 token 和启动 `serve` 时的 `GUYU_API_TOKEN` 完全一致，注意首尾空格和换行；
+3. 修改 `GUYU_API_TOKEN` 后要重启 `serve`，旧进程仍在用旧值；
+4. 经过反向代理时，确认代理确实把 `Authorization` 头转发过来了。
+
+`GET /healthz` 不需要认证，可以用它先确认服务本身是通的：
+
+```sh
+curl -i http://127.0.0.1:8080/healthz
+```
+
+### `serve` 启动就退出
+
+`serve` 会在启动时校验配置，下面几种情况会直接拒绝启动，错误信息里有具体原因：
+
+- 没有配置 `GUYU_API_TOKEN`；
+- `GUYU_WEBHOOK_URL` 和 `GUYU_WEBHOOK_SECRET` 只配了其中一个，二者必须成对；
+- `GUYU_LISTEN_ADDR` 格式不对，或端口已被占用。
+
+`guyu doctor` 会在 `listen addr`、`api token` 两行提示当前配置，先跑它。
+
+### 连不上 WebSocket 或 SSE
+
+按顺序排查：
+
+1. `curl http://<地址>/healthz` 能通吗？不通是网络、监听地址或防火墙问题。默认只监听 `127.0.0.1`，别的机器连不上，需要把 `GUYU_LISTEN_ADDR` 改成对应网卡地址；
+2. 返回 401：同上，WebSocket 也只认 `Authorization: Bearer`；
+3. 返回 400 或 426，`code` 为 `invalid_websocket_handshake`：请求不是合法的 WebSocket 升级，常见于用 `curl` 直接访问，或反向代理没有转发 `Upgrade` / `Connection` 头；
+4. 浏览器里连不上：浏览器的 `WebSocket` 和 `EventSource` 不能设请求头，也没有启用 CORS，需要自建反向代理注入 `Authorization`，见[接入方开发指南](/docs/integration/#9-浏览器与反向代理)；
+5. SSE 连上了但迟迟收不到数据：中间层在缓冲响应，反向代理要关闭缓冲（nginx 的 `proxy_buffering off`）。服务端每 15 秒会发一条心跳注释，持续看到它说明连接是通的。
+
+宿主**不做空闲超时，也不会主动断开**连接。连着但长时间没有数据，是客户端要判断的事：定时发 Ping，连续没有 Pong 就重连。
+
+### 事件重复，或者看不到每一次进度变化
+
+这是预期行为，不是故障：
+
+- 每次（重新）连接，服务端都先补发一轮快照，所以重连后会收到已经处理过的事件，客户端要去重；
+- 同一任务同一阶段内的进度更新最多每 250 毫秒推一次，慢客户端还可能被丢弃最旧的进度事件。阶段变更和终态事件不会丢。
+
+### Webhook 没收到
+
+1. 目标是否真的配置了：`GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET` 成对设置，或者运行时用 `GET /api/v1/webhooks/<webhook_id>` 确认注册存在（不存在返回 404 `webhook_not_found`）；
+2. Webhook 只在**阶段变更和终态**时推送，不推进度更新。任务停在同一阶段里慢慢走，是不会有请求的；
+3. 宿主能不能连到你的接收端：`url` 是宿主发起的请求，要从宿主所在的机器（或容器）可达，容器里的 `127.0.0.1` 不是宿主机；
+4. 接收端是否在合理时间内返回了 2xx。非 2xx 或超时视为失败，宿主按 1 秒、5 秒、30 秒退避重试 3 次，之后放弃，只在日志里记一条 `warn`：
+
+   ```sh
+   RUST_LOG=guyu=warn cargo run -p guyu -- serve
+   ```
+
+5. 接收端验签是否失败并返回了 401。验签要对**请求体原始字节**算 HMAC-SHA256，不能解析后再序列化，方法见[接入方开发指南](/docs/integration/#7-webhook-推送可选)。
+
+### 收到 429
+
+每个 token 固定窗口 60 秒 600 次，批量接口每个元素单独计一次。响应里的 `Retry-After` 是建议等待的秒数；批量里被限流的元素是该条 429，秒数在 `error.details.retry_after`。
+
+调用过密时先看是不是在用轮询：改成订阅 WebSocket 或 SSE 事件，连接建立后推送的事件不再占用请求额度。
+
+### 其它 HTTP 错误
+
+| 现象 | 原因 |
+| --- | --- |
+| 404 `route_not_found` | 路径写错，注意前缀是 `/api/v1` |
+| 405 `method_not_allowed` | 路径对但方法不对，看响应的 `Allow` 头 |
+| 413 `payload_too_large` | 请求体超过 1 MiB |
+| 409 `candidate_already_chosen` | 候选已被别的客户端选走，先到先得 |
+| 409 `task_not_deciding` | 任务不在 `deciding` 阶段，不能确认候选 |
 
 ### 找不到 `ANIME_TITLES` 对应的目录
 

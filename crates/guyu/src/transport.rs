@@ -1,160 +1,200 @@
-//! 聊天传输适配器与 serve 模式。
+//! serve 模式：事件总线 + 任务 worker + HTTP 服务。
+//!
+//! 宿主只提供 HTTP API 与事件出口，没有任何聊天平台的代码；Telegram bot、社区前端
+//! 都是通过这些接口接入的外部进程。
 
-pub mod telegram;
+use std::{sync::Arc, time::Duration};
 
-use std::sync::Arc;
+use anyhow::{Context, Result};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use tracing::{debug, info, warn};
 
-use anyhow::Result;
-use tokio::sync::mpsc;
-use tracing::{info, warn};
+use guyu_core::TaskStage;
 
-use guyu_core::{Action, ExtensionKind, TaskEvent, TaskStage};
+use crate::{
+    config::Config,
+    engine::Engine,
+    events::{BusOptions, EventBus},
+    http::{AppState, router},
+    state::TaskError,
+    webhook::{WebhookOptions, WebhookTarget, spawn_dispatcher},
+};
 
-use crate::config::Config;
-use crate::engine::Engine;
-use crate::extension::ExtensionRegistry;
-use crate::state::State;
-
-/// serve：引擎 worker 队列 + Telegram 传输器
-pub async fn serve(
-    config: Config,
-    state: Arc<State>,
-    registry: Arc<ExtensionRegistry>,
-    engine: Arc<Engine>,
-) -> Result<()> {
-    // 任务执行队列（EngineHandle.wake → 这里）
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    engine.handle.set_wake(Arc::new(move |id| {
-        let _ = tx.send(id.to_string());
-    }));
-    {
-        let engine = engine.clone();
-        tokio::spawn(async move {
-            while let Some(id) = rx.recv().await {
-                let engine = engine.clone();
-                let run = {
-                    let engine = engine.clone();
-                    let id = id.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = engine.run_task(&id) {
-                            warn!("任务 {id} 执行失败:{e:#}");
-                            let _ = engine.mark_failed(&id, &e.to_string());
-                        }
-                    })
-                    .await
-                };
-                if run.is_err() {
-                    warn!("任务 {id} 线程异常");
-                    continue;
-                }
-                // 决策等待用户 → 安排超时兜底(fallback decider)
-                if let Ok(Some(rec)) = engine.state.get_task(&id)
-                    && rec.stage == TaskStage::Deciding
-                    && rec.chosen.is_none()
-                {
-                    let timeout = engine.decision_timeout(&rec);
-                    let engine2 = engine.clone();
-                    let id2 = id.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(timeout)).await;
-                        let Ok(Some(rec)) = engine2.state.get_task(&id2) else {
-                            return;
-                        };
-                        if rec.stage != TaskStage::Deciding || rec.chosen.is_some() {
-                            return;
-                        }
-                        let advance = match engine2.decide_fallback(&id2) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                warn!("任务 {id2} 兜底决策失败:{e:#}");
-                                let _ = engine2.mark_failed(&id2, &e.to_string());
-                                false
-                            }
-                        };
-                        if advance {
-                            let engine3 = engine2.clone();
-                            tokio::task::spawn_blocking(move || {
-                                if let Err(e) = engine3.run_task(&id2) {
-                                    warn!("任务 {id2} 兜底续跑失败:{e:#}");
-                                    let _ = engine3.mark_failed(&id2, &e.to_string());
-                                }
-                            });
-                        }
-                    });
-                }
-            }
-        });
+/// serve：构建事件总线 → 启动 worker → 启动 HTTP 服务，直到收到 Ctrl-C / SIGTERM。
+///
+/// # Errors
+///
+/// 缺少 `GUYU_API_TOKEN`、webhook 配置不完整、监听地址被占用时在启动阶段返回错误，不会带着半个配置运行。
+pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
+    let api_token = config.require_api_token()?.to_string();
+    if api_token.len() < 16 {
+        warn!("GUYU_API_TOKEN 少于 16 个字符，容易被猜中，建议换成随机长串");
     }
+    let global_webhook = config.webhook_target()?.map(|(url, secret)| WebhookTarget {
+        url: url.to_string(),
+        secret: secret.to_string(),
+    });
 
-    // Telegram 传输器（无 token 时不启动）
-    let tg = match &config.telegram_bot_token {
-        Some(_) => Some(telegram::Telegram::new(&config, state.clone())?),
-        None => None,
-    };
+    let bus = Arc::new(EventBus::new(engine.state.clone(), BusOptions::default()));
+    engine.set_event_sink({
+        let bus = bus.clone();
+        Arc::new(move |event| bus.publish(event))
+    });
 
-    // 事件分发：run_task 各阶段事件 → 所有 frontend 扩展 → 界面动作。
-    // 事件 sink 在 worker 的 spawn_blocking 线程内同步调用（扩展 ABI 是阻塞调用）。
-    {
-        let state_for_sink = state.clone();
-        let registry = registry.clone();
-        let tg = tg.clone();
-        engine.set_event_sink(Arc::new(move |ev: TaskEvent| {
-            let Some(chat_id) =
-                state_for_sink.kv_get(&format!("host/task/{}/chat", ev.task_id))
-            else {
-                return;
-            };
-            for extension in registry.by_kind(ExtensionKind::Frontend) {
-                let actions = match extension.call_handle_task_event(ev.clone()) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        warn!("frontend 扩展处理任务事件失败:{e:#}");
-                        continue;
-                    }
-                };
-                if let Some(tg) = &tg {
-                    tg.execute_actions(chat_id.clone(), actions);
-                }
+    spawn_worker(engine.clone());
+    spawn_dispatcher(
+        &bus,
+        engine.state.clone(),
+        global_webhook,
+        WebhookOptions::default(),
+    )?;
+
+    let listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| {
+            format!(
+                "无法监听 {}（GUYU_LISTEN_ADDR 被占用或无权限？）",
+                config.listen_addr
+            )
+        })?;
+    info!("HTTP 服务监听 http://{}", config.listen_addr);
+
+    let app = router(AppState::new(engine, bus.clone(), api_token));
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            info!("收到关停信号，正在断开事件连接并退出");
+            bus.close();
+        })
+        .await
+        .context("HTTP 服务异常退出")
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // 容器里 `docker stop` 发的是 SIGTERM，只接 Ctrl-C 会等到被强杀。
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
             }
-        }));
-    }
-
-    match tg {
-        Some(tg) => {
-            info!("Telegram 长轮询启动");
-            tg.run(engine, registry).await
         }
-        None => {
-            warn!("未配置 TELEGRAM_BOT_TOKEN，跳过 Telegram 传输器（本地 CLI 模式）");
-            tokio::signal::ctrl_c().await?;
-            Ok(())
+        Err(error) => {
+            warn!("无法监听 SIGTERM：{error}，仅响应 Ctrl-C");
+            wait_for_ctrl_c().await;
         }
     }
 }
 
-/// 执行管道类动作（StartTask/ConfirmCandidate/CancelTask）
-pub fn execute_pipeline_actions(engine: &Engine, chat_id: &str, actions: Vec<Action>) {
-    for action in actions {
-        match action {
-            Action::StartTask(req) => {
-                if let Err(e) = engine.handle.start_task_with_chat(req, chat_id) {
-                    warn!("启动任务失败:{e:#}");
-                }
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    wait_for_ctrl_c().await;
+}
+
+async fn wait_for_ctrl_c() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        warn!("无法监听 Ctrl-C：{error}，服务将无法被信号优雅关停");
+        std::future::pending::<()>().await;
+    }
+}
+
+/// 启动任务 worker：`EngineHandle::wake` 送来的任务 id 在这里串行执行。
+/// 扩展调用是阻塞的 WASM 调用，所以放进 `spawn_blocking`。
+pub fn spawn_worker(engine: Arc<Engine>) -> JoinHandle<()> {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<String>();
+    engine.handle.set_wake(Arc::new(move |id| {
+        if sender.send(id.to_string()).is_err() {
+            warn!("worker 已退出，任务 {id} 不会被执行");
+        }
+    }));
+
+    tokio::spawn(async move {
+        while let Some(id) = receiver.recv().await {
+            let run = {
+                let engine = engine.clone();
+                let id = id.clone();
+                tokio::task::spawn_blocking(move || run_and_report(&engine, &id)).await
+            };
+            if let Err(error) = run {
+                warn!("任务 {id} 的执行线程异常退出：{error}");
+                continue;
             }
-            Action::ConfirmCandidate {
-                task_id,
-                candidate_id,
-            } => {
-                if let Err(e) = engine.handle.confirm_candidate(&task_id, &candidate_id) {
-                    warn!("确认候选失败:{e:#}");
-                }
+            schedule_decision_fallback(&engine, &id);
+        }
+    })
+}
+
+/// 执行任务；出错时把任务落成 failed，但已被用户取消或删除的任务不再覆盖状态。
+fn run_and_report(engine: &Engine, id: &str) {
+    let Err(error) = engine.run_task(id) else {
+        return;
+    };
+    if matches!(
+        error.downcast_ref::<TaskError>(),
+        Some(TaskError::Finished | TaskError::NotFound)
+    ) {
+        info!("任务 {id} 已被取消或删除，停止执行");
+        return;
+    }
+
+    warn!("任务 {id} 执行失败:{error:#}");
+    // 管线内部已经 mark_failed 过的任务不要再发一遍终态事件。
+    match engine.state.get_task(id) {
+        Ok(Some(record)) if record.stage.is_terminal() => {}
+        _ => {
+            if let Err(mark_error) = engine.mark_failed(id, &error.to_string()) {
+                debug!("任务 {id} 无法标记为失败:{mark_error:#}");
             }
-            Action::CancelTask { task_id } => {
-                if let Err(e) = engine.handle.cancel_task(&task_id) {
-                    warn!("取消任务失败:{e:#}");
-                }
-            }
-            _ => {}
         }
     }
+}
+
+/// 任务停在 deciding 且还没有人选时，按 `decision_timeout` 安排兜底。
+/// 到期时若 HTTP 确认或取消已经发生，`decide_fallback` 会让位。
+fn schedule_decision_fallback(engine: &Arc<Engine>, id: &str) {
+    let record = match engine.state.get_task(id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return,
+        Err(error) => {
+            warn!("任务 {id} 读取失败，无法安排决策兜底:{error:#}");
+            return;
+        }
+    };
+    if record.stage != TaskStage::Deciding || record.chosen.is_some() {
+        return;
+    }
+
+    let timeout = Duration::from_secs(engine.decision_timeout(&record));
+    let engine = engine.clone();
+    let id = id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+
+        let advance = {
+            let engine = engine.clone();
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || match engine.decide_fallback(&id) {
+                Ok(advance) => advance,
+                Err(error) => {
+                    warn!("任务 {id} 兜底决策失败:{error:#}");
+                    if let Err(mark_error) = engine.mark_failed(&id, &error.to_string()) {
+                        debug!("任务 {id} 无法标记为失败:{mark_error:#}");
+                    }
+                    false
+                }
+            })
+            .await
+        };
+        match advance {
+            Ok(true) => {
+                info!("任务 {id} 决策超时，已由兜底策略选定候选");
+                engine.handle.wake(&id);
+            }
+            Ok(false) => {}
+            Err(error) => warn!("任务 {id} 兜底决策线程异常退出：{error}"),
+        }
+    });
 }

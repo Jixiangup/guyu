@@ -1,10 +1,10 @@
 //! notifier-jellyfin:触发 Jellyfin 库扫描并验证目标文件已入库。
 //!
 //! 流程(对齐旧实现):
-//! 1. notify_scan:POST {JELLYFIN_URL}/Library/Refresh(X-Emby-Token 认证),
+//! 1. notify_scan:POST {JELLYFIN_URL}/Library/Refresh(Authorization: MediaBrowser Token 认证;Jellyfin 12 起不再接受 X-Emby-Token 头),
 //!    媒体根非空时带 Path 查询参数定位到库目录;
-//! 2. verify_indexed:GET /Items(SearchTerm=文件名 + Path 精确匹配,
-//!    并以按路径查询兜底),验证目标路径已出现在 Jellyfin 条目 Path 中。
+//! 2. verify_indexed:GET /Items(取最近入库的条目),按「媒体根 + 相对路径」比对 Path,
+//!    验证目标文件已出现在 Jellyfin 条目里。扫描是异步的，调用方负责重试等待。
 
 wit_bindgen::generate!({ path: "../../wit", world: "notifier-extension" });
 
@@ -73,12 +73,19 @@ struct Item {
     path: Option<String>,
 }
 
+fn auth_header(key: &str) -> (String, String) {
+    (
+        "Authorization".to_string(),
+        format!("MediaBrowser Token=\"{key}\""),
+    )
+}
+
 /// GET 查询并返回所有条目的 Path 列表。
 fn get_items(url: &str, key: &str) -> Result<Vec<String>, String> {
     let resp = http::fetch(&http::HttpRequest {
         method: "GET".to_string(),
         url: url.to_string(),
-        headers: vec![("X-Emby-Token".to_string(), key.to_string())],
+        headers: vec![auth_header(key)],
         body: None,
         timeout_ms: Some(30_000),
     })
@@ -88,7 +95,31 @@ fn get_items(url: &str, key: &str) -> Result<Vec<String>, String> {
     }
     let items: Items = serde_json::from_slice(&resp.body)
         .map_err(|_| "Jellyfin 返回的媒体清单格式无效".to_string())?;
-    Ok(items.items.into_iter().filter_map(|item| item.path).collect())
+    Ok(items
+        .items
+        .into_iter()
+        .filter_map(|item| item.path)
+        .collect())
+}
+
+/// `relative` 是文件在媒体库内的相对路径（如 `tv/剧名/Season 01/剧名 S01E01.mp4`）。
+///
+/// 配置了 `JELLYFIN_MEDIA_ROOT` 时要求 Jellyfin 里的路径恰好是 `{根}/{相对路径}`；
+/// 没配置时无从得知 Jellyfin 的根，退而比对「以 `/{相对路径}` 结尾」。
+pub fn is_indexed(media_root: &str, relative: &str, indexed: &[String]) -> bool {
+    let relative = relative.trim_matches('/');
+    if relative.is_empty() {
+        return false;
+    }
+    let media_root = media_root.trim_end_matches('/');
+    indexed.iter().any(|path| {
+        let path = path.trim_end_matches('/');
+        if media_root.is_empty() {
+            path == relative || path.ends_with(&format!("/{relative}"))
+        } else {
+            path == format!("{media_root}/{relative}")
+        }
+    })
 }
 
 impl Guest for Component {
@@ -104,14 +135,18 @@ impl Guest for Component {
         let mut url = format!("{}/Library/Refresh", base.trim_end_matches('/'));
         // Path 可选:媒体根非空时定位到库目录;本地开发媒体根为空则触发全库扫描。
         if !media_root.is_empty() && !lib.is_empty() {
-            let _ = write!(url, "?Path={}", percent_encode(&format!("{media_root}/{lib}")));
+            let _ = write!(
+                url,
+                "?Path={}",
+                percent_encode(&format!("{media_root}/{lib}"))
+            );
         } else {
             log::info("JELLYFIN_MEDIA_ROOT 未配置,触发 Jellyfin 全库扫描");
         }
         let resp = http::fetch(&http::HttpRequest {
             method: "POST".to_string(),
             url,
-            headers: vec![("X-Emby-Token".to_string(), key)],
+            headers: vec![auth_header(&key)],
             body: None,
             timeout_ms: Some(30_000),
         })
@@ -132,28 +167,16 @@ impl Guest for Component {
             .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
         let key = env_value(&cfg, "JELLYFIN_API_KEY")
             .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
-        // path 为 Jellyfin 容器视角完整路径(宿主已拼好前缀);
-        // JELLYFIN_MEDIA_ROOT 为空(本地开发)时同样按 path 原样查询。
-        let target = path.trim_end_matches('/');
-        let name = path.rsplit('/').next().unwrap_or_default().to_string();
-        // 1) 按 legacy jellyfin.rs 的 indexed():SearchTerm=文件名 + Path 精确匹配。
-        let search = format!(
-            "{}/Items?SearchTerm={}&Recursive=true&Fields=Path&IncludeItemTypes=Episode,Movie",
+        let media_root = env_value(&cfg, "JELLYFIN_MEDIA_ROOT").unwrap_or_default();
+
+        // 条目名在拿到元数据后会变成剧集标题，不再等于文件名，所以不能按文件名搜索；
+        // 改为取最近入库的条目，用路径比对。
+        let recent = format!(
+            "{}/Items?Recursive=true&Fields=Path&IncludeItemTypes=Episode,Movie&SortBy=DateCreated&SortOrder=Descending&Limit=200",
             base.trim_end_matches('/'),
-            percent_encode(&name)
         );
-        let indexed = get_items(&search, &key)?;
-        if indexed.iter().any(|p| p.trim_end_matches('/') == target) {
-            return Ok(true);
-        }
-        // 2) 兜底:按媒体路径直接查询。
-        let by_path = format!(
-            "{}/Items?Path={}&Recursive=true&Fields=Path",
-            base.trim_end_matches('/'),
-            percent_encode(&path)
-        );
-        let indexed = get_items(&by_path, &key)?;
-        Ok(indexed.iter().any(|p| p.trim_end_matches('/') == target))
+        let indexed = get_items(&recent, &key)?;
+        Ok(is_indexed(&media_root, &path, &indexed))
     }
 }
 
