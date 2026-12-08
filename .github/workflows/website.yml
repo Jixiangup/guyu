@@ -1,0 +1,74 @@
+name: 网站：CI + GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  pull_request:
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  # configure-pages 的 enablement 需要在仓库上启用 Pages
+  administration: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 检查并构建
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: 安装依赖
+        working-directory: website
+        run: bun install --frozen-lockfile
+
+      - name: 类型检查
+        working-directory: website
+        run: bun run check
+
+      - name: 构建
+        working-directory: website
+        run: bun run build
+
+      - name: 上传 Pages 产物
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/dist
+
+  deploy:
+    name: 部署到 GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 启用 Pages 并绑定自定义域名
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+          cname: guyu.liujixiang.me
+
+      - name: 部署
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -12,6 +12,24 @@ bun run build    # 静态构建到 dist/，并生成 Pagefind 搜索索引
 bun run preview  # 预览构建产物
 ```
 
+## 部署
+
+静态站部署到 GitHub Pages，域名 <https://guyu.liujixiang.me/>。
+
+- CI/CD：[`.github/workflows/website.yml`](../.github/workflows/website.yml)。
+  推送到 `main`（改动涉及 `website/`）时自动检查、构建并部署；PR 只跑 `check` 和构建，不部署。
+- 域名绑定：workflow 通过 Pages API 自动启用 Pages 并绑定 `guyu.liujixiang.me`，
+  HTTPS 证书由 GitHub 自动签发（DNS 生效后）。
+
+唯一需要手动做的一次性配置：在 `liujixiang.me` 的 DNS 服务商处加一条 CNAME——
+
+```text
+guyu  CNAME  Jixiangup.github.io
+```
+
+DNS 生效前，站点暂用默认地址 `https://jixiangup.github.io/guyu/` 访问；
+生效后（`nslookup guyu.liujixiang.me` 出现 185.199.108.153 等 Pages 地址）即切换到自定义域名。
+
 ## 结构
 
 ```text
