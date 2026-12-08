@@ -16,8 +16,6 @@ permissions:
   contents: read
   pages: write
   id-token: write
-  # configure-pages 的 enablement 需要在仓库上启用 Pages
-  administration: write
 
 concurrency:
   group: pages
@@ -63,10 +61,11 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: 启用 Pages 并绑定自定义域名
+      # 前提：仓库 Settings → Pages 里 Source 选 "GitHub Actions"（一次性手动操作）。
+      # GITHUB_TOKEN 无法授予 administration 权限，所以启用 Pages 这一步不能自动化。
+      - name: 绑定自定义域名
         uses: actions/configure-pages@v5
         with:
-          enablement: true
           cname: guyu.liujixiang.me
 
       - name: 部署

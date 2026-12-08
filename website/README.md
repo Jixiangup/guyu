@@ -18,10 +18,14 @@ bun run preview  # 预览构建产物
 
 - CI/CD：[`.github/workflows/website.yml`](../.github/workflows/website.yml)。
   推送到 `main`（改动涉及 `website/`）时自动检查、构建并部署；PR 只跑 `check` 和构建，不部署。
-- 域名绑定：workflow 通过 Pages API 自动启用 Pages 并绑定 `guyu.liujixiang.me`，
+- 域名绑定：workflow 每次部署时通过 Pages API 绑定 `guyu.liujixiang.me`，
   HTTPS 证书由 GitHub 自动签发（DNS 生效后）。
 
-唯一需要手动做的一次性配置：在 `liujixiang.me` 的 DNS 服务商处加一条 CNAME——
+需要手动做的一次性配置只有两件：
+
+1. 仓库 Settings → Pages → Build and deployment 的 Source 选 **GitHub Actions** 并保存
+   （GITHUB_TOKEN 无法授予 `administration` 权限，启用 Pages 这一步无法自动化）。
+2. 在 `liujixiang.me` 的 DNS 服务商处加一条 CNAME——
 
 ```text
 guyu  CNAME  Jixiangup.github.io
