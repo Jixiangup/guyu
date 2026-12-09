@@ -3,7 +3,7 @@
 mod support;
 
 use axum::http::{Method, StatusCode};
-use guyu_core::TaskStage;
+use guyu_core::ScheduleStatus;
 use guyu_host::{Config, events::BusOptions};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -126,8 +126,12 @@ async fn create_task_returns_201_with_location() {
     let body = reply.json();
     let id = body["id"].as_str().expect("id 是字符串");
     assert_eq!(reply.header("location"), format!("/api/v1/tasks/{id}"));
-    assert_eq!(body["stage"], "queued");
+    assert_eq!(body["status"], "queued");
     assert_eq!(body["episode"], 10);
+    assert_eq!(body["episodes"], json!([10]));
+    assert_eq!(body["status"], "queued");
+    assert_eq!(body["items"][0]["episode"], 10);
+    assert_eq!(body["items"][0]["status"], "pending");
     assert_eq!(body["kind"], "anime");
     assert!(body["created_at"].is_i64());
     assert!(
@@ -335,7 +339,7 @@ async fn get_unknown_task_is_404() {
 #[tokio::test]
 async fn delete_is_idempotent_and_soft() {
     let h = harness();
-    let id = seed_task(&h, "待删除", TaskStage::Queued);
+    let id = seed_task(&h, "待删除", ScheduleStatus::Queued);
     let uri = format!("/api/v1/tasks/{id}");
 
     let first = delete(&h.app, &uri).await;
@@ -361,7 +365,7 @@ async fn delete_is_idempotent_and_soft() {
 #[tokio::test]
 async fn deleting_a_running_task_cancels_it_first() {
     let h = harness();
-    let id = seed_task(&h, "进行中", TaskStage::Transferring);
+    let id = seed_task(&h, "进行中", ScheduleStatus::Running);
     let subscription = h
         .bus
         .subscribe(guyu_host::events::EventFilter::default())
@@ -379,7 +383,7 @@ async fn deleting_a_running_task_cancels_it_first() {
         .await
         .expect("应收到取消事件")
         .expect("总线未关闭");
-    assert_eq!(event.stage, TaskStage::Cancelled);
+    assert_eq!(event.status, guyu_core::RunStatus::Cancelled);
 }
 
 // ---------- 列表 ----------
@@ -388,7 +392,7 @@ async fn deleting_a_running_task_cancels_it_first() {
 async fn list_paginates_with_cursor_echo() {
     let h = harness();
     for index in 0..5 {
-        seed_task(&h, &format!("任务{index}"), TaskStage::Queued);
+        seed_task(&h, &format!("任务{index}"), ScheduleStatus::Queued);
     }
 
     let page1 = get(&h.app, "/api/v1/tasks?limit=2&sort=created_at")
@@ -434,9 +438,9 @@ async fn list_paginates_with_cursor_echo() {
 #[tokio::test]
 async fn list_defaults_sort_limit_and_filters() {
     let h = harness();
-    seed_task(&h, "凡人修仙传", TaskStage::Queued);
-    seed_task(&h, "三体", TaskStage::Done);
-    seed_task(&h, "100% 纯_真", TaskStage::Done);
+    seed_task(&h, "凡人修仙传", ScheduleStatus::Queued);
+    seed_task(&h, "三体", ScheduleStatus::Done);
+    seed_task(&h, "100% 纯_真", ScheduleStatus::Done);
 
     let all = get(&h.app, "/api/v1/tasks").await.json();
     assert_eq!(all["limit"], 20);
@@ -445,10 +449,15 @@ async fn list_defaults_sort_limit_and_filters() {
     let capped = get(&h.app, "/api/v1/tasks?limit=1000").await.json();
     assert_eq!(capped["limit"], 100, "超限压到上限并回显");
 
-    let by_stage = get(&h.app, "/api/v1/tasks?stage=done").await.json();
-    assert_eq!(by_stage["items"].as_array().map(Vec::len), Some(2));
+    let rejected = get(&h.app, "/api/v1/tasks?stage=done").await;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.error_code(), "invalid_field");
 
-    let empty_filter = get(&h.app, "/api/v1/tasks?stage=&title=").await.json();
+    let by_status = get(&h.app, "/api/v1/tasks?status=done").await.json();
+    assert_eq!(by_status["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(by_status["items"][0]["status"], "done");
+
+    let empty_filter = get(&h.app, "/api/v1/tasks?status=&title=").await.json();
     assert_eq!(
         empty_filter["items"].as_array().map(Vec::len),
         Some(3),
@@ -474,12 +483,99 @@ async fn list_defaults_sort_limit_and_filters() {
 }
 
 #[tokio::test]
+async fn extension_settings_require_a_loaded_declaration() {
+    let h = harness();
+
+    for (path, value) in [
+        ("config", json!({"host": "203.0.113.10"})),
+        (
+            "grants",
+            json!({"http.fetch": {"granted": true, "hosts": ["example.test"]}}),
+        ),
+    ] {
+        let uri = format!("/api/v1/extensions/publisher-sftp/{path}");
+        let unauthenticated = send(&h.app, request(Method::PUT, &uri, None, Some(&value))).await;
+        assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+
+        let response = send(
+            &h.app,
+            request(Method::PUT, &uri, Some(TOKEN), Some(&value)),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND);
+        assert_eq!(response.error_code(), "extension_not_found");
+    }
+
+    assert!(
+        h.engine
+            .state
+            .extension_settings("publisher-sftp")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        h.engine
+            .state
+            .grants_for("publisher-sftp")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn saving_a_profile_requires_installed_compatible_extensions() {
+    let h = harness();
+    let unauth = send(&h.app, request(Method::GET, "/api/v1/profile", None, None)).await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let current = get(&h.app, "/api/v1/profile").await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert_eq!(current.json()["name"], "默认");
+
+    let replaced = send(
+        &h.app,
+        request(
+            Method::PUT,
+            "/api/v1/profile",
+            Some(TOKEN),
+            Some(&json!({
+                "name": "同机",
+                "steps": ["search-pansou", "downloader-openlist"]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(replaced.error_code(), "invalid_profile");
+
+    let again = get(&h.app, "/api/v1/profile").await.json();
+    assert_eq!(again, current.json());
+
+    let invalid = send(
+        &h.app,
+        request(
+            Method::PUT,
+            "/api/v1/profile",
+            Some(TOKEN),
+            Some(&json!({"name": "空", "steps": []})),
+        ),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.error_code(), "invalid_field");
+}
+
+#[tokio::test]
 async fn list_rejects_bad_stage_limit_and_cursor() {
     let h = harness();
 
     let stage = get(&h.app, "/api/v1/tasks?stage=sleeping").await;
     assert_eq!(stage.status, StatusCode::BAD_REQUEST);
     assert_eq!(stage.error_code(), "invalid_field");
+
+    let status = get(&h.app, "/api/v1/tasks?status=sleeping").await;
+    assert_eq!(status.status, StatusCode::BAD_REQUEST);
+    assert_eq!(status.error_code(), "invalid_field");
 
     assert_eq!(
         get(&h.app, "/api/v1/tasks?limit=abc").await.status,
@@ -496,12 +592,12 @@ async fn list_rejects_bad_stage_limit_and_cursor() {
 #[tokio::test]
 async fn retry_only_allowed_for_failed() {
     let h = harness();
-    let queued = seed_task(&h, "排队中", TaskStage::Queued);
+    let queued = seed_task(&h, "排队中", ScheduleStatus::Queued);
     let reply = post(&h.app, &format!("/api/v1/tasks/{queued}/retry"), None).await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert_eq!(reply.error_code(), "task_not_failed");
 
-    let failed = seed_task(&h, "失败了", TaskStage::Queued);
+    let failed = seed_task(&h, "失败了", ScheduleStatus::Queued);
     h.engine
         .state
         .mark_failed(&failed, "网络错误")
@@ -513,7 +609,7 @@ async fn retry_only_allowed_for_failed() {
         format!("/api/v1/tasks/{failed}")
     );
     let body = retried.json();
-    assert_eq!(body["stage"], "queued");
+    assert_eq!(body["status"], "queued");
     assert!(body.get("error").is_none());
 
     assert_eq!(
@@ -523,19 +619,50 @@ async fn retry_only_allowed_for_failed() {
 }
 
 #[tokio::test]
+async fn retry_partial_requeues_only_failed_episodes() {
+    let h = harness();
+    let mut request = support::task_request("示例剧集");
+    request.episode = None;
+    request.episodes = vec![1, 2];
+    let state = &h.engine.state;
+    let id = state.create_task(&request).expect("创建多集任务");
+    state
+        .set_episode_result(&id, 2, true, Some("分享缺集"))
+        .expect("记录失败集");
+    state
+        .update_task(&id, ScheduleStatus::Done, 100, None, None, None, None)
+        .expect("结束任务");
+    let uri = format!("/api/v1/tasks/{id}");
+    let before = get(&h.app, &uri).await.json();
+    assert_eq!(before["status"], "partial");
+    assert_eq!(before["items"][1]["error"], "分享缺集");
+
+    let reply = post(&h.app, &format!("{uri}/retry"), None).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        reply.json()["items"],
+        json!([
+            {"episode": 1, "status": "done"},
+            {"episode": 2, "status": "pending"}
+        ])
+    );
+    assert_eq!(reply.json()["episodes"], json!([1, 2]));
+}
+
+#[tokio::test]
 async fn cancel_is_idempotent_and_rejects_finished() {
     let h = harness();
-    let id = seed_task(&h, "取消我", TaskStage::Searching);
+    let id = seed_task(&h, "取消我", ScheduleStatus::Running);
     let uri = format!("/api/v1/tasks/{id}/cancel");
 
     let first = post(&h.app, &uri, None).await;
     assert_eq!(first.status, StatusCode::OK);
-    assert_eq!(first.json()["stage"], "cancelled");
+    assert_eq!(first.json()["status"], "cancelled");
 
     let again = post(&h.app, &uri, None).await;
     assert_eq!(again.status, StatusCode::OK, "重复取消不报错");
 
-    let done = seed_task(&h, "已完成", TaskStage::Done);
+    let done = seed_task(&h, "已完成", ScheduleStatus::Done);
     let reply = post(&h.app, &format!("/api/v1/tasks/{done}/cancel"), None).await;
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert_eq!(reply.error_code(), "task_finished");
@@ -602,7 +729,7 @@ async fn confirm_candidate_follows_state_rules() {
 #[tokio::test]
 async fn confirm_outside_deciding_is_conflict() {
     let h = harness();
-    let id = seed_task(&h, "还没到决策", TaskStage::Searching);
+    let id = seed_task(&h, "还没到决策", ScheduleStatus::Running);
     let reply = post(
         &h.app,
         &format!("/api/v1/tasks/{id}/candidates/a/confirm"),
@@ -710,9 +837,9 @@ async fn batch_rejects_whole_request_when_unprocessable() {
 #[tokio::test]
 async fn batch_update_edits_only_idle_tasks() {
     let h = harness();
-    let queued = seed_task(&h, "旧名", TaskStage::Queued);
-    let running = seed_task(&h, "跑着", TaskStage::Transferring);
-    let done = seed_task(&h, "完事", TaskStage::Done);
+    let queued = seed_task(&h, "旧名", ScheduleStatus::Queued);
+    let running = seed_task(&h, "跑着", ScheduleStatus::Running);
+    let done = seed_task(&h, "完事", ScheduleStatus::Done);
 
     let reply = post(
         &h.app,
@@ -750,7 +877,7 @@ async fn batch_update_edits_only_idle_tasks() {
 #[tokio::test]
 async fn batch_update_validates_request_shape() {
     let h = harness();
-    let id = seed_task(&h, "x", TaskStage::Queued);
+    let id = seed_task(&h, "x", ScheduleStatus::Queued);
     let url = "/api/v1/tasks/batch-update";
 
     let stage = post(
@@ -787,7 +914,7 @@ async fn batch_update_validates_request_shape() {
 #[tokio::test]
 async fn batch_delete_skips_missing_ids() {
     let h = harness();
-    let a = seed_task(&h, "a", TaskStage::Queued);
+    let a = seed_task(&h, "a", ScheduleStatus::Queued);
 
     let reply = post(
         &h.app,
@@ -1008,6 +1135,8 @@ async fn events_endpoints_validate_stage_filter() {
     for uri in [
         "/api/v1/events?stage=nope",
         "/api/v1/events/stream?stage=nope",
+        "/api/v1/events?status=nope",
+        "/api/v1/events/stream?status=nope",
     ] {
         let reply = get(&h.app, uri).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{uri}");

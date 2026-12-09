@@ -8,7 +8,7 @@ use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use guyu_core::{Candidate, MediaKind, TaskRequest, TaskStage};
+use guyu_core::{Candidate, MediaKind, ScheduleStatus, TaskRequest};
 use guyu_host::{
     Config, Engine, ExtensionRegistry, State,
     events::{BusOptions, EventBus},
@@ -36,15 +36,13 @@ pub fn harness_with(options: BusOptions, rate_limit: Option<(u32, Duration)>) ->
 }
 
 pub fn harness_from_config(
-    mut config: Config,
+    config: Config,
     options: BusOptions,
     rate_limit: Option<(u32, Duration)>,
 ) -> Harness {
-    // 鉴权从引擎的生效配置读 Key：测试装配统一注入 TOKEN，让 Bearer 断言继续成立。
-    config.api_key = Some(TOKEN.to_string());
-    config
-        .envs
-        .insert("GUYU_API_KEY".to_string(), TOKEN.to_string());
+    let mut envs = config.envs;
+    envs.insert("GUYU_API_KEY".to_string(), TOKEN.to_string());
+    let config = Config::from_envs(envs).expect("测试配置应有效");
     let state = Arc::new(State::open_in_memory().expect("内存状态库应能打开"));
     let engine = Arc::new(Engine::new(
         config,
@@ -149,6 +147,7 @@ pub fn task_request(title: &str) -> TaskRequest {
     TaskRequest {
         title: title.into(),
         episode: None,
+        episodes: Vec::new(),
         kind: MediaKind::Anime,
         decision_strategy: None,
         share_url: None,
@@ -170,31 +169,31 @@ pub fn candidate(id: &str) -> Candidate {
 }
 
 /// 直接建一个任务并推到指定阶段，绕过需要真实扩展的管线。
-pub fn seed_task(harness: &Harness, title: &str, stage: TaskStage) -> String {
+pub fn seed_task(harness: &Harness, title: &str, schedule: ScheduleStatus) -> String {
     let id = harness
         .engine
         .state
         .create_task(&task_request(title))
         .expect("建任务应成功");
-    if stage != TaskStage::Queued {
+    if schedule != ScheduleStatus::Queued {
         harness
             .engine
             .state
-            .update_task(&id, stage, 30, None, None, None, None)
+            .update_task(&id, schedule, 30, None, None, None, None)
             .expect("推进阶段应成功");
     }
     id
 }
 
 pub fn seed_deciding(harness: &Harness, title: &str, candidate_ids: &[&str]) -> String {
-    let id = seed_task(harness, title, TaskStage::Queued);
+    let id = seed_task(harness, title, ScheduleStatus::Queued);
     let candidates: Vec<Candidate> = candidate_ids.iter().map(|id| candidate(id)).collect();
     harness
         .engine
         .state
         .update_task(
             &id,
-            TaskStage::Deciding,
+            ScheduleStatus::Running,
             30,
             Some("决策"),
             Some(&candidates),
@@ -202,5 +201,10 @@ pub fn seed_deciding(harness: &Harness, title: &str, candidate_ids: &[&str]) -> 
             None,
         )
         .expect("进入 deciding 应成功");
+    harness
+        .engine
+        .state
+        .mark_parked(&id, "等待用户选择候选")
+        .expect("记下等待选择");
     id
 }

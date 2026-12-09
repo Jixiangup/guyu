@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Result;
-use guyu_core::TaskStage;
+use guyu_core::RunStatus;
 use jingzhe::{
     ApiClient, CallbackData, EditMessageText, Error as TelegramError, InlineButton, InlineKeyboard,
     SendMessage,
@@ -52,7 +52,7 @@ pub struct CallbackTarget {
 /// 任务最近一次展示给用户的状态，任何一项变化都会触发一次消息更新。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
-    stage: TaskStage,
+    status: RunStatus,
     progress: u8,
     message: Option<String>,
     error: Option<String>,
@@ -139,13 +139,13 @@ impl Tracker {
             if previous.as_ref() == Some(&seen) {
                 continue;
             }
-            if first_poll && task.stage.is_terminal() {
+            if first_poll && task.status.is_terminal() {
                 self.record_snapshot(&task.id, seen);
                 continue;
             }
 
             let important = previous.as_ref().is_none_or(|previous| {
-                previous.stage != seen.stage
+                previous.status != seen.status
                     || previous.buttons != seen.buttons
                     || previous.has_candidates != seen.has_candidates
             });
@@ -319,14 +319,14 @@ fn single_button(
 
 /// 任务当前状态对应的按钮集合。
 fn seen_of(task: &TaskView) -> Seen {
-    let buttons = match task.stage {
-        TaskStage::Deciding if !task.candidates.is_empty() => Buttons::Candidates,
-        TaskStage::Failed => Buttons::Retry,
-        stage if stage.is_terminal() => Buttons::None,
+    let buttons = match task.status {
+        RunStatus::Parked if !task.candidates.is_empty() => Buttons::Candidates,
+        RunStatus::Failed | RunStatus::Partial => Buttons::Retry,
+        status if status.is_terminal() => Buttons::None,
         _ => Buttons::Cancel,
     };
     Seen {
-        stage: task.stage,
+        status: task.status,
         progress: task.progress,
         message: task.message.clone(),
         error: task.error.clone(),
@@ -339,22 +339,57 @@ fn seen_of(task: &TaskView) -> Seen {
 pub fn task_text(task: &TaskView) -> String {
     let head = match task.episode {
         Some(episode) => format!("任务 {}《{}》E{episode}", task.id, task.title),
+        None if !task.episodes.is_empty() => format!(
+            "任务 {}《{}》E{}",
+            task.id,
+            task.title,
+            guyu_core::format_episode_ranges(&task.episodes)
+        ),
         None => format!("任务 {}《{}》", task.id, task.title),
     };
-    match task.stage {
-        TaskStage::Done => format!("{head} 完成 ✅"),
-        TaskStage::Failed => format!(
+    match task.status {
+        RunStatus::Done => format!("{head} 完成 ✅"),
+        RunStatus::Partial => {
+            let failures = task
+                .items
+                .iter()
+                .filter(|item| item.status == guyu_core::ItemStatus::Failed)
+                .map(|item| {
+                    format!(
+                        "E{} {}",
+                        item.episode,
+                        item.error.as_deref().unwrap_or("未知原因")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            if failures.is_empty() {
+                format!("{head} 部分完成")
+            } else {
+                format!(
+                    "{head} 部分完成，失败分集 {}",
+                    truncate_chars(&failures, 900)
+                )
+            }
+        }
+        RunStatus::Failed => format!(
             "{head} 失败：{}",
             task.error.clone().unwrap_or_else(|| "未知原因".into())
         ),
-        TaskStage::Cancelled => format!("{head} 已取消"),
-        TaskStage::Deciding => format!("{head} 等待选择候选（超时未点选将自动选择）"),
-        _ => {
-            let mut line = format!("{head} {} {}%", stage_label(task.stage), task.progress);
+        RunStatus::Cancelled => format!("{head} 已取消"),
+        RunStatus::Parked => format!("{head} 等待选择候选（超时未点选将自动选择）"),
+        RunStatus::Queued | RunStatus::Running => {
+            let label = task
+                .step_label
+                .as_deref()
+                .or(task.step.as_deref())
+                .filter(|step| !step.is_empty())
+                .unwrap_or_else(|| status_label(task.status));
+            let mut line = format!("{head} {label} {}%", task.progress);
             if let Some(message) = task
                 .message
                 .as_deref()
-                .filter(|message| !message.is_empty())
+                .filter(|message| !message.is_empty() && *message != label)
             {
                 line.push_str(&format!("（{message}）"));
             }
@@ -363,21 +398,16 @@ pub fn task_text(task: &TaskView) -> String {
     }
 }
 
-/// 阶段的中文展示名。
-pub fn stage_label(stage: TaskStage) -> &'static str {
-    match stage {
-        TaskStage::Queued => "排队中",
-        TaskStage::Searching => "搜索中",
-        TaskStage::Validating => "校验中",
-        TaskStage::Deciding => "等待选择",
-        TaskStage::Transferring => "转存中",
-        TaskStage::Downloading => "下载中",
-        TaskStage::Organizing => "整理中",
-        TaskStage::Publishing => "发布中",
-        TaskStage::Notifying => "通知媒体库",
-        TaskStage::Done => "完成",
-        TaskStage::Failed => "失败",
-        TaskStage::Cancelled => "已取消",
+/// 调度状态的中文展示名。具体步骤用扩展名，不在这里列。
+pub fn status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Queued => "排队中",
+        RunStatus::Running => "运行中",
+        RunStatus::Parked => "等待选择",
+        RunStatus::Partial => "部分完成",
+        RunStatus::Done => "完成",
+        RunStatus::Failed => "失败",
+        RunStatus::Cancelled => "已取消",
     }
 }
 

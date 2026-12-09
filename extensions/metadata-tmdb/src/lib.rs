@@ -8,7 +8,9 @@
 //!
 //! 搜不到明确匹配的剧时返回错误，而不是退而求其次选第一条：选错剧会把别的剧的集号当缺集去补。
 
-wit_bindgen::generate!({ path: "../../wit", world: "metadata-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use guyu::abi::{http, kv, log};
 use serde_json::Value;
@@ -179,63 +181,77 @@ fn get_json(
     serde_json::from_slice(&response.body).map_err(|_| "TMDb 返回了无法识别的响应".to_string())
 }
 
-impl Guest for Component {
-    fn lookup(title: String, kind: MediaKind, params: String) -> Result<SeriesInfo, String> {
-        let cfg = config();
-        let key = env_value(&cfg, "TMDB_API_KEY")
-            .ok_or_else(|| "未配置 TMDB_API_KEY（TMDb 的 API Key 或 v4 读取令牌）".to_string())?;
-        let base = env_value(&cfg, "TMDB_BASE_URL").unwrap_or_else(|| DEFAULT_BASE.to_string());
-        let language = env_value(&cfg, "TMDB_LANGUAGE").unwrap_or_else(|| "zh-CN".to_string());
-        let credential = credential(&key);
+fn lookup(title: String, kind: MediaKind, params: String) -> Result<SeriesInfo, String> {
+    let cfg = config();
+    let key = env_value(&cfg, "TMDB_API_KEY")
+        .ok_or_else(|| "未配置 TMDB_API_KEY（TMDb 的 API Key 或 v4 读取令牌）".to_string())?;
+    let base = env_value(&cfg, "TMDB_BASE_URL").unwrap_or_else(|| DEFAULT_BASE.to_string());
+    let language = env_value(&cfg, "TMDB_LANGUAGE").unwrap_or_else(|| "zh-CN".to_string());
+    let credential = credential(&key);
 
-        let overridden = serde_json::from_str::<Value>(&params)
-            .ok()
-            .and_then(|value| value.get("tmdb_id")?.as_u64());
-        let (id, name) = match overridden {
-            Some(id) => (id, title.clone()),
-            None => {
-                let found = get_json(
-                    &base,
-                    &credential,
-                    "/3/search/tv",
-                    &[("query", title.as_str()), ("language", language.as_str())],
-                )?;
-                let results = found.get("results").cloned().unwrap_or(Value::Null);
-                pick_show(&results, &title, matches!(kind, MediaKind::Anime)).ok_or_else(|| {
+    let overridden = serde_json::from_str::<Value>(&params)
+        .ok()
+        .and_then(|value| value.get("tmdb_id")?.as_u64());
+    let (id, name) = match overridden {
+        Some(id) => (id, title.clone()),
+        None => {
+            let found = get_json(
+                &base,
+                &credential,
+                "/3/search/tv",
+                &[("query", title.as_str()), ("language", language.as_str())],
+            )?;
+            let results = found.get("results").cloned().unwrap_or(Value::Null);
+            pick_show(&results, &title, matches!(kind, MediaKind::Anime)).ok_or_else(|| {
                     format!(
                         "TMDb 上没有名称匹配「{title}」的剧；可在任务的 decision_params 里用 {{\"tmdb_id\": 数字}} 指定"
                     )
                 })?
-            }
-        };
-        log::info(&format!("metadata-tmdb：{title} → TMDb {id}（{name}）"));
+        }
+    };
+    log::info(&format!("metadata-tmdb：{title} → TMDb {id}（{name}）"));
 
-        let details = get_json(
-            &base,
-            &credential,
-            &format!("/3/tv/{id}"),
-            &[("language", language.as_str())],
-        )?;
-        let last = last_episode_to_air(&details);
-        let season = get_json(
-            &base,
-            &credential,
-            &format!("/3/tv/{id}/season/1"),
-            &[("language", language.as_str())],
-        )?;
-        let aired = aired_episodes(&season, last);
-        let Some(latest) = aired.last().copied() else {
-            return Err(format!("TMDb {id}（{name}）的第一季还没有已播出的集"));
+    let details = get_json(
+        &base,
+        &credential,
+        &format!("/3/tv/{id}"),
+        &[("language", language.as_str())],
+    )?;
+    let last = last_episode_to_air(&details);
+    let season = get_json(
+        &base,
+        &credential,
+        &format!("/3/tv/{id}/season/1"),
+        &[("language", language.as_str())],
+    )?;
+    let aired = aired_episodes(&season, last);
+    let Some(latest) = aired.last().copied() else {
+        return Err(format!("TMDb {id}（{name}）的第一季还没有已播出的集"));
+    };
+    log::info(&format!(
+        "metadata-tmdb：TMDb {id} 第一季已播出 {} 集，最新第 {latest} 集",
+        aired.len()
+    ));
+    Ok(SeriesInfo {
+        name,
+        latest_aired: latest,
+        aired,
+    })
+}
+
+impl Guest for Component {
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Query(query) = input else {
+            return Ok(StepResult::Failed("metadata-tmdb 只接受 query".into()));
         };
-        log::info(&format!(
-            "metadata-tmdb：TMDb {id} 第一季已播出 {} 集，最新第 {latest} 集",
-            aired.len()
-        ));
-        Ok(SeriesInfo {
-            name,
-            latest_aired: latest,
-            aired,
-        })
+        match lookup(query.title, query.kind, query.params) {
+            Ok(info) => Ok(StepResult::Done(StepOutput::Series(info))),
+            Err(message) => Ok(StepResult::Failed(message)),
+        }
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("metadata-tmdb 没有动作 {name}"))
     }
 }
 

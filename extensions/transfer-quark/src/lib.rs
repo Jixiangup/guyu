@@ -7,7 +7,9 @@
 //! 凭证：kv env/QUARK_COOKIE（Chrome 登录 pan.quark.cn 后 F12 复制完整 Cookie）。
 //! 接口域名 drive-h.quark.cn 已在 manifest http_allowlist 内。
 
-wit_bindgen::generate!({ path: "../../wit", world: "transfer-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use guyu::abi::{http, kv, log};
 use serde_json::{Value, json};
@@ -355,6 +357,23 @@ pub fn select(share: &[ShareEntry], episode: Option<u32>, wanted: &[String]) -> 
     best.cloned().into_iter().collect()
 }
 
+/// 一次选中多集。每一集沿用 [`select`] 的规则，结果按请求顺序拼接，同一文件不重复。
+pub fn select_episodes(share: &[ShareEntry], episodes: &[u32]) -> Vec<ShareEntry> {
+    let mut picked = Vec::new();
+    for episode in episodes {
+        for file in select(share, Some(*episode), &[]) {
+            if picked
+                .iter()
+                .any(|existing: &ShareEntry| existing.fid == file.fid)
+            {
+                continue;
+            }
+            picked.push(file);
+        }
+    }
+    picked
+}
+
 /// 目录嵌套的最大层数与最多发出的列目录请求数，防止巨大的分享拖垮一次转存。
 const MAX_DIR_DEPTH: usize = 3;
 const MAX_DIR_LISTINGS: usize = 20;
@@ -444,96 +463,164 @@ fn wait_task(cookie: &str, task_id: &str) -> Result<(), String> {
     Err("夸克转存任务未确认".to_string())
 }
 
-impl Guest for Component {
-    fn transfer(c: Candidate, dest: String, params: String) -> Result<TransferResult, String> {
-        let cookie = kv::get("env/QUARK_COOKIE")
-            .filter(|v| !v.is_empty())
-            .ok_or("未配置 QUARK_COOKIE(夸克登录 Cookie)")?;
-        let params_v: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
-        let episode = params_v
-            .get("episode")
-            .and_then(|e| e.as_u64())
-            .map(|e| e as u32);
-        let title = params_v
-            .get("title")
-            .and_then(|t| t.as_str())
-            .unwrap_or(&c.title)
-            .to_string();
-        let kind = params_v
-            .get("kind")
-            .and_then(|k| k.as_str())
-            .unwrap_or("tv")
-            .to_string();
-
-        log::info(&format!(
-            "transfer-quark:转存 {} 集数:{:?} → {}",
-            title, episode, c.share_url
-        ));
-
-        let (pwd_id, passcode) = parse_share(&c.share_url)?;
-        let stoken = share_token(&cookie, &pwd_id, &passcode)?;
-        let share = list_share(&cookie, &pwd_id, &stoken, "0")?;
-        if share.is_empty() {
-            return Err("夸克分享内没有文件(分享可能已失效或被取消)".into());
-        }
-        log::info(&format!("transfer-quark:分享内 {} 个条目", share.len()));
-
-        let mut selection = select(&share, episode, &c.files);
-        if selection.is_empty() {
-            if let Some(ep) = episode {
-                selection = find_in_directories(&cookie, &pwd_id, &stoken, &share, ep)?;
-            }
-        }
-        if selection.is_empty() {
-            return Err(match episode {
-                Some(ep) => format!("分享内没有第 {ep} 集，已放弃转存"),
-                None => "没有可转存的文件".to_string(),
-            });
-        }
-
-        // 中转目录:staging 根(用 dest fid 或查找/创建 guyu-staging)→ 分类 → 剧名
-        let (stage_fid, stage_name) = if !dest.is_empty() {
-            (dest.clone(), "staging".to_string())
-        } else {
-            resolve_dir(&cookie, "0", "guyu-staging")?
-        };
-        let (category_fid, category) = resolve_dir(&cookie, &stage_fid, category_name(&kind))?;
-        let (title_fid, _) = resolve_dir(&cookie, &category_fid, &title)?;
-
-        // 目标文件已经在中转目录里就不再保存：重复保存会在网盘里堆出「xxx(1).mp4」，白占空间。
-        let existing: Vec<String> = list_dir(&cookie, &title_fid)?
-            .into_iter()
-            .filter(|(_, _, dir)| !dir)
-            .map(|(_, name, _)| name)
-            .collect();
-        let pending: Vec<ShareEntry> = selection
+fn requested_episodes(params: &Value) -> Vec<u32> {
+    if let Some(list) = params.get("episodes").and_then(Value::as_array) {
+        let episodes: Vec<u32> = list
             .iter()
-            .filter(|e| e.dir || !existing.contains(&e.name))
-            .cloned()
+            .filter_map(Value::as_u64)
+            .map(|number| number as u32)
             .collect();
-        let task_id = if pending.is_empty() {
-            log::info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
-            String::new()
-        } else {
-            let task_id = save(&cookie, &pwd_id, &stoken, &pending, &title_fid)?;
-            wait_task(&cookie, &task_id)?;
-            task_id
-        };
+        if !episodes.is_empty() {
+            return episodes;
+        }
+    }
+    params
+        .get("episode")
+        .and_then(Value::as_u64)
+        .map(|number| number as u32)
+        .into_iter()
+        .collect()
+}
 
-        let paths: Vec<String> = selection
-            .iter()
-            .map(|e| format!("/{stage_name}/{category}/{title}/{}", e.name))
-            .collect();
-        log::info(&format!("transfer-quark:转存完成 {} 个条目", paths.len()));
-        Ok(TransferResult {
-            paths,
-            meta: json!({
-                "stage_fid": stage_fid,
-                "title_fid": title_fid,
-                "task_id": task_id,
-            })
-            .to_string(),
+fn transfer(c: Candidate, dest: String, params: String) -> Result<Vec<String>, String> {
+    let cookie = kv::get("env/QUARK_COOKIE")
+        .filter(|v| !v.is_empty())
+        .ok_or("未配置 QUARK_COOKIE(夸克登录 Cookie)")?;
+    let params_v: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
+    let episodes = requested_episodes(&params_v);
+    let title = params_v
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or(&c.title)
+        .to_string();
+    let kind = params_v
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .unwrap_or("tv")
+        .to_string();
+
+    log::info(&format!(
+        "transfer-quark:转存 {} 集数:{:?} → {}",
+        title, episodes, c.share_url
+    ));
+
+    let (pwd_id, passcode) = parse_share(&c.share_url)?;
+    let stoken = share_token(&cookie, &pwd_id, &passcode)?;
+    let share = list_share(&cookie, &pwd_id, &stoken, "0")?;
+    if share.is_empty() {
+        return Err("夸克分享内没有文件(分享可能已失效或被取消)".into());
+    }
+    log::info(&format!("transfer-quark:分享内 {} 个条目", share.len()));
+
+    let mut selection = if episodes.is_empty() {
+        select(&share, None, &c.files)
+    } else if episodes.len() == 1 {
+        select(&share, Some(episodes[0]), &c.files)
+    } else {
+        select_episodes(&share, &episodes)
+    };
+    if selection.is_empty() {
+        for episode in &episodes {
+            selection.extend(find_in_directories(
+                &cookie, &pwd_id, &stoken, &share, *episode,
+            )?);
+        }
+    }
+    if selection.is_empty() {
+        return Err(if episodes.is_empty() {
+            "没有可转存的文件".to_string()
+        } else {
+            format!("分享内没有第 {episodes:?} 集，已放弃转存")
+        });
+    }
+    let missing: Vec<u32> = episodes
+        .iter()
+        .copied()
+        .filter(|episode| {
+            !selection
+                .iter()
+                .any(|file| episode_number(&file.name) == Some(*episode))
         })
+        .collect();
+    if !missing.is_empty() && missing.len() == episodes.len() {
+        return Err(format!("分享内没有第 {missing:?} 集，已放弃转存"));
+    }
+    if !missing.is_empty() {
+        log::warn(&format!(
+            "transfer-quark:分享里缺第 {missing:?} 集，其余集继续转存"
+        ));
+    }
+
+    // 中转目录:staging 根(用 dest fid 或查找/创建 guyu-staging)→ 分类 → 剧名
+    let (stage_fid, stage_name) = if !dest.is_empty() {
+        (dest.clone(), "staging".to_string())
+    } else {
+        resolve_dir(&cookie, "0", "guyu-staging")?
+    };
+    let (category_fid, category) = resolve_dir(&cookie, &stage_fid, category_name(&kind))?;
+    let (title_fid, _) = resolve_dir(&cookie, &category_fid, &title)?;
+
+    // 目标文件已经在中转目录里就不再保存：重复保存会在网盘里堆出「xxx(1).mp4」，白占空间。
+    let existing: Vec<String> = list_dir(&cookie, &title_fid)?
+        .into_iter()
+        .filter(|(_, _, dir)| !dir)
+        .map(|(_, name, _)| name)
+        .collect();
+    let pending: Vec<ShareEntry> = selection
+        .iter()
+        .filter(|e| e.dir || !existing.contains(&e.name))
+        .cloned()
+        .collect();
+    let task_id = if pending.is_empty() {
+        log::info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
+        String::new()
+    } else {
+        let task_id = save(&cookie, &pwd_id, &stoken, &pending, &title_fid)?;
+        wait_task(&cookie, &task_id)?;
+        task_id
+    };
+
+    let paths: Vec<String> = selection
+        .iter()
+        .map(|e| format!("/{stage_name}/{category}/{title}/{}", e.name))
+        .collect();
+    log::info(&format!(
+        "transfer-quark:转存完成 {} 个条目，目录 {title_fid}，任务 {task_id}",
+        paths.len()
+    ));
+    Ok(paths)
+}
+
+impl Guest for Component {
+    fn run(input: StepInput, ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Choice(chosen) = input else {
+            return Ok(StepResult::Failed("transfer-quark 只接受 choice".into()));
+        };
+        let config: serde_json::Value =
+            serde_json::from_str(&ctx.config_json).unwrap_or(serde_json::Value::Null);
+        let dest = config
+            .get("QUARK_STAGE_FID")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        match transfer(chosen.candidate, dest, chosen.query.params) {
+            Ok(paths) => {
+                let files = paths
+                    .into_iter()
+                    .map(|path| CloudFile {
+                        id: path.clone(),
+                        name: path,
+                        size: None,
+                    })
+                    .collect();
+                Ok(StepResult::Done(StepOutput::RemoteFiles(files)))
+            }
+            Err(message) => Ok(StepResult::Failed(message)),
+        }
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("transfer-quark 没有动作 {name}"))
     }
 }
 

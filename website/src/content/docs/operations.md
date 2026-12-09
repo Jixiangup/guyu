@@ -7,12 +7,7 @@ order: 2
 updated: 2026.12.07
 ---
 
-排障的关键是**先定位阶段**。整条流水线是状态机，日志和 SQLite 都会告诉你任务停在哪一步，别一上来就翻代码。
-
-```text
-Queued → Searching → Validating → Deciding → Transferring
-       → Downloading → Organizing → Publishing → Notifying → Done / Failed / Cancelled
-```
+用任务的 `status`、`step` 和每集记录定位故障，再查看宿主日志。
 
 ## 第一步：确认卡在哪
 
@@ -23,56 +18,53 @@ RUST_LOG=guyu=debug cargo run                              # 终端 1：server
 cargo run -p guyu-cli -- on-demand "凡人修仙传" 203          # 终端 2：提交并跟到终态
 ```
 
-CLI 只打印阶段、进度和 server 给的 `message`；每一步的细节在 server 的日志里。
+CLI 显示任务状态、进度和宿主给出的消息。细节见宿主日志。
 
-日志里每条都带模块名和阶段。阶段对应的责任方：
+按失败步骤检查对应服务。
 
-| 阶段 | 失败时先看 |
+| 步骤 | 失败时先看 |
 | --- | --- |
-| `Searching` | PanSou 能不能登、搜不搜得到；`curl` 一下 `/api/health` |
-| `Validating` | 候选链接本身是否失效；PanSou 的 `/api/check/links` 返回 `state` |
-| `Deciding` | 选的是哪个 decider；`--strategy auto` 是否真的传进去了 |
-| `Transferring` | 夸克 Cookie 过期没、中转目录还在不在 |
-| `Downloading` | OpenList Token、挂载路径 `OPENLIST_ROOT`、文件大小是否一致 |
-| `Organizing` | 文件名能不能识别出集号、磁盘空间、目标是否已存在 |
-| `Publishing` | `PUBLISH_OPENLIST_ROOT` 是否对应 OpenList 里可写的 Local 存储、OpenList 令牌权限、目标机器磁盘空间 |
-| `Notifying` | Jellyfin 地址、API Key、`JELLYFIN_MEDIA_ROOT` 路径映射 |
+| 搜索 | PanSou 能不能登、搜不搜得到；`curl` 一下 `/api/health` |
+| 校验 | 候选链接本身是否失效；PanSou 的 `/api/check/links` 返回 `state` |
+| 决策 | 选的是哪个 decider；`--strategy auto` 是否真的传进去了 |
+| 转存 | 夸克 Cookie 过期没、中转目录还在不在 |
+| 下载 | OpenList Token、挂载路径 `OPENLIST_ROOT`、文件大小是否一致 |
+| 整理 | 文件名能不能识别出集号、磁盘空间、目标是否已存在 |
+| 发布 | `PUBLISH_OPENLIST_ROOT` 是否对应 OpenList 里可写的 Local 存储、OpenList 令牌权限、目标机器磁盘空间 |
+| 通知 | Jellyfin 地址、API Key、`JELLYFIN_MEDIA_ROOT` 路径映射 |
 
-状态存在 `STATE_DIR/guyu.db`，`Failed` 的任务带着最后一次失败原因，可以据此判断要不要重跑、从哪个阶段重跑。
-
-拿最近几条任务的状态：
-
-```sh
-sqlite3 state/guyu.db \
-  "select id, stage, progress, message, error from tasks order by id desc limit 5;"
-```
-
-`stage` 是当前/最后停留的阶段，`error` 是失败原因。查完就退出，别顺手 `delete`——断点恢复（M3）要用这张表。
-
-server 在跑的时候也可以直接问 HTTP 接口，字段和上面一致（需要 `GUYU_API_KEY`）：
+可先查询失败任务。对 `partial` 任务，检查 `items` 中失败集的错误，再决定是否重试。
 
 ```sh
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
-  "http://127.0.0.1:5266/api/v1/tasks?stage=failed&limit=5"
+  "http://127.0.0.1:5266/api/v1/tasks?status=failed&limit=5"
 ```
 
 ## 常见问题
 
-### `doctor` 报告 0 个插件
+### `doctor` 报告 0 个扩展
 
 `dist/extensions/` 是空的。先跑 `./scripts/build-extensions.sh`。如果脚本报 `wasm-tools: command not found`，`cargo install wasm-tools`；如果报 target 不存在，`rustup target add wasm32-unknown-unknown`。
 
-### 插件加载报 `get-environment has the wrong type`
+### 扩展加载报 `get-environment has the wrong type`
 
-用 `cargo-component` 打包了插件。插件必须以 `wasm32-unknown-unknown` 编译后走 `wasm-tools component new`，仓库里的 `scripts/build-extensions.sh` 已经是正确姿势，不要换成别的打包方式。
+用 `cargo-component` 打包了扩展。扩展必须以 `wasm32-unknown-unknown` 编译后走 `wasm-tools component new`，仓库里的 `scripts/build-extensions.sh` 已经是正确姿势，不要换成别的打包方式。
+
+### 扩展能力未获批准
+
+从 `GET /api/v1/extensions/{extension_id}/grants` 检查出错扩展的批准。更换配置 URL 后，先读扩展声明查看有效范围，再提交新的批准。下载和上传还需要相应的暂存能力。[配置与批准步骤](/docs/configuration/#配置并批准扩展)
 
 ### 转存一直失败
 
-九成是 `QUARK_COOKIE` 过期。重新登录夸克网页版取 Cookie，在设置页 `/settings`（或 `.env`）里换掉，重启 server 后重跑。Cookie 是短命的凭据，不要指望它长期有效。
+九成是 `QUARK_COOKIE` 过期。重新登录夸克网页版取 Cookie，更新 `transfer-quark` 的配置后重试失败集。Cookie 是短命的凭据，不要指望它长期有效。
 
 ### 下载的文件大小对不上
 
 宿主会在整理前核对大小，不一致直接判失败。常见原因是网盘侧文件还在转码、或者 OpenList 挂载路径指向了错误目录。确认 `OPENLIST_ROOT` 指向的确实是中转目录的挂载点。
+
+### OpenList 下载返回 3xx
+
+宿主在扩展出站请求中禁用了自动重定向，避免跳转越过已批准范围。如果 OpenList 的下载地址返回 3xx，在对应的存储挂载中启用 Web 代理，让 OpenList 直接返回文件内容。
 
 ### Jellyfin 扫不到刚入库的文件
 
@@ -155,7 +147,7 @@ server 会在启动时校验配置，下面几种情况会直接拒绝启动，�
 | 405 `method_not_allowed` | 路径对但方法不对，看响应的 `Allow` 头 |
 | 413 `payload_too_large` | 请求体超过 1 MiB |
 | 409 `candidate_already_chosen` | 候选已被别的客户端选走，先到先得 |
-| 409 `task_not_deciding` | 任务不在 `deciding` 阶段，不能确认候选 |
+| 409 `task_not_deciding` | 任务未停在 `parked` 等待点选 |
 
 ### 找不到 `ANIME_TITLES` 对应的目录
 
@@ -168,7 +160,7 @@ server 会在启动时校验配置，下面几种情况会直接拒绝启动，�
 ```text
 2026-12-08 20:12:03.123  INFO guyu_host::http: 请求完成 trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks status=201 elapsed_ms=10
 2026-12-08 20:12:03.124  INFO request{trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks}: guyu_host::http::tasks: 任务已创建 task_id=1
-2026-12-08 20:12:05.480  INFO guyu_host::engine: 任务阶段变更 task_id=1 stage=searching progress=10 message=正在搜索
+2026-12-08 20:12:05.480  INFO guyu_host::engine: 任务状态变更 task_id=1 schedule=running progress=10 message=正在搜索
 ```
 
 时间取进程所在机器的时区，不做 UTC 换算；容器里跑就设 `TZ=Asia/Shanghai`（没有可用时区时会退回 UTC）。日志写 stderr，stdout 只留给 `doctor`、任务视图这类命令结果，所以 `RUST_LOG=guyu=debug guyu-cli doctor 2>/dev/null` 仍然只有干净的结果输出。`RUST_LOG` 写错时会在第一行提示并按 `guyu=info` 启动。
@@ -189,7 +181,7 @@ RUST_LOG=guyu=trace cargo run   # 再加上扩展调用的细节
 
 `guyu-cli` 是独立进程，`RUST_LOG` 只影响它自己打印的少量信息；要看流水线，就在 server 那个终端上调级别。
 
-插件里的 `log.info` / `log.error` 会带着插件名混在同一路日志里，一眼能看出是谁打的。
+扩展里的 `log.info` / `log.error` 会带着扩展名混在同一路日志里，一眼能看出是谁打的。
 
 排查时**不要把 `.env` 的内容贴进日志、截图或 issue**。要给线索的话，说清楚是哪个变量没配、报的什么错，就够了。
 

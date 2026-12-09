@@ -1,8 +1,22 @@
 name: metadata-tmdb
+label: TMDb 元数据
 kind: metadata
 abi: guyu:abi@0.1.0
+input: query
+output: query
 default: true
+capabilities:
+  - id: http.fetch
+    hosts: [api.themoviedb.org]
 config:
-  description: "从 TMDb 查一部剧已播出到第几集（补全缺集用）"
-  env_keys: [TMDB_API_KEY, TMDB_BASE_URL, TMDB_LANGUAGE]
-  http_allowlist: [api.themoviedb.org]
+  - key: TMDB_API_KEY
+    label: TMDb Key
+    type: secret
+  - key: TMDB_BASE_URL
+    label: TMDb 地址
+    type: url
+    default: https://api.themoviedb.org
+  - key: TMDB_LANGUAGE
+    label: TMDb 语言
+    type: string
+    default: zh-CN

@@ -327,6 +327,269 @@ fn config_table_round_trips() {
     );
 }
 
+#[test]
+fn task_step_round_trips_onto_the_event() {
+    let state = State::open_in_memory().expect("内存状态库");
+    let id = state
+        .create_task(&support::task_request("凡人修仙传"))
+        .expect("创建任务");
+    state
+        .set_task_step(&id, "transfer-quark")
+        .expect("记录步骤");
+    let record = state.get_task(&id).expect("读任务").expect("任务存在");
+    assert_eq!(record.step.as_deref(), Some("transfer-quark"));
+    let event = guyu_host::events::event_of(&record, 1);
+    assert_eq!(event.step.as_deref(), Some("transfer-quark"));
+}
+
+#[test]
+fn list_tasks_filters_by_schedule_status() {
+    use guyu_host::state::{SortField, TaskListQuery};
+
+    let state = State::open_in_memory().expect("内存状态库");
+    let queued = state
+        .create_task(&support::task_request("排队"))
+        .expect("创建排队任务");
+    let failed = state
+        .create_task(&support::task_request("失败"))
+        .expect("创建失败任务");
+    state
+        .update_task(
+            &failed,
+            guyu_core::ScheduleStatus::Failed,
+            100,
+            None,
+            None,
+            None,
+            Some("链接失效"),
+        )
+        .expect("标成失败");
+    let found = state
+        .list_tasks(&TaskListQuery {
+            status: Some(guyu_core::RunStatus::Failed),
+            title_contains: None,
+            sort: SortField::CreatedAt,
+            descending: false,
+            after: None,
+            limit: 10,
+        })
+        .expect("按状态列出任务");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, failed);
+    assert_ne!(found[0].id, queued);
+
+    let waiting = state
+        .create_task(&support::task_request("等待"))
+        .expect("创建等待任务");
+    state
+        .update_task(
+            &waiting,
+            guyu_core::ScheduleStatus::Running,
+            30,
+            Some("等待用户选择候选"),
+            None,
+            None,
+            None,
+        )
+        .expect("推进到 deciding");
+    let still_running = state.get_task(&waiting).expect("读任务").expect("任务存在");
+    assert_eq!(still_running.schedule, guyu_core::ScheduleStatus::Running);
+    state
+        .mark_parked(&waiting, "等待用户选择候选")
+        .expect("记下等待选择");
+    let parked = state
+        .list_tasks(&TaskListQuery {
+            status: Some(guyu_core::RunStatus::Parked),
+            title_contains: None,
+            sort: SortField::CreatedAt,
+            descending: false,
+            after: None,
+            limit: 10,
+        })
+        .expect("按 parked 列出任务");
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].id, waiting);
+}
+
+#[test]
+fn finished_task_marks_every_episode_done() {
+    let state = State::open_in_memory().expect("内存状态库");
+    let mut request = support::task_request("凡人修仙传");
+    request.episodes = vec![1, 2];
+    let id = state.create_task(&request).expect("创建任务");
+    state
+        .update_task(
+            &id,
+            guyu_core::ScheduleStatus::Done,
+            100,
+            Some("完成"),
+            None,
+            None,
+            None,
+        )
+        .expect("标成完成");
+    let record = state.get_task(&id).expect("读任务").expect("任务存在");
+    let view = serde_json::to_value(guyu_host::http::tasks::TaskView::from(&record))
+        .expect("任务视图应能序列化");
+    assert_eq!(view["items"][0]["status"], "done");
+    assert_eq!(view["items"][1]["status"], "done");
+    assert_eq!(view["status"], "done");
+}
+
+#[test]
+fn one_finished_episode_survives_when_the_task_fails() {
+    let state = State::open_in_memory().expect("内存状态库");
+    let mut request = support::task_request("凡人修仙传");
+    request.episodes = vec![1, 2];
+    let id = state.create_task(&request).expect("创建任务");
+    state
+        .set_episode_result(&id, 1, false, None)
+        .expect("第 1 集完成");
+    state
+        .update_task(
+            &id,
+            guyu_core::ScheduleStatus::Failed,
+            100,
+            Some("第 2 集失败"),
+            None,
+            None,
+            Some("分享内没有第 2 集"),
+        )
+        .expect("标成失败");
+    let record = state.get_task(&id).expect("读任务").expect("任务存在");
+    let view = serde_json::to_value(guyu_host::http::tasks::TaskView::from(&record))
+        .expect("任务视图应能序列化");
+    assert_eq!(view["items"][0]["status"], "done");
+    assert_eq!(view["items"][1]["status"], "failed");
+    assert_eq!(view["items"][1]["error"], "分享内没有第 2 集");
+    assert_eq!(view["status"], "partial");
+}
+
+#[test]
+fn done_task_keeps_episodes_that_already_failed() {
+    let state = State::open_in_memory().expect("内存状态库");
+    let mut request = support::task_request("凡人修仙传");
+    request.episodes = vec![1, 2];
+    let id = state.create_task(&request).expect("创建任务");
+    state
+        .set_episode_result(&id, 2, true, Some("分享内没有第 2 集"))
+        .expect("第 2 集失败");
+    state
+        .update_task(
+            &id,
+            guyu_core::ScheduleStatus::Done,
+            100,
+            Some("完成"),
+            None,
+            None,
+            None,
+        )
+        .expect("标成完成");
+    let record = state.get_task(&id).expect("读任务").expect("任务存在");
+    let view = serde_json::to_value(guyu_host::http::tasks::TaskView::from(&record))
+        .expect("任务视图应能序列化");
+    assert_eq!(view["items"][0]["status"], "done");
+    assert_eq!(view["items"][1]["status"], "failed");
+    assert_eq!(view["status"], "partial");
+}
+
+#[test]
+fn extension_settings_grants_and_default_profile_round_trip() {
+    use guyu_core::{Grant, Profile};
+
+    let state = State::open_in_memory().expect("内存状态库");
+    let profile = state
+        .default_profile()
+        .expect("读默认方案")
+        .expect("应有默认方案");
+    assert_eq!(profile.name, "默认");
+    assert!(profile.steps.len() >= 2);
+    assert!(profile.steps.contains(&guyu_core::ProfileStep::Extension(
+        "notifier-jellyfin".into()
+    )));
+    assert!(!profile.steps.contains(&guyu_core::ProfileStep::Extension(
+        "publisher-openlist".into()
+    )));
+
+    let custom = Profile::parse("name: 同机\nsteps:\n  - search-pansou\n  - downloader-openlist\n")
+        .expect("方案应合法");
+    state.save_profile(&custom, true).expect("保存方案");
+    assert_eq!(
+        state
+            .default_profile()
+            .expect("读默认方案")
+            .expect("默认方案存在")
+            .name,
+        "同机"
+    );
+
+    let mut settings = HashMap::from([("host".to_string(), "203.0.113.10".to_string())]);
+    state
+        .extension_settings_set("publisher-sftp", &settings)
+        .expect("保存扩展配置");
+    assert_eq!(
+        state
+            .extension_settings("publisher-sftp")
+            .expect("读扩展配置"),
+        settings
+    );
+    settings.insert("host".to_string(), String::new());
+    state
+        .extension_settings_set("publisher-sftp", &settings)
+        .expect("清空字段");
+    assert!(
+        state
+            .extension_settings("publisher-sftp")
+            .expect("读扩展配置")
+            .is_empty()
+    );
+
+    state
+        .grant_set(
+            "transfer-quark",
+            "http.fetch",
+            &Grant {
+                granted: true,
+                hosts: vec!["pan.quark.cn".to_string()],
+            },
+        )
+        .expect("保存批准");
+    let grants = state.grants_for("transfer-quark").expect("读批准");
+    assert!(grants["http.fetch"].granted);
+    assert_eq!(grants["http.fetch"].hosts, vec!["pan.quark.cn".to_string()]);
+}
+
+#[test]
+fn removing_all_extension_grants_is_persistent() {
+    use guyu_core::{Grant, kernel::CAP_HTTP_FETCH};
+    use std::collections::BTreeMap;
+
+    let directory = tempfile::tempdir().expect("暂存状态目录");
+    {
+        let state = State::open(directory.path()).expect("打开状态库");
+        let approved = BTreeMap::from([(
+            CAP_HTTP_FETCH.to_string(),
+            Grant {
+                granted: true,
+                hosts: vec!["example.test".to_string()],
+            },
+        )]);
+        state
+            .grants_replace("search-pansou", &approved)
+            .expect("保存批准");
+        state
+            .grants_replace("search-pansou", &BTreeMap::new())
+            .expect("移除批准");
+    }
+    let state = State::open(directory.path()).expect("重新打开状态库");
+    assert!(
+        state
+            .grants_for("search-pansou")
+            .expect("读取批准")
+            .is_empty()
+    );
+}
+
 // ---------- 连通性测试 ----------
 
 /// 启动一个假的外部服务：按路径前缀返回预设的 (状态码, JSON 体)，服务 `requests` 次后退出。

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use guyu_core::{MediaKind, TaskStage};
+use guyu_core::{EpisodeItem, MediaKind, RunStatus};
 use serde::{Deserialize, Serialize};
 
 /// 列表轮询一次读取的任务数，与宿主 `batch-create` 的单次上限一致。
@@ -21,6 +21,9 @@ pub struct CreateTask {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<u32>,
+    /// 一次任务里的多集。有值时不再为每一集单独建任务。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<MediaKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,8 +43,17 @@ pub struct TaskView {
     pub title: String,
     #[serde(default)]
     pub episode: Option<u32>,
+    /// 方案里当前步骤的扩展名。没有时界面退回阶段名。
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub step_label: Option<String>,
+    #[serde(default)]
+    pub episodes: Vec<u32>,
+    #[serde(default)]
+    pub items: Vec<EpisodeItem>,
     pub kind: MediaKind,
-    pub stage: TaskStage,
+    pub status: RunStatus,
     pub progress: u8,
     #[serde(default)]
     pub message: Option<String>,
@@ -195,7 +207,7 @@ impl HostClient {
             .map(|_| ())
     }
 
-    /// `POST /api/v1/tasks/{task_id}/retry`：重试失败的任务。
+    /// `POST /api/v1/tasks/{task_id}/retry`：重试失败任务或已结束任务的失败分集。
     pub async fn retry(&self, task_id: &str) -> Result<()> {
         let response = self
             .http

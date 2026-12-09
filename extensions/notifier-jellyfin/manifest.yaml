@@ -1,8 +1,19 @@
 name: notifier-jellyfin
+label: Jellyfin 刷新
 kind: notifier
 abi: guyu:abi@0.1.0
-default: true
+input: library-files
+output: indexed
+needs: [library-root]
+capabilities:
+  - id: http.fetch
 config:
-  description: "Jellyfin 扫描与索引验证"
-  env_keys: [JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_MEDIA_ROOT]
-  http_allowlist: []
+  - key: JELLYFIN_URL
+    label: Jellyfin 地址
+    type: url
+  - key: JELLYFIN_API_KEY
+    label: Jellyfin Key
+    type: secret
+  - key: JELLYFIN_MEDIA_ROOT
+    label: Jellyfin 媒体库路径
+    type: string

@@ -8,7 +8,7 @@ interface types {
     anime,
   }
 
-  /// 搜索请求（宿主 → search 插件）
+  /// 搜索请求（宿主 → search 扩展）
   record search-query {
     title: string,
     episode: option<u32>,
@@ -36,7 +36,7 @@ interface types {
     title: string,
     episode: option<u32>,
     kind: media-kind,
-    /// 指定决策策略插件名；缺省用默认 decider
+    /// 指定决策策略扩展名；缺省用默认 decider
     decision-strategy: option<string>,
     /// 直接提供的分享链接，跳过搜索
     share-url: option<string>,
@@ -46,42 +46,14 @@ interface types {
     force: bool,
   }
 
-  /// 任务阶段
-  enum task-stage {
-    queued,
-    searching,
-    validating,
-    deciding,
-    transferring,
-    downloading,
-    organizing,
-    publishing,
-    notifying,
-    done,
-    failed,
-    cancelled,
-  }
-
-  /// 任务状态快照
-  record task-status {
-    id: string,
-    stage: task-stage,
-    /// 0-100
-    progress: u8,
-    message: option<string>,
-    candidates: list<candidate>,
-    chosen: option<string>,
-    error: option<string>,
-  }
-
-  /// 决策结果（decider 插件 → 宿主）
+  /// 决策结果（decider 扩展 → 宿主）
   variant decision {
     pick(string),
     await-user,
     reject-all(string),
   }
 
-  /// 决策上下文（宿主 → decider 插件）
+  /// 决策上下文（宿主 → decider 扩展）
   record decision-context {
     task: task-request,
     candidates: list<candidate>,
@@ -89,7 +61,7 @@ interface types {
     params: string,
   }
 
-  /// 转存结果（transfer 插件 → 宿主）
+  /// 转存结果（transfer 扩展 → 宿主）
   record transfer-result {
     /// 转存后文件在中转目录的路径
     paths: list<string>,
@@ -105,23 +77,23 @@ interface types {
     size: option<u64>,
   }
 
-  /// 已下载文件（downloader 插件 → 宿主）
+  /// 已下载文件（downloader 扩展 → 宿主）
   record downloaded-file {
     /// 暂存目录中的相对路径
     path: string,
     size: u64,
   }
 
-  /// 待发布文件（宿主 → publisher 插件）
+  /// 待发布文件（宿主 → publisher 扩展）
   record published-file {
-    /// 暂存目录中的相对路径，插件从这里读取要上传的字节
+    /// 暂存目录中的相对路径，扩展从这里读取要上传的字节
     source: string,
     /// 在媒体库根目录下的相对路径，如 tv/凡人修仙传/Season 01/凡人修仙传 S01E202.mp4
     target: string,
     size: u64,
   }
 
-  /// 剧集元数据（metadata 插件 → 宿主）
+  /// 剧集元数据（metadata 扩展 → 宿主）
   record series-info {
     /// 元数据源里的剧名
     name: string,
@@ -129,5 +101,56 @@ interface types {
     latest-aired: u32,
     /// 已播出的全部集号（升序）
     aired: list<u32>,
+  }
+
+  record candidate-batch {
+    query: search-query,
+    items: list<candidate>,
+  }
+
+  record chosen {
+    query: search-query,
+    candidate: candidate,
+  }
+
+  record call-context {
+    /// 这次调用要传给扩展的配置 JSON。展示字段不在里面。
+    config-json: string,
+    library-root: option<string>,
+    staging-dir: option<string>,
+    /// 这一次任务要处理的集号。电影为空。
+    episodes: list<u32>,
+  }
+
+  record notify-request {
+    library: string,
+    path: string,
+  }
+
+  variant step-input {
+    query(search-query),
+    candidates(candidate-batch),
+    choice(chosen),
+    remote-files(list<cloud-file>),
+    local-files(list<downloaded-file>),
+    library-files(list<published-file>),
+    notify(notify-request),
+  }
+
+  variant step-output {
+    candidates(list<candidate>),
+    choice(candidate),
+    remote-files(list<cloud-file>),
+    local-files(list<downloaded-file>),
+    library-files(list<published-file>),
+    series(series-info),
+    indexed(bool),
+  }
+
+  variant step-result {
+    done(step-output),
+    skip,
+    park,
+    failed(string),
   }
 }

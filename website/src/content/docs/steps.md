@@ -33,21 +33,7 @@ flowchart TD
   I -. 超时未索引 .-> X
 ```
 
-任务的 `stage` 字段和进度只反映「正在做」的那一步。`searching` 只被**补全任务的父任务**使用；普通任务搜索期间 `stage` 仍然是 `queued`，搜索完成后才变成 `validating`。
-
-| `stage` | `progress` | 正在做的事 | 失败时 `error` 的典型内容 |
-| --- | --- | --- | --- |
-| `queued` | 0 | 等待执行；执行时先做搜索 | `未找到候选资源` |
-| `validating` | 20 | 校验插件在剔除、过滤、排序 | `候选校验后无有效资源` |
-| `deciding` | 30 | 决策插件选候选；可能停在这里等人确认 | `决策拒绝:…` |
-| `transferring` | 40 | 把分享里的目标文件存进夸克网盘 | `分享内没有第 N 集，已放弃转存` |
-| `downloading` | 60 | 经 OpenList 下载到宿主的暂存目录 | `OpenList 挂载目录下未找到文件 …` |
-| `organizing` | 80 | 宿主按命名规则放进媒体库目录 | `下载文件大小与网盘不一致` |
-| `publishing` | 85 | 把成品送到媒体库所在的机器 | `发布到媒体库失败:…` |
-| `notifying` | 90 | 触发 Jellyfin 扫描并等待索引 | `媒体库未索引到目标文件` |
-| `done` | 100 | 完成 | |
-
-执行是**串行**的：server 里只有一个工作线程，任务按提交顺序一个个跑完，一个任务卡在下载，后面的都在 `queued` 等着。
+上图是一份点播方案的示例。`status` 是调度状态，`step` 标识当前步骤，`items` 记录各集的状态与原因。
 
 ## 1. 收到任务
 
@@ -68,12 +54,13 @@ curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
 | `title` | 是 | 去掉首尾空白后不能为空，最多 200 个字符。它既是搜索关键词，也是媒体库里的剧名目录 |
 | `kind` | 否 | `tv`、`movie`、`anime`。三者决定网盘中转目录名和媒体库目录（见第 8 节）。不填时宿主按 `ANIME_TITLES`（逗号分隔、整串精确匹配）推断：命中为 `anime`，否则 `tv` |
 | `episode` | `movie` 不需要；`tv`/`anime` 不填就是**补全任务**（见第 2 节） | 0 到 9999。填了就只处理这一集，并逐个查看分享内容确认含该集 |
-| `decision_strategy` | 否 | 决策插件名，`auto` 等价于 `decider-auto`。**不填就用默认决策插件 `decider-user-choice`，任务会停在 `deciding` 等人确认**（见第 5 节） |
+| `decision_strategy` | 否 | 决策扩展名，`auto` 等价于 `decider-auto`。显式指定时覆盖方案中的决策步骤。交互点选时任务在 `parked` 等待确认（见第 5 节） |
+| `episodes` | 否 | 与 `episode` 二选一，将多个集号放在同一个任务中 |
 | `share_url` | 否 | 给了就**跳过搜索**，直接把这个链接当唯一候选，必须是 http 或 https |
-| `decision_params` | 否 | 一个 JSON **字符串**。给决策插件的参数见第 5 节；补全任务里 `{"tmdb_id": 数字}` 用来指定 TMDb 上的剧 |
+| `decision_params` | 否 | 一个 JSON **字符串**。给决策扩展的参数见第 5 节；补全任务里 `{"tmdb_id": 数字}` 用来指定 TMDb 上的剧 |
 
 - 未知字段直接拒绝；校验失败返回 `422`，响应体是 `{"error":{"code","message","details","trace_id"}}`。
-- 成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是任务当前状态（`stage` 为 `queued`）。
+- 成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是任务当前状态（`status` 为 `queued`）。
 - `Idempotency-Key`：24 小时内同一个键重复提交，返回第一次的结果，不会建出第二个任务；只缓存成功响应。
 - 所有 `/api/v1/*` 都要带 `Authorization: Bearer <GUYU_API_KEY>`，不收放在 URL 里的 token。每个令牌每 60 秒最多 600 次请求。
 
@@ -96,11 +83,11 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 201 --strategy auto
 | `--kind` | `tv`、`movie`、`anime`；缺省时不传 `kind`，由 server 按 `.env` 的 `ANIME_TITLES`（逗号分隔、整串精确匹配）判定：命中为 `anime`，否则 `tv` |
 | `--url` | server 地址，缺省用 `GUYU_LISTEN_ADDR`（`0.0.0.0` 换成 `127.0.0.1`） |
 
-令牌和地址都从同一份 `.env` 读取，所以和 server 用同一份配置时不用额外传参。任务到 `done` 退出码为 0；`failed`、请求被拒（4xx）或连不上 server 时为 1，错误信息直接来自 server 的统一错误结构。
+令牌和地址都从同一份 `.env` 读取，所以和 server 用同一份配置时不用额外传参。任务到 `done` 退出码为 0；`failed` 或 `partial`、请求被拒（4xx）或连不上 server 时为 1，错误信息直接来自 server 的统一错误结构。
 
 ## 2. 补全任务（不带集号的 tv/anime）
 
-不填 `episode` 的 `tv`/`anime` 任务不是「随便找个分享全存下来」，而是**补全**：先弄清这部剧已经播出到第几集、媒体库里缺哪几集，再对缺的每一集各走一遍第 3 节起的单集流程。
+不填 `episode` 的 `tv`/`anime` 任务不是「随便找个分享全存下来」，而是**补全**：先弄清这部剧已经播出到第几集、媒体库里缺哪几集，再在同一任务里处理本批缺集。
 
 ```mermaid
 flowchart TD
@@ -108,8 +95,8 @@ flowchart TD
   B --> C[对比媒体库<br/>算出缺集]
   C -->|没有缺集| D[done：已是最新]
   C --> E[取前 N 个缺集<br/>N = GUYU_COMPLETE_LIMIT]
-  E --> F[每个缺集建一个子任务<br/>走完整的单集流程]
-  F --> G[done：消息里写补了几集、还缺哪几集]
+  E --> F[按方案处理本批缺集]
+  F --> G[按各集结果汇总任务状态]
 ```
 
 1. **查元数据**（`metadata-tmdb`，需要 `TMDB_API_KEY`）：
@@ -118,22 +105,16 @@ flowchart TD
    - `GET /3/tv/{id}/season/1` 取第一季的集号。宿主的媒体库统一放 `Season 01`，分享里的文件名也是累计集号，和 TMDb 第一季的编号一致。
 2. **算缺集**：已播出的集号，减去 `MEDIA_ROOT` 下 `tv/<title>/Season 01` 里已经有的集号（按文件名识别，不看扩展名）。
 3. **限量**：缺集按集号升序，**只取前 `GUYU_COMPLETE_LIMIT` 个**（默认 10，每集约 1 到 2 GB）。缺得更多就再提交一次。
-4. **逐集处理**：每一集建一个子任务，`episode` 就是那一集，`kind`、`title` 沿用，`decision_strategy` 没填就用 `auto`（否则每个子任务都会停下来等人点选）。子任务和普通任务一样，有自己的状态和事件，失败可以单独重试。**每个子任务各自搜索、各自挑分享**，所以分享只有 20 或 30 集不是问题：每一集会去找含这一集的分享。
-5. **结束**：无论补没补齐，父任务都以 `done` 结束，`message` 里写结果，例如：
-   - `补全完成：补了 3 集，已播出的 203 集都齐了`
-   - `补了 7 集，仍缺第 60-63 集（已播出到第 203 集）；失败的集：60-63；本次最多处理 10 集（GUYU_COMPLETE_LIMIT），可再提交一次继续补`
-   - `已是最新：已播出 203 集，最新第 203 集，媒体库里都有`
+4. **处理本批缺集**。扩展接收同一任务中的集号列表。部分集成功又有失败时，任务为 `partial`。
 
-父任务的 `stage` 显示为 `searching`，`message` 写着「补全 3/10：第 201 集」。取消父任务会在当前这一集结束后停止，不再开始下一集。
-
-没有安装 metadata 插件时，不带集号的 `tv`/`anime` 任务会被直接拒绝（HTTP 返回 422 `episode_required`，命令行报错）。装了插件但没配 `TMDB_API_KEY` 时，任务以 `failed` 结束，`error` 是 `未配置 TMDB_API_KEY`，不会转存任何东西。
+没有安装 metadata 扩展时，不带集号的 `tv`/`anime` 任务会被直接拒绝（HTTP 返回 422 `episode_required`，命令行报错）。装了扩展但没配 `TMDB_API_KEY` 时，任务以 `failed` 结束，`error` 是 `未配置 TMDB_API_KEY`，不会转存任何东西。
 
 **这一节的元数据查询对着真实的 TMDb 还没有实测**（需要你的 API Key）；选剧、集号计算、缺集计算和限量都有单元测试。
 
 ## 3. 搜索
 
-- **插件**：`search-pansou`。
-- **何时执行**：任务第一次被执行，`stage` 还是 `queued` 时。
+- **扩展**：`search-pansou`。
+- **何时执行**：方案执行到搜索扩展时。
 - **给了 `share_url`**：不调用任何接口，直接生成一个候选 `manual`（标题就是 `title`）。
 
 调用的接口（PanSou，地址 `PANSOU_BASE_URL`）：
@@ -147,7 +128,7 @@ flowchart TD
 
 对返回结果的取舍规则：
 
-1. 取 `merged_by_type` 里的各网盘类型；**只保留 `quark`**（目前唯一的转存插件是夸克）。
+1. 取 `merged_by_type` 里的各网盘类型；**只保留 `quark`**（目前唯一的转存扩展是夸克）。
 2. 条目的 `note`（资源标题）不为空时，必须**包含** `title`：比较前双方都只保留字母数字并转小写，所以空格、标点、大小写都不影响。
 3. 链接必须是 `https://pan.quark.cn/s/…`；有 `password` 且链接里还没有 `pwd` 参数时，补上 `pwd=<提取码>`。
 4. 最多保留 **30** 个。每个候选的 `id` 是 `c1`、`c2`……（按保留顺序编号），`meta` 里记录分享者、是否「全集」（`note` 或标题含 全集/合集/全季/完整/full）。
@@ -156,7 +137,7 @@ flowchart TD
 
 ## 4. 校验
 
-- **插件**：`validator-pansou`（默认校验插件）。`stage` 此时是 `validating`。
+- **扩展**：`validator-pansou`。
 - 输入是第 3 节搜索得到的候选和 `{title, episode, kind}`；输出是剔除、排序、去重之后的候选。
 
 按顺序执行的规则：
@@ -182,27 +163,27 @@ flowchart TD
 
 ## 5. 决策
 
-- 引擎按 `decision_strategy` 找插件：`auto` 会补成 `decider-auto`，含 `-` 的当作完整插件名；没填就用默认决策插件 `decider-user-choice`。
-- 插件返回三种结果：选定一个候选、等待用户、全部拒绝（任务 `failed`，`决策拒绝:…`）。
+- 引擎按 `decision_strategy` 找扩展：`auto` 会补成 `decider-auto`，含 `-` 的当作完整扩展名；没填就使用方案中的决策扩展。
+- 扩展返回三种结果：选定一个候选、等待用户、全部拒绝（任务 `failed`，`决策拒绝:…`）。
 
 | 策略 | 行为 |
 | --- | --- |
 | `decider-auto` | 不问人。先看 `decision_params`：`owner_allowlist`（分享者白名单，命中子集优先）、`prefer`（`full-season` 优先全集标记，`4k` 优先文件名含 4K/2160；缺省就用校验排好的顺序）。**最后取剩下候选里排第一的** |
-| `decider-user-choice` | 永远返回「等待用户」，任务停在 `deciding`，消息是 `等待用户选择候选`；候选列表在 `GET /api/v1/tasks/{id}/candidates` 和事件里 |
+| `decider-user-choice` | 永远返回「等待用户」，任务停在 `parked`，消息是 `等待用户选择候选`；候选列表在 `GET /api/v1/tasks/{id}/candidates` 和事件里 |
 | `decider-ai` | 调用 OpenAI 兼容接口，让模型只回复候选 id；需要 `AI_BASE_URL`、`AI_API_KEY`、`AI_MODEL`，或在 `decision_params` 里给 |
 
 等待用户时：
 
-- 接入方调用 `POST /api/v1/tasks/{id}/candidates/{candidate_id}/confirm`。只在 `deciding` 阶段允许，其它阶段返回 `409`；多个客户端同时确认，**先到先得**，后到的返回 `409 candidate_already_chosen`。成功返回 `202`。
+- 接入方调用 `POST /api/v1/tasks/{id}/candidates/{candidate_id}/confirm`。只在 `parked` 状态允许，其它阶段返回 `409`；多个客户端同时确认，**先到先得**，后到的返回 `409 candidate_already_chosen`。成功返回 `202`。
 - 超时兜底（仅 server 模式；命令行 `on-demand` 不能设置 `decision_params`，遇到等待用户会直接结束并提示）：`decision_params` 里的 `timeout_sec`（默认 120，限制在 5 到 3600 秒）到期后，宿主自动用 `fallback`（默认 `decider-auto`）选一个，任务继续往下走。
 - 例：`"decision_params": "{\"timeout_sec\":60,\"fallback\":\"decider-auto\"}"`。
 
-决策选定后，`chosen` 记录候选 id，任务进入 `transferring`。**转存失败时不会自动换下一个候选**，任务直接 `failed`。
+决策选定后，`chosen` 记录候选 id，任务继续执行方案中的下一步。**转存失败时不会自动换下一个候选**。
 
 ## 6. 转存
 
-- **插件**：`transfer-quark`，需要 `QUARK_COOKIE`（和 OpenList 里 Quark 存储是同一个账号）。
-- 宿主给插件的参数：候选、`dest`（`QUARK_STAGE_FID`，空表示自动用网盘根下的 `guyu-staging`）、`{"episode","title","kind"}`。
+- **扩展**：`transfer-quark`，需要 `QUARK_COOKIE`（和 OpenList 里 Quark 存储是同一个账号）。
+- 宿主给扩展的参数：候选、`dest`（`QUARK_STAGE_FID`，空表示自动用网盘根下的 `guyu-staging`）、`{"episode","title","kind"}`。
 
 步骤和接口（域名 `drive-h.quark.cn`，所有请求都带 `pr=ucpro&fr=pc`，请求头带 `Cookie`）：
 
@@ -227,8 +208,8 @@ flowchart TD
 
 ## 7. 下载
 
-- **插件**：`downloader-openlist`，需要 `OPENLIST_URL`、`OPENLIST_TOKEN`、`OPENLIST_ROOT`。
-- 路径规则：OpenList 里的路径 = `OPENLIST_ROOT` + 转存插件返回的路径，如 `/quark-tv/guyu-staging/动画/凡人修仙传/<文件名>`。`OPENLIST_ROOT` 必须等于 OpenList 里那个 Quark 存储的挂载路径。
+- **扩展**：`downloader-openlist`，需要 `OPENLIST_URL`、`OPENLIST_TOKEN`、`OPENLIST_ROOT`。
+- 路径规则：OpenList 里的路径 = `OPENLIST_ROOT` + 转存扩展返回的路径，如 `/quark-tv/guyu-staging/动画/凡人修仙传/<文件名>`。`OPENLIST_ROOT` 必须等于 OpenList 里那个 Quark 存储的挂载路径。
 
 | 序 | 做什么 | 请求 |
 | --- | --- | --- |
@@ -241,7 +222,7 @@ flowchart TD
 
 ## 8. 整理
 
-宿主内置，不是插件。输入是暂存目录里的文件。
+宿主内置，不是扩展。输入是暂存目录里的文件。
 
 | 类型 | 目标路径（在 `MEDIA_ROOT` 下） |
 | --- | --- |
@@ -257,8 +238,8 @@ flowchart TD
 
 ## 9. 发布
 
-- **插件**：`publisher-openlist`。**没有安装任何 publisher 插件时，这一步整体跳过**；安装了但没配置 `PUBLISH_OPENLIST_ROOT`，插件也什么都不做。
-- 宿主给插件一组 `{source: 暂存里的相对路径, target: 媒体库内的相对路径, size}`。
+- **扩展**：`publisher-openlist`。**没有安装任何 publisher 扩展时，这一步整体跳过**；安装了但没配置 `PUBLISH_OPENLIST_ROOT`，扩展也什么都不做。
+- 宿主给扩展一组 `{source: 暂存里的相对路径, target: 媒体库内的相对路径, size}`。
 - 目标 OpenList 路径 = `PUBLISH_OPENLIST_ROOT` + `target`，路径里不允许出现 `.` 或 `..`。
 
 | 序 | 做什么 | 请求 |
@@ -272,7 +253,7 @@ flowchart TD
 
 ## 10. 通知 Jellyfin
 
-- **插件**：`notifier-jellyfin`，需要 `JELLYFIN_URL`、`JELLYFIN_API_KEY`，可选 `JELLYFIN_MEDIA_ROOT`。
+- **扩展**：`notifier-jellyfin`，需要 `JELLYFIN_URL`、`JELLYFIN_API_KEY`，可选 `JELLYFIN_MEDIA_ROOT`。
 - 所有请求头：`Authorization: MediaBrowser Token="<JELLYFIN_API_KEY>"`。
 
 | 序 | 做什么 | 请求 |
@@ -288,9 +269,9 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 
 ## 11. 结束、失败、重试、取消
 
-- 全部成功：`stage` 为 `done`，`progress` 100，事件 `done` 会被 WebSocket、SSE、Webhook 推给接入方。
-- 任意一步失败：`stage` 变成 `failed`，`error` 是原因，不会自动重试。
-- `POST /api/v1/tasks/{id}/retry`：只有 `failed` 的任务可以，其它阶段返回 `409`。重试会把任务重置回 `queued`、**清空候选**，**从搜索重新开始**。已转存的文件、已上传的文件会被第 6、9 节的「已存在则跳过」规则识别，不会重复占用空间。
+- 全部成功时，任务 `status` 为 `done`。部分集成功、部分集失败时为 `partial`，可在 `items` 中查看失败集和原因。
+- 整步失败时，任务为 `failed`，未完成的集记录该步的失败原因。
+- `POST /api/v1/tasks/{id}/retry` 接受 `failed` 和已结束的 `partial` 任务。重试只处理失败集，保留已完成集的结果。
 - `POST /api/v1/tasks/{id}/cancel`：未结束的任务会变成 `cancelled`，工作线程发现后停止；已结束的返回 `409`；对已取消的任务重复调用是幂等的。
 - `DELETE /api/v1/tasks/{id}`：软删除，未结束的会先取消；任务不存在也返回 `204`。
 
@@ -298,8 +279,8 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 
 | 方式 | 接口 |
 | --- | --- |
-| 轮询 | `GET /api/v1/tasks/{id}`，看 `stage`、`progress`、`message`、`error` |
-| 实时推送 | `GET /api/v1/events`（WebSocket，不能用 URL 带令牌，要用 `Authorization` 头）；可加 `?task_id=<id>` 或 `?stage=<stage>`，连上后先补发当前快照，再推增量 |
+| 轮询 | `GET /api/v1/tasks/{id}`，看 `status`、`step`、`items` 和 `progress` |
+| 实时推送 | `GET /api/v1/events`（WebSocket，不能用 URL 带令牌，要用 `Authorization` 头）；可加 `?task_id=<id>` 或 `?status=<status>`，连上后先补发当前快照，再推增量 |
 | 降级推送 | `GET /api/v1/events/stream`（SSE），事件名是 `task` |
 | 回调 | 配了 `GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET`，宿主在阶段变化和终态时 `POST` 事件，签名在 `X-Guyu-Signature` |
 
@@ -307,9 +288,9 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 
 ## 13. 目前没做的
 
-- 转存失败时不会自动换下一个候选，只会 `failed`，需要重试或指定其它分享。
+- 转存失败时不会自动换下一个候选，可查看失败原因并重试失败集，或指定分享创建新任务。
 - 不做季换算，只认第一季的 `S01E…` 编号和累计集号。
-- 补全任务的元数据只用于算缺集，不参与「选哪个分享」；每个缺集独立搜索和挑分享，没有跨集共用搜索结果，所以缺得多时较慢。
+- 补全任务的元数据只用于算缺集，不参与「选哪个分享」；同批缺集共享任务的搜索与决策。
 - 缺集只对照 `MEDIA_ROOT` 这台机器上的媒体库；如果 Jellyfin 里有、但宿主本机的 `MEDIA_ROOT` 里没有，会被当成缺集重新补。
 - 元数据只看 TMDb 第一季的累计集号，多季编号的剧还没处理。
 - 查看分享内容有次数上限（15 个分享、命中 4 个就停），候选特别多时靠后的不会被检查。

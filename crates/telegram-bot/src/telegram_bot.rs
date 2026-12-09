@@ -106,7 +106,7 @@ async fn poll_loop(state: AppState) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct XzRequest {
     pub title: String,
-    /// 缺省 = 补全缺集（交给宿主与 metadata 插件）。
+    /// 缺省 = 补全缺集（交给宿主与 metadata 扩展）。
     pub episodes: Option<EpisodeSet>,
     pub kind: Option<MediaKind>,
     /// 强制重新下载并替换媒体库里已有的集。
@@ -244,32 +244,29 @@ async fn create_range(context: &Context<AppState>, request: XzRequest) -> anyhow
 }
 
 fn build_items(request: &XzRequest) -> Vec<CreateTask> {
-    // 默认自动选择：候选已由 validator 过滤与排序（指定集数时不含该集的会被剔除），
-    // decider-auto 直接选第一条，不用等点选或超时。
+    // 默认自动选择：候选已由 validator 过滤与排序，decider-auto 直接选第一条。
+    // 区间是同一个任务里的一组集，搜索和转存只跑一遍。
     let strategy = Some("auto".to_string());
     let force = request.force.then_some(true);
-    match &request.episodes {
-        Some(set) => set
-            .episodes()
-            .iter()
-            .map(|episode| CreateTask {
-                title: request.title.clone(),
-                episode: Some(*episode),
-                kind: request.kind,
-                decision_strategy: strategy.clone(),
-                force,
-                share_url: request.link.clone(),
-            })
-            .collect(),
-        None => vec![CreateTask {
-            title: request.title.clone(),
-            episode: None,
-            kind: request.kind,
-            decision_strategy: strategy,
-            force,
-            share_url: request.link.clone(),
-        }],
-    }
+    let episodes = request
+        .episodes
+        .as_ref()
+        .map(|set| set.episodes().to_vec())
+        .unwrap_or_default();
+    let episode = if episodes.len() == 1 {
+        Some(episodes[0])
+    } else {
+        None
+    };
+    vec![CreateTask {
+        title: request.title.clone(),
+        episode,
+        episodes,
+        kind: request.kind,
+        decision_strategy: strategy,
+        force,
+        share_url: request.link.clone(),
+    }]
 }
 
 fn describe_request(request: &XzRequest) -> String {

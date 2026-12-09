@@ -1,18 +1,18 @@
 ---
 title: 快速开始
-description: 装工具链、构建插件、跑通 doctor，再用自己的凭据跑一次点播。
+description: 装工具链、构建扩展、跑通 doctor，再用自己的凭据跑一次点播。
 group: 入门
 groupOrder: 1
 order: 2
 updated: 2026.12.07
 ---
 
-目标：把仓库跑起来，看到 `doctor` 报告 10 个插件加载成功，然后用自己的凭据发一次点播。
+目标：把仓库跑起来，看到 `doctor` 报告 10 个扩展加载成功，然后用自己的凭据发一次点播。
 
 ## 0. 前置条件
 
 - Linux 或 macOS，Rust stable（项目在 rustc 1.99 上开发，edition 2024 需要 1.85 以上）；
-- 能出网（拉 crates.io 依赖、构建插件时要下载 `wasm-tools`）；
+- 能出网（拉 crates.io 依赖、构建扩展时要下载 `wasm-tools`）；
 - 后三节需要你自己的 PanSou、夸克、OpenList、Jellyfin 凭据——没有也能跑到 `doctor` 为止。
 
 ## 1. 装工具链
@@ -25,20 +25,20 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-tools
 ```
 
-插件以 `wasm32-unknown-unknown` 编译，再用 `wasm-tools component new` 打包成组件。**不要用 `cargo-component` 打包**：它生成的 WASI 适配器导出会让 wasmtime 实例化时报 `get-environment has the wrong type`。插件不需要 WASI，能力全部由宿主注入。
+扩展以 `wasm32-unknown-unknown` 编译，再用 `wasm-tools component new` 打包成组件。**不要用 `cargo-component` 打包**：它生成的 WASI 适配器导出会让 wasmtime 实例化时报 `get-environment has the wrong type`。扩展不需要 WASI，能力全部由宿主注入。
 
-## 2. 构建插件
+## 2. 构建扩展
 
 ```sh
 ./scripts/build-extensions.sh
 ```
 
-脚本会为每个插件打印构建过程，产物装到安装目录 `dist/extensions/<插件名>/`，一个插件目录里放两样东西：
+脚本会为每个扩展打印构建过程，产物装到安装目录 `dist/extensions/<扩展名>/`，一个扩展目录里放两样东西：
 
 ```text
 dist/extensions/search-pansou/
   search-pansou.wasm    # 编译出的组件
-  manifest.yaml         # kind / abi / env_keys / http_allowlist
+  manifest.yaml         # 类型适配、产物、配置和能力声明
 ```
 
 ## 3. 自检
@@ -57,40 +57,36 @@ state dir:    state
 staging dir:  staging
 listen addr:  127.0.0.1:5266
 api key:      未配置（使用默认值 guyu，仅建议本机回环使用）
-== 插件检查 ==
+== 扩展检查 ==
   [ok] search-pansou  kind=search (default)
   ...
-doctor 完成:10 个插件已加载
+doctor 完成:10 个扩展已加载
 ```
 
-看到 `10 个插件已加载` 就算过了这一关。`api key` 一行显示「未配置」只是提示：默认值 `guyu` 只建议本机回环使用，正式使用前在设置页改掉（第 4 节）。配置项见[配置参考](/docs/configuration/)。
+看到 `10 个扩展已加载` 即完成安装自检。运行任务还需要配置和批准扩展。`api key` 一行显示「未配置」只是提示：默认值 `guyu` 只建议本机回环使用，正式使用前在设置页改掉（第 4 节）。配置项见[配置参考](/docs/configuration/)。
 
-## 4. 填配置
+## 4. 填配置并批准扩展
 
-启动 server 后用设置页填，不需要手写 `.env`：
+启动 server 后可用扩展配置 API，或从设置页填写官方扩展的兼容配置。
 
 1. `cargo run` 启动 server（默认 `127.0.0.1:5266`）；
 2. 浏览器打开 `http://127.0.0.1:5266/settings`，输 API Key 登录（未改过就是 `guyu`）；
-3. 按分组填写凭据，最少要填搜索、转存、下载、通知四段，点播才走得下去：
+3. 按方案中使用的扩展填写配置。常用点播方案需要下面几组。
 
 | 变量 | 用途 |
 | --- | --- |
-| `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | 搜索 |
+| `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | 搜索、校验 |
 | `QUARK_COOKIE` | 夸克转存 |
 | `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | 下载 |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | 入库验证 |
 
-4. 保存后**重启 server** 生效；`GUYU_API_KEY` 也在这里换成随机长串。
+4. 保存配置，确认每个扩展的声明主机，分别批准 `http.fetch`、需要的暂存操作和 `kv.self`。官方扩展之间也各自批准，例如同样使用 PanSou 的搜索与校验。接口及示例见[配置参考](/docs/configuration/#配置并批准扩展)。
 
-想继续用环境变量也可以：复制 `.env.example` 为 `.env` 填写。`.env` 永不进 git，也不会被插件直接读到——插件只能拿到自己 `manifest.yaml` 里 `env_keys` 声明过的变量。
+也可通过 `.env.example` 创建本地 `.env`，为官方扩展提供回退配置。`.env` 永不进 git。配置 URL 后需要显式批准主机。
 
-## 5. 启动 server
+## 5. 确认宿主正在运行
 
-```sh
-cargo run
-```
-
-默认监听 `127.0.0.1:5266`、API Key 为 `guyu`，可用 `GUYU_LISTEN_ADDR` / `GUYU_API_KEY` 修改。保持它运行，另开一个终端做下一步。
+默认监听 `127.0.0.1:5266`，可用 `GUYU_LISTEN_ADDR` 修改。保持第 4 节启动的宿主运行，另开一个终端提交任务。若已修改 `GUYU_API_KEY`，让客户端使用当前 Key。
 
 ## 6. 提交一次点播
 
@@ -104,7 +100,7 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto
 
 ```text
 on-demand <剧名> [集号或区间，如 203 / 1-5]
-  --strategy <user-choice|auto|ai>   决策策略插件，缺省用默认 decider
+  --strategy <user-choice|auto|ai>   覆盖方案中的决策步骤
   --link <分享链接>                  跳过搜索，直接处理这个链接
   --kind <tv|movie|anime>            媒体类型，缺省由 server 按 ANIME_TITLES 判断
   --url <server 地址>                缺省用 GUYU_LISTEN_ADDR
@@ -124,14 +120,14 @@ curl -s -X POST http://127.0.0.1:5266/api/v1/tasks \
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" http://127.0.0.1:5266/api/v1/tasks/42
 ```
 
-缺少 token 或 token 不对返回 401。任务能否一路走到 `done` 取决于第 4 节的凭据，没填的话会在对应阶段进入 `failed`，这是预期行为。事件订阅、Webhook、幂等与错误处理见[接入方开发指南](/docs/integration/)，全部接口见 [API 参考](/api/)。
+缺少 token 或 token 不对返回 401。任务能否一路走到 `done` 取决于第 4 节的凭据与能力批准，扩展调用被拒时可从任务查询失败原因。事件订阅、Webhook、幂等与错误处理见[接入方开发指南](/docs/integration/)，全部接口见 [API 参考](/api/)。
 
-**这一步依赖真实凭据。** 2026-12-08 在 xuwe-250 的三件套上跑通了第 201、202 集：转存 → 下载 → 发布到 NAS → Jellyfin 索引完成，最后一行是 `任务 N 阶段:done 进度:100% 消息:完成`。失败时先看[运行与排障](/docs/operations/)，不要先去改代码。
+**这一步依赖真实凭据。** 原调度实现于 2026-12-08 在 xuwe-250 的三件套上跑通了第 201、202 集：转存 → 下载 → 发布到 NAS → Jellyfin 索引完成。失败时先看[运行与排障](/docs/operations/)，不要先去改代码。
 
 ## 完成标志
 
-- [ ] `dist/extensions/` 里 10 个插件都有 `.wasm` 和 `manifest.yaml`
-- [ ] `doctor` 输出 `10 个插件已加载`
-- [ ] `.env` 里四段凭据已填，且没有提交进 git
+- [ ] `dist/extensions/` 里 10 个扩展都有 `.wasm` 和 `manifest.yaml`
+- [ ] `doctor` 输出 `10 个扩展已加载`
+- [ ] 方案中各扩展的凭据已保存，所需能力已批准
 - [ ] `cargo run` 启动 server，`curl /healthz` 返回 `{"status":"ok"}`
 - [ ] `on-demand` 的输出能说明卡在哪一阶段（哪怕失败）

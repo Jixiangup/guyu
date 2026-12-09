@@ -100,7 +100,7 @@ pub fn spawn_dispatcher(
                 }
                 Err(RecvError::Closed) => break,
             };
-            if !published.stage_changed {
+            if !published.notable {
                 continue;
             }
 
@@ -168,7 +168,7 @@ async fn deliver(
 
         let failure = match result {
             Ok(response) if response.status().is_success() => {
-                debug!(%host, task_id = %event.task_id, stage = event.stage.as_str(), "webhook 投递成功");
+                debug!(%host, task_id = %event.task_id, status = event.status.as_str(), "webhook 投递成功");
                 return;
             }
             Ok(response) => format!("对方返回 HTTP {}", response.status()),
@@ -183,7 +183,7 @@ async fn deliver(
             None => warn!(
                 %host,
                 task_id = %event.task_id,
-                stage = event.stage.as_str(),
+                status = event.status.as_str(),
                 "webhook 投递失败，已重试 {} 次仍未成功：{failure}",
                 attempts - 1
             ),

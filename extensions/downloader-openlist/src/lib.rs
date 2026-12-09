@@ -7,7 +7,9 @@
 //! 3. 下载 URL = {OPENLIST_URL}/p{挂载路径}(sign 非空时带 ?sign=),由宿主流式搬运;
 //! 4. 云上 size 与实际字节数不符时报错跳过;清单 size 不符仅告警。
 
-wit_bindgen::generate!({ path: "../../wit", world: "downloader-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use std::fmt::Write as _;
 
@@ -239,14 +241,13 @@ fn download_one(
             listed.join(" | ")
         ));
     };
-    // 宿主的文件接口把相对路径解析到暂存根目录下，所以这里只传文件名；
-    // 再拼上 staging 参数会得到 staging/staging/<文件>，宿主后续整理时就找不到了。
-    let dest = file.name.clone();
-    if let Some(pos) = file.name.rfind('/') {
-        if pos > 0 {
-            filesystem::create_dir_all(&file.name[..pos])
-                .map_err(|e| format!("无法创建暂存子目录:{e}"))?;
-        }
+    // 云盘路径以 `/` 开始，暂存接口接收的是相对路径。
+    let dest = relative.to_string();
+    if let Some((parent, _)) = dest.rsplit_once('/')
+        && !parent.is_empty()
+    {
+        filesystem::create_dir_all(parent)
+            .map_err(|error| format!("无法创建暂存子目录:{error}"))?;
     }
     let url = download_url(base, &mounted, &entry.sign);
     let actual = filesystem::download(
@@ -277,42 +278,53 @@ fn download_one(
         }
     }
     Ok(DownloadedFile {
-        path: file.name.clone(),
+        path: dest,
         size: actual,
     })
 }
 
+fn download(files: Vec<CloudFile>) -> Result<Vec<DownloadedFile>, String> {
+    let cfg = config();
+    let base = env_value(&cfg, "OPENLIST_URL").ok_or_else(|| "未配置 OPENLIST_URL".to_string())?;
+    // OpenList 未开启 API 认证时没有令牌，留空即可：Authorization 头带空值不影响无认证实例。
+    let token = env_value(&cfg, "OPENLIST_TOKEN").unwrap_or_default();
+    let root = env_value(&cfg, "OPENLIST_ROOT").unwrap_or_else(|| "/quark-tv".to_string());
+    let root = root.trim_end_matches('/').to_string();
+    if !root.starts_with('/') {
+        return Err("OPENLIST_ROOT 应填写完整的挂载路径,例如 /quark-tv".to_string());
+    }
+    let mut downloaded = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for file in &files {
+        match download_one(&base, &token, &root, file) {
+            Ok(df) => downloaded.push(df),
+            Err(reason) => failures.push(format!("{}:{reason}", file.name)),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(format!("下载失败:{}", failures.join(";")));
+    }
+    if downloaded.is_empty() {
+        return Err("没有可下载的文件".to_string());
+    }
+    Ok(downloaded)
+}
+
 impl Guest for Component {
-    fn download(
-        files: Vec<CloudFile>,
-        _staging: String,
-        _params: String,
-    ) -> Result<Vec<DownloadedFile>, String> {
-        let cfg = config();
-        let base =
-            env_value(&cfg, "OPENLIST_URL").ok_or_else(|| "未配置 OPENLIST_URL".to_string())?;
-        // OpenList 未开启 API 认证时没有令牌，留空即可：Authorization 头带空值不影响无认证实例。
-        let token = env_value(&cfg, "OPENLIST_TOKEN").unwrap_or_default();
-        let root = env_value(&cfg, "OPENLIST_ROOT").unwrap_or_else(|| "/quark-tv".to_string());
-        let root = root.trim_end_matches('/').to_string();
-        if !root.starts_with('/') {
-            return Err("OPENLIST_ROOT 应填写完整的挂载路径,例如 /quark-tv".to_string());
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::RemoteFiles(files) = input else {
+            return Ok(StepResult::Failed(
+                "downloader-openlist 只接受 remote-files".into(),
+            ));
+        };
+        match download(files) {
+            Ok(files) => Ok(StepResult::Done(StepOutput::LocalFiles(files))),
+            Err(message) => Ok(StepResult::Failed(message)),
         }
-        let mut downloaded = Vec::new();
-        let mut failures: Vec<String> = Vec::new();
-        for file in &files {
-            match download_one(&base, &token, &root, file) {
-                Ok(df) => downloaded.push(df),
-                Err(reason) => failures.push(format!("{}:{reason}", file.name)),
-            }
-        }
-        if !failures.is_empty() {
-            return Err(format!("下载失败:{}", failures.join(";")));
-        }
-        if downloaded.is_empty() {
-            return Err("没有可下载的文件".to_string());
-        }
-        Ok(downloaded)
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("downloader-openlist 没有动作 {name}"))
     }
 }
 

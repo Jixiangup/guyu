@@ -102,7 +102,17 @@ pub fn doctor() -> Result<()> {
             None => "未配置",
         }
     );
-    let extensions = ExtensionRegistry::load(&config, state)?;
+    let extensions = ExtensionRegistry::load(&config, state.clone())?;
+    if extensions.count() > 0
+        && let Some(profile) = state.default_profile()?
+    {
+        profile.check(&extensions.declarations())?;
+        println!(
+            "默认方案:     {}（{} 步）",
+            profile.name,
+            profile.steps.len()
+        );
+    }
     println!("== 扩展检查 ==");
     if extensions.count() == 0 {
         println!("  （无扩展：扩展目录为空。先运行 scripts/build-extensions.sh）");

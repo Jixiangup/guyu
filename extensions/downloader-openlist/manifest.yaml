@@ -1,8 +1,22 @@
 name: downloader-openlist
+label: OpenList 下载
 kind: downloader
 abi: guyu:abi@0.1.0
-default: true
+input: remote-files
+output: local-files
+accepts: [openlist]
+needs: [staging-dir]
+capabilities:
+  - id: http.fetch
+  - id: fs.stage.write
+  - id: fs.stage.download
 config:
-  description: "OpenList 下载器（下载到暂存目录，大小核对）"
-  env_keys: [OPENLIST_URL, OPENLIST_TOKEN, OPENLIST_ROOT]
-  http_allowlist: []
+  - key: OPENLIST_URL
+    label: OpenList 地址
+    type: url
+  - key: OPENLIST_TOKEN
+    label: OpenList 令牌
+    type: secret
+  - key: OPENLIST_ROOT
+    label: OpenList 挂载路径
+    type: string

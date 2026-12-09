@@ -1,8 +1,6 @@
 name: decider-auto
+label: 自动选择
 kind: decider
 abi: guyu:abi@0.1.0
-default: false
-config:
-  description: "决策策略：自动选择（追更场景，按偏好排序选第一条）"
-  env_keys: []
-  http_allowlist: []
+input: candidates
+output: choice

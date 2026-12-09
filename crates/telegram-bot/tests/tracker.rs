@@ -1,19 +1,23 @@
 //! 任务消息渲染与回调 token 映射测试，不需要 Telegram 或宿主在线。
 
-use guyu_core::{MediaKind, TaskStage};
+use guyu_core::{MediaKind, RunStatus};
 use jingzhe::CallbackData;
 use telegram_bot::host::{Candidate, TaskView};
 use telegram_bot::tracker::{
-    Action, CallbackTarget, Tracker, candidate_button_text, stage_label, task_text, truncate_chars,
+    Action, CallbackTarget, Tracker, candidate_button_text, status_label, task_text, truncate_chars,
 };
 
-fn task(stage: TaskStage, episode: Option<u32>) -> TaskView {
+fn task(status: RunStatus, episode: Option<u32>) -> TaskView {
     TaskView {
         id: "42".into(),
         title: "凡人修仙传".into(),
         episode,
+        step: None,
+        step_label: None,
+        episodes: Vec::new(),
+        items: Vec::new(),
         kind: MediaKind::Anime,
-        stage,
+        status,
         progress: 35,
         message: None,
         candidates: Vec::new(),
@@ -23,13 +27,13 @@ fn task(stage: TaskStage, episode: Option<u32>) -> TaskView {
 
 #[test]
 fn done_message_has_check() {
-    let text = task_text(&task(TaskStage::Done, Some(203)));
+    let text = task_text(&task(RunStatus::Done, Some(203)));
     assert_eq!(text, "任务 42《凡人修仙传》E203 完成 ✅");
 }
 
 #[test]
 fn failed_message_carries_error() {
-    let mut failed = task(TaskStage::Failed, Some(203));
+    let mut failed = task(RunStatus::Failed, Some(203));
     failed.error = Some("链接失效".into());
     assert_eq!(
         task_text(&failed),
@@ -38,32 +42,58 @@ fn failed_message_carries_error() {
 }
 
 #[test]
-fn running_message_shows_stage_and_progress() {
-    let mut downloading = task(TaskStage::Downloading, Some(1));
+fn running_message_shows_status_and_progress() {
+    let mut downloading = task(RunStatus::Running, Some(1));
     downloading.message = Some("正在下载".into());
     assert_eq!(
         task_text(&downloading),
-        "任务 42《凡人修仙传》E1 下载中 35%（正在下载）"
+        "任务 42《凡人修仙传》E1 运行中 35%（正在下载）"
     );
 }
 
 #[test]
 fn deciding_message_mentions_timeout() {
-    let text = task_text(&task(TaskStage::Deciding, Some(1)));
+    let text = task_text(&task(RunStatus::Parked, Some(1)));
     assert!(text.contains("等待选择候选"), "实际：{text}");
     assert!(text.contains("超时"), "实际：{text}");
 }
 
 #[test]
-fn completion_task_has_no_episode_suffix() {
-    let text = task_text(&task(TaskStage::Searching, None));
-    assert_eq!(text, "任务 42《凡人修仙传》 搜索中 35%");
+fn running_message_prefers_step_name() {
+    let mut downloading = task(RunStatus::Running, Some(1));
+    downloading.step = Some("downloader-openlist".into());
+    downloading.message = Some("正在下载".into());
+    assert_eq!(
+        task_text(&downloading),
+        "任务 42《凡人修仙传》E1 downloader-openlist 35%（正在下载）"
+    );
 }
 
 #[test]
-fn stage_labels_cover_all_stages() {
-    for stage in TaskStage::ALL {
-        assert!(!stage_label(stage).is_empty());
+fn partial_message_shows_the_failed_episode_and_its_reason() {
+    let mut partial = task(RunStatus::Partial, None);
+    partial.episodes = vec![1, 2];
+    partial.items = vec![guyu_core::EpisodeItem {
+        episode: 2,
+        status: guyu_core::ItemStatus::Failed,
+        error: Some("分享缺集".into()),
+    }];
+    assert_eq!(
+        task_text(&partial),
+        "任务 42《凡人修仙传》E1-2 部分完成，失败分集 E2 分享缺集"
+    );
+}
+
+#[test]
+fn completion_task_has_no_episode_suffix() {
+    let text = task_text(&task(RunStatus::Running, None));
+    assert_eq!(text, "任务 42《凡人修仙传》 运行中 35%");
+}
+
+#[test]
+fn status_labels_cover_all_statuses() {
+    for status in RunStatus::ALL {
+        assert!(!status_label(status).is_empty());
     }
 }
 

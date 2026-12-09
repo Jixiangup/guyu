@@ -38,7 +38,7 @@ cargo run -p guyu-cli -- doctor
 | 参数 | 说明 |
 | --- | --- |
 | `<title>` | 剧名/片名，必填 |
-| `[episodes]` | 集号或区间（`203`、`1-5`、`1-3,7`），最多一次 100 集；缺省 = 补缺集，需要安装 metadata 插件 |
+| `[episodes]` | 集号或区间（`203`、`1-5`、`1-3,7`），最多一次 100 集；缺省 = 补缺集，需要安装 metadata 扩展 |
 | `--strategy <name>` | 决策策略扩展（`user-choice` / `auto` / `ai`），应用到区间里的每个任务 |
 | `--link <url>` | 直接给分享链接，跳过搜索 |
 | `--kind <tv\|movie\|anime>` | 媒体类型；缺省由 server 按 `ANIME_TITLES` 判定 |

@@ -29,18 +29,14 @@ pub fn load_manifests(dir: &Path) -> Result<Vec<LoadedManifest>> {
         }
         let raw = std::fs::read_to_string(&mpath)
             .with_context(|| format!("无法读取 manifest:{}", mpath.display()))?;
-        let manifest: ExtensionManifest = serde_yaml::from_str(&raw)
+        let manifest = ExtensionManifest::parse(&raw)
             .with_context(|| format!("manifest 解析失败:{}", mpath.display()))?;
-        if let Err(e) = manifest.check_abi() {
-            tracing::warn!("{}", e);
-            continue;
-        }
         let Some(component_path) = std::fs::read_dir(entry.path())?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|x| x == "wasm"))
         else {
-            tracing::debug!("扩展 {} 尚无 .wasm 产物,跳过", manifest.name);
+            tracing::debug!(extension = %manifest.declaration.name, "扩展尚无 WASM 产物，跳过");
             continue;
         };
         out.push(LoadedManifest {

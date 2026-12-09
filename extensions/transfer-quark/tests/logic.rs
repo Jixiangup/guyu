@@ -3,7 +3,7 @@
 //! 这些函数不碰网络与宿主能力，可以在宿主上直接跑，不需要 wasm 运行时。
 
 use guyu_transfer_quark::{
-    ShareEntry, category_name, episode_number, is_video, parse_share, select,
+    ShareEntry, category_name, episode_number, is_video, parse_share, select, select_episodes,
 };
 
 fn entry(name: &str, size: u64, dir: bool) -> ShareEntry {
@@ -76,6 +76,10 @@ fn select_prefers_exact_episode_file() {
     let picked = select(&share, Some(203), &[]);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].name, "凡人修仙传.S01E203.mkv");
+    let many = select_episodes(&share, &[202, 203]);
+    assert_eq!(many.len(), 2);
+    assert_eq!(many[0].name, "凡人修仙传.S01E202.mkv");
+    assert_eq!(many[1].name, "凡人修仙传.S01E203.mkv");
 }
 
 #[test]

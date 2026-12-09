@@ -10,13 +10,15 @@
 //!
 //! e) 指定了集号时，再逐个查看夸克分享的实际内容（分享详情接口不需要登录），
 //!    只保留真的含有目标集文件的候选，并把命中的文件名写进 `files`。已经被清空或取消的分享、
-//!    只有别的集的分享都会在这里被剔除，决策插件不会再选到它们。查看次数与命中数量都有上限。
+//!    只有别的集的分享都会在这里被剔除，决策扩展不会再选到它们。查看次数与命中数量都有上限。
 //!
 //! 集号识别参考 crates/core/src/organizer.rs:85-127 的 episode_number 的简化移植，
 //! 支持 S01E201、EP201、第201集、201.mkv 四种形式。
 //! 本扩展为同步纯逻辑：网络一律走宿主注入的 `http.fetch`。
 
-wit_bindgen::generate!({ path: "../../wit", world: "validator-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use std::{cmp::Reverse, collections::HashSet, path::Path, sync::LazyLock};
 
@@ -464,7 +466,7 @@ fn find_episode_files(
 /// 本地过滤：指定集号时剔除**明显不含**目标集的候选——
 /// - 非夸克分享：当前转存链路（transfer-quark）只支持夸克，留着也走不下去；
 /// - 能识别出集号（files 或 title）但都不等于目标集的候选，例如只含第 200 集的分享。
-/// 识别不出任何集号的保留（全集包/未知命名），交给后面的真实内容查看与决策插件。
+/// 识别不出任何集号的保留（全集包/未知命名），交给后面的真实内容查看与决策扩展。
 /// 纯函数不写日志（原生单测里没有宿主 log 实现），剔除统计由调用方记录。
 pub fn local_episode_filter(candidates: Vec<Candidate>, target: u32) -> Vec<Candidate> {
     candidates
@@ -525,64 +527,80 @@ fn inspect_candidates(candidates: Vec<Candidate>, episode: u32) -> Vec<Candidate
     kept
 }
 
-impl Guest for Component {
-    fn validate(q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>, String> {
-        // b) 规则过滤：title 是 sample/trailer/预告 的候选剔除；文件名是这些词的剔除
-        let mut candidates: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|c| !is_noise(&c.title))
-            .filter_map(|mut c| {
-                let had_files = !c.files.is_empty();
-                c.files.retain(|f| !is_noise(f));
-                if had_files && c.files.is_empty() {
+fn validate(q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>, String> {
+    // b) 规则过滤：title 是 sample/trailer/预告 的候选剔除；文件名是这些词的剔除
+    let mut candidates: Vec<Candidate> = candidates
+        .into_iter()
+        .filter(|c| !is_noise(&c.title))
+        .filter_map(|mut c| {
+            let had_files = !c.files.is_empty();
+            c.files.retain(|f| !is_noise(f));
+            if had_files && c.files.is_empty() {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+
+    // a) 链接检测：PANSOU_BASE_URL 已配置时剔除失效链接（API 不可用时跳过）
+    if let Some(base) = env_get("PANSOU_BASE_URL")
+        && (base.starts_with("http://") || base.starts_with("https://"))
+    {
+        let token = match (env_get("PANSOU_USER"), env_get("PANSOU_PASSWORD")) {
+            (Some(user), Some(password)) => match pansou_login(&base, &user, &password) {
+                Ok(token) => Some(token),
+                Err(error) => {
+                    log::warn(&format!("PanSou 登录失败,链接检测将不带认证:{error}"));
                     None
-                } else {
-                    Some(c)
                 }
-            })
-            .collect();
-
-        // a) 链接检测：PANSOU_BASE_URL 已配置时剔除失效链接（API 不可用时跳过）
-        if let Some(base) = env_get("PANSOU_BASE_URL")
-            && (base.starts_with("http://") || base.starts_with("https://"))
-        {
-            let token = match (env_get("PANSOU_USER"), env_get("PANSOU_PASSWORD")) {
-                (Some(user), Some(password)) => match pansou_login(&base, &user, &password) {
-                    Ok(token) => Some(token),
-                    Err(error) => {
-                        log::warn(&format!("PanSou 登录失败,链接检测将不带认证:{error}"));
-                        None
-                    }
-                },
-                _ => None,
-            };
-            let bad = check_links(&base, token.as_deref(), &candidates);
-            if !bad.is_empty() {
-                log::info(&format!("链接检测剔除 {} 个失效候选", bad.len()));
-                candidates.retain(|c| !bad.contains(&c.share_url));
-            }
+            },
+            _ => None,
+        };
+        let bad = check_links(&base, token.as_deref(), &candidates);
+        if !bad.is_empty() {
+            log::info(&format!("链接检测剔除 {} 个失效候选", bad.len()));
+            candidates.retain(|c| !bad.contains(&c.share_url));
         }
+    }
 
-        // a2) 指定了集号时：先本地剔除明显不含该集的候选（非夸克/集号不匹配），
-        //     再查看夸克分享的真实内容，只保留含该集的候选
-        if let Some(target) = q.episode {
-            let before = candidates.len();
-            candidates = local_episode_filter(candidates, target);
-            let dropped = before.saturating_sub(candidates.len());
-            if dropped > 0 {
-                log::info(&format!(
-                    "本地过滤剔除 {dropped} 个不含第 {target} 集的候选"
-                ));
-            }
-            candidates = inspect_candidates(candidates, target);
+    // a2) 指定了集号时：先本地剔除明显不含该集的候选（非夸克/集号不匹配），
+    //     再查看夸克分享的真实内容，只保留含该集的候选
+    if let Some(target) = q.episode {
+        let before = candidates.len();
+        candidates = local_episode_filter(candidates, target);
+        let dropped = before.saturating_sub(candidates.len());
+        if dropped > 0 {
+            log::info(&format!(
+                "本地过滤剔除 {dropped} 个不含第 {target} 集的候选"
+            ));
         }
+        candidates = inspect_candidates(candidates, target);
+    }
 
-        // c) 排序：episode 匹配优先 → 全集/集数更多 → 大小降序
-        let target = q.episode;
-        candidates.sort_by_key(|c| rank(c, target));
+    // c) 排序：episode 匹配优先 → 全集/集数更多 → 大小降序
+    let target = q.episode;
+    candidates.sort_by_key(|c| rank(c, target));
 
-        // d) 同 share_url 去重
-        Ok(dedup(candidates))
+    // d) 同 share_url 去重
+    Ok(dedup(candidates))
+}
+
+impl Guest for Component {
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Candidates(batch) = input else {
+            return Ok(StepResult::Failed(
+                "validator-pansou 只接受 candidates".into(),
+            ));
+        };
+        match validate(batch.query, batch.items) {
+            Ok(items) => Ok(StepResult::Done(StepOutput::Candidates(items))),
+            Err(message) => Ok(StepResult::Failed(message)),
+        }
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("validator-pansou 没有动作 {name}"))
     }
 }
 

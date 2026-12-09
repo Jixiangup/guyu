@@ -13,7 +13,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
-use guyu_core::{Candidate, MediaKind, TaskRequest, TaskStage, local_episodes};
+use guyu_core::{
+    Candidate, EpisodeItem, ItemStatus, MediaKind, RunStatus, ScheduleStatus, TaskRequest,
+    local_episodes, run_status,
+};
 
 use crate::{
     config::Config,
@@ -40,8 +43,13 @@ pub struct TaskView {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<u32>,
+    /// 每一集的状态。单集任务也有一项，方便客户端不用再看 `episode`。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<EpisodeItem>,
     pub kind: MediaKind,
-    pub stage: TaskStage,
+    pub status: RunStatus,
     pub progress: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -51,8 +59,44 @@ pub struct TaskView {
     pub chosen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_label: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+fn task_status(record: &TaskRecord) -> RunStatus {
+    let items = if record.items.is_empty() {
+        episode_items(record)
+    } else {
+        record.items.clone()
+    };
+    run_status(record.schedule, &items)
+}
+
+fn episode_items(record: &TaskRecord) -> Vec<EpisodeItem> {
+    let status = match record.schedule {
+        ScheduleStatus::Done => ItemStatus::Done,
+        ScheduleStatus::Failed | ScheduleStatus::Cancelled => ItemStatus::Failed,
+        ScheduleStatus::Queued => ItemStatus::Pending,
+        ScheduleStatus::Running | ScheduleStatus::Parked => ItemStatus::Running,
+    };
+    let error = match status {
+        ItemStatus::Failed => record.error.clone(),
+        _ => None,
+    };
+    record
+        .req
+        .episodes
+        .iter()
+        .map(|episode| EpisodeItem {
+            episode: *episode,
+            status,
+            error: error.clone(),
+        })
+        .collect()
 }
 
 impl From<&TaskRecord> for TaskView {
@@ -61,13 +105,21 @@ impl From<&TaskRecord> for TaskView {
             id: record.id.clone(),
             title: record.req.title.clone(),
             episode: record.req.episode,
+            episodes: record.req.episodes.clone(),
+            items: if record.items.is_empty() {
+                episode_items(record)
+            } else {
+                record.items.clone()
+            },
             kind: record.req.kind,
-            stage: record.stage,
+            status: task_status(record),
             progress: record.progress,
             message: record.message.clone(),
             candidates: record.candidates.clone(),
             chosen: record.chosen.clone(),
             error: record.error.clone(),
+            step: record.step.clone(),
+            step_label: record.step_label.clone(),
             created_at: record.created_at,
             updated_at: record.updated_at,
         }
@@ -205,6 +257,7 @@ struct TaskCreate {
     title: String,
     kind: Option<MediaKind>,
     episode: Option<u32>,
+    episodes: Option<Vec<u32>>,
     decision_strategy: Option<String>,
     share_url: Option<String>,
     decision_params: Option<String>,
@@ -240,27 +293,67 @@ fn validate_episode(episode: u32) -> Result<u32, ApiError> {
     Ok(episode)
 }
 
+fn normalize_episodes(
+    episode: Option<u32>,
+    episodes: Option<Vec<u32>>,
+) -> Result<Vec<u32>, ApiError> {
+    if episode.is_some() && episodes.is_some() {
+        return Err(
+            ApiError::unprocessable("invalid_field", "episode 和 episodes 只能填一个")
+                .with_details(field_details("episodes", "与 episode 重复")),
+        );
+    }
+    let mut numbers = Vec::new();
+    if let Some(episode) = episode {
+        numbers.push(validate_episode(episode)?);
+    }
+    if let Some(episodes) = episodes {
+        if episodes.is_empty() {
+            return Err(
+                ApiError::unprocessable("invalid_field", "episodes 不能是空列表")
+                    .with_details(field_details("episodes", "至少要有一集")),
+            );
+        }
+        if episodes.len() > MAX_BATCH_ITEMS {
+            return Err(ApiError::unprocessable(
+                "invalid_field",
+                format!("episodes 最多 {MAX_BATCH_ITEMS} 集"),
+            )
+            .with_details(field_details("episodes", "超出单次上限")));
+        }
+        for episode in episodes {
+            numbers.push(validate_episode(episode)?);
+        }
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    Ok(numbers)
+}
+
 fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, ApiError> {
     let title = validate_title(&create.title)?;
-    let episode = create.episode.map(validate_episode).transpose()?;
+    let mut episodes = normalize_episodes(create.episode, create.episodes)?;
     let kind = create.kind.unwrap_or_else(|| config.media_kind_for(&title));
     let force = create.force.unwrap_or(false);
 
-    // 已有集跳过：指定集号的剧集/动画任务，媒体库里已经有该集就不再重复下载，
-    // 除非 force 强制重新下载替换。补全任务（不带集号）由引擎自己算缺集，不走这里。
-    if !force
-        && kind != MediaKind::Movie
-        && let Some(episode) = episode
-    {
+    // 已有集跳过：指定集号的剧集/动画任务，媒体库里已经有的集不再重复下载，
+    // 除非 force 强制重新下载替换。一集都不用下时返回 409。补全任务不走这里。
+    if !force && kind != MediaKind::Movie && !episodes.is_empty() {
         let have = local_episodes(&config.media_root, &title)
             .map_err(|error| ApiError::internal(format!("读取媒体库失败:{error:#}")))?;
-        if have.contains_key(&(episode as u16)) {
+        episodes.retain(|episode| !have.contains_key(&(*episode as u16)));
+        if episodes.is_empty() {
             return Err(ApiError::conflict(
                 "episode_exists",
-                format!("第 {episode} 集已在媒体库，跳过下载（要替换请带 force）"),
+                "这些集已在媒体库，跳过下载（要替换请带 force）",
             ));
         }
     }
+    let episode = if episodes.len() == 1 {
+        Some(episodes[0])
+    } else {
+        None
+    };
 
     if let Some(url) = &create.share_url {
         let valid = url::Url::parse(url)
@@ -296,6 +389,7 @@ fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, A
     Ok(TaskRequest {
         title,
         episode,
+        episodes,
         kind,
         decision_strategy: create.decision_strategy,
         share_url: create.share_url,
@@ -408,11 +502,14 @@ pub async fn list_tasks(
 ) -> Result<Json<Page<TaskView>>, ApiError> {
     let limit = parse_limit(&params)?;
     let (sort, descending) = parse_sort(&params);
-    let stage = params
-        .get("stage")
+    if params.get("stage").is_some() {
+        return Err(ApiError::invalid_field("stage 已不再使用，请改用 status"));
+    }
+    let status = params
+        .get("status")
         .map(|raw| {
-            TaskStage::parse(raw)
-                .ok_or_else(|| ApiError::invalid_field(format!("stage 不是合法的阶段:{raw}")))
+            raw.parse::<RunStatus>()
+                .map_err(|error| ApiError::invalid_field(error.to_string()))
         })
         .transpose()?;
     let cursor = params.get("cursor").map(str::to_string);
@@ -422,7 +519,7 @@ pub async fn list_tasks(
         .transpose()?;
 
     let query = TaskListQuery {
-        stage,
+        status,
         title_contains: params.get("title").map(str::to_string),
         sort,
         descending,
@@ -487,7 +584,7 @@ pub async fn delete_task(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /api/v1/tasks/{task_id}/retry`
+/// `POST /api/v1/tasks/{task_id}/retry`。对已结束的 partial 任务，只重新排队失败分集。
 pub async fn retry_task(
     State(app): State<AppState>,
     ApiPath(task_id): ApiPath<String>,

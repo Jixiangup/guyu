@@ -1,8 +1,17 @@
 name: transfer-quark
+label: 夸克转存
 kind: transfer
 abi: guyu:abi@0.1.0
-default: true
+input: choice
+output: remote-files
+produces: openlist
+capabilities:
+  - id: http.fetch
+    hosts: [pan.quark.cn, drive.quark.cn, drive-h.quark.cn]
 config:
-  description: "夸克 Cookie 转存（分享链接保存到中转目录）"
-  env_keys: [QUARK_COOKIE, QUARK_STAGE_FID]
-  http_allowlist: [pan.quark.cn, drive.quark.cn, drive-h.quark.cn]
+  - key: QUARK_COOKIE
+    label: 夸克 Cookie
+    type: secret
+  - key: QUARK_STAGE_FID
+    label: 夸克中转目录 ID
+    type: string

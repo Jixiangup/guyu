@@ -1,76 +1,12 @@
 package guyu:abi;
 
-world search-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  use types.{search-query, candidate};
-  export perform-search: func(q: search-query) -> result<list<candidate>, string>;
-}
-
-world validator-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  use types.{search-query, candidate};
-  export validate: func(q: search-query, candidates: list<candidate>) -> result<list<candidate>, string>;
-}
-
-world decider-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  use types.{decision-context, decision};
-  export decide: func(ctx: decision-context) -> result<decision, string>;
-}
-
-world transfer-extension {
+world extension {
   import types;
   import kv;
   import http;
   import log;
   import filesystem;
-  use types.{candidate, transfer-result};
-  export transfer: func(c: candidate, dest: string, params: string) -> result<transfer-result, string>;
-}
-
-world downloader-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  import filesystem;
-  use types.{cloud-file, downloaded-file};
-  export download: func(files: list<cloud-file>, staging: string, params: string) -> result<list<downloaded-file>, string>;
-}
-
-world metadata-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  use types.{media-kind, series-info};
-  export lookup: func(title: string, kind: media-kind, params: string) -> result<series-info, string>;
-}
-
-world publisher-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  import filesystem;
-  use types.{published-file};
-  export publish: func(files: list<published-file>, params: string) -> result<_, string>;
-}
-
-world notifier-extension {
-  import types;
-  import kv;
-  import http;
-  import log;
-  export notify-scan: func(lib: string, params: string) -> result<_, string>;
-  export verify-indexed: func(path: string, params: string) -> result<bool, string>;
+  use types.{step-input, step-result, call-context};
+  export run: func(input: step-input, ctx: call-context) -> result<step-result, string>;
+  export act: func(name: string, ctx: call-context) -> result<string, string>;
 }

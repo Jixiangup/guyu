@@ -102,16 +102,18 @@ paths:
       description: |
         游标分页。`next_cursor` 为 `null` 表示已到末页。
         过滤参数为空字符串与不传等价，都表示该条件不参与过滤。
-        `stage` 不是合法阶段时返回 400 `invalid_field`；`cursor` 无效返回 400 `invalid_cursor`。
+        用 `status` 过滤调度状态。`stage` 已不再接受，传入非空值返回 400 `invalid_field`。
+        `status` 不合法时同样返回 400 `invalid_field`；`cursor` 无效返回 400 `invalid_cursor`。
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
-        - name: stage
+        - name: status
           in: query
-          description: 按阶段过滤；不传或传空字符串表示不过滤。
+          description: 按调度状态过滤；不传或传空字符串表示不过滤。不合法时返回 400 `invalid_field`。
           required: false
           schema:
-            $ref: '#/components/schemas/TaskStage'
+            type: string
+            enum: [queued, running, parked, partial, done, failed, cancelled]
         - name: title
           in: query
           description: 按标题子串匹配；不传或传空字符串表示不过滤。
@@ -155,7 +157,7 @@ paths:
         带 `Idempotency-Key` 时，24 小时内同键同请求体返回首次的响应并附 `Idempotent-Replayed: true`；
         同键不同请求体返回 409 `idempotency_key_reused`。只缓存成功响应，失败的请求可以原样重试。
 
-        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；`tv`/`anime` 不传 `episode` 就是补全任务，没有安装 metadata 插件时返回 422 `episode_required`；
+        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；`tv`/`anime` 不传 `episode` 就是补全任务，没有安装 metadata 扩展时返回 422 `episode_required`；
         `title` 为空或超过 200 个字符返回 422 `invalid_field`。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -257,8 +259,8 @@ paths:
       operationId: retryTask
       summary: 重试任务
       description: |
-        只允许对 `failed` 阶段的任务重试：任务重置为 `queued`，候选与已选择的候选都被清空。
-        其它阶段返回 409 `task_not_failed`。命令资源不接受请求体。
+        重试 `failed` 或 `partial` 任务后回到 `queued`。已有的成功分集保留，只有失败分集会重跑。
+        其它状态返回 409 `task_not_failed`。命令资源不接受请求体。
       responses:
         '202':
           description: 已重新入队
@@ -278,7 +280,7 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '409':
-          description: 任务不在 `failed` 阶段。`error.code` 为 `task_not_failed`。
+          description: 任务状态不允许重试。`error.code` 为 `task_not_failed`。
           content:
             application/json:
               schema:
@@ -288,7 +290,7 @@ paths:
                   value:
                     error:
                       code: task_not_failed
-                      message: 任务 42 当前阶段是 downloading，只有 failed 的任务可以重试
+                      message: 任务 42 当前正在运行，只有 failed 或 partial 的任务可以重试
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -501,7 +503,7 @@ paths:
         `fields` 只允许 `title` 与 `episode`，其它字段返回 422 `field_not_batchable`；
         同一请求内 `id` 重复返回 422 `duplicate_id`。这几类错误让整个请求失败，不返回 `results`。
 
-        只允许修改处于 `queued` 或 `failed` 的任务。运行中的任务（`searching` 到 `notifying`，含 `deciding`）
+        只允许修改处于 `queued` 或 `failed` 的任务。其余还没结束的任务
         该条返回 409 `task_running`；`done`、`cancelled` 的任务该条返回 409 `task_finished`。
         元素自身校验失败（例如 `title` 为空）该条返回 422 `invalid_field`。成功的元素是 200。
       parameters:
@@ -630,6 +632,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/EventTaskId'
         - $ref: '#/components/parameters/EventStage'
+        - $ref: '#/components/parameters/EventStatus'
       responses:
         '101':
           description: 已切换到 WebSocket 协议。之后连接上的 text 帧是下面三种 JSON 之一，服务端发 `TaskEvent` 与 `WebSocketPong`，客户端发 `WebSocketPing`。
@@ -644,13 +647,14 @@ paths:
                 event:
                   value:
                     task_id: '42'
-                    stage: downloading
+                    status: running
+                    step: downloader-openlist
                     progress: 35
                     message: 正在下载
                     at: 1796630760000
         '400':
           description: |
-            `stage` 不是合法阶段（`invalid_field`），或握手请求不合法（`invalid_websocket_handshake`）。
+            `stage` 已不再接受（`invalid_field`），或握手请求不合法（`invalid_websocket_handshake`）。
           content:
             application/json:
               schema:
@@ -660,9 +664,7 @@ paths:
                   value:
                     error:
                       code: invalid_field
-                      message: stage 不是合法阶段
-                      details:
-                        stage: 可选值为 queued、searching、validating、deciding、transferring、downloading、organizing、publishing、notifying、done、failed、cancelled
+                      message: stage 已不再使用，请改用 status
         '401':
           $ref: '#/components/responses/Unauthorized'
         '405':
@@ -701,6 +703,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/EventTaskId'
         - $ref: '#/components/parameters/EventStage'
+        - $ref: '#/components/parameters/EventStatus'
       responses:
         '200':
           description: 事件流，连接保持打开
@@ -805,6 +808,187 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+
+  /api/v1/profile:
+    get:
+      tags: [配置]
+      operationId: getDefaultProfile
+      summary: 读取默认方案
+      responses:
+        '200':
+          $ref: '#/components/responses/Profile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [配置]
+      operationId: replaceDefaultProfile
+      summary: 设置新任务使用的默认方案
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Profile'
+      responses:
+        '200':
+          $ref: '#/components/responses/Profile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          description: 方案无效，或者扩展不存在或交接的产物不兼容。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/extensions/{extension_id}:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+    get:
+      tags: [配置]
+      operationId: getExtension
+      summary: 读取扩展声明和可批准的能力范围
+      responses:
+        '200':
+          description: 扩展声明，含配置字段定义及当前可批准的域名，不含配置值。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, label, abi, input, output]
+                properties:
+                  name: { type: string }
+                  label: { type: string }
+                  abi: { type: string, const: 'guyu:abi@0.1.0' }
+                  input: { type: string }
+                  output: { type: string }
+                  capabilities:
+                    type: array
+                    items:
+                      type: object
+                      required: [id]
+                      properties:
+                        id: { type: string }
+                        hosts:
+                          type: array
+                          items: { type: string }
+                  config:
+                    type: array
+                    items:
+                      type: object
+                      required: [key, label, type]
+                      properties:
+                        key: { type: string }
+                        label: { type: string }
+                        type: { enum: [string, secret, number, bool, url, enum] }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/extensions/{extension_id}/config:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+    get:
+      tags: [配置]
+      operationId: getExtensionConfig
+      summary: 读取扩展的生效配置
+      responses:
+        '200':
+          $ref: '#/components/responses/ExtensionConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [配置]
+      operationId: replaceExtensionConfig
+      summary: 替换扩展的保存值
+      description: 缺失、空字符串或 null 移除该项保存值。配置必须符合扩展声明。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties:
+                type: [string, number, boolean, 'null']
+      responses:
+        '200':
+          $ref: '#/components/responses/ExtensionConfig'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: 配置值不符合扩展声明。
+
+  /api/v1/extensions/{extension_id}/grants:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+    get:
+      tags: [配置]
+      operationId: getExtensionGrants
+      summary: 读取扩展的能力批准
+      responses:
+        '200':
+          $ref: '#/components/responses/ExtensionGrants'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [配置]
+      operationId: replaceExtensionGrants
+      summary: 替换扩展的能力批准
+      description: 提交空对象撤销全部能力。域名必须在扩展声明的当前范围内。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionGrants'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExtensionGrants'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: 批准包含未声明能力或越界的域名，原批准保持有效。
+
+  /api/v1/extensions/{extension_id}/actions/{action_id}:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+      - name: action_id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [配置]
+      operationId: runExtensionAction
+      summary: 执行扩展声明的动作
+      responses:
+        '200':
+          description: 动作执行结果。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: 扩展动作执行失败。
 
   /api/v1/config/test:
     post:
@@ -1012,7 +1196,7 @@ webhooks:
               failed:
                 value:
                   task_id: '42'
-                  stage: failed
+                  status: failed
                   progress: 35
                   error: 下载的文件大小与网盘记录不一致
                   at: 1796630880000
@@ -1031,6 +1215,12 @@ components:
         会话 Cookie（`guyu_session`）代替。
 
   parameters:
+    ExtensionId:
+      name: extension_id
+      in: path
+      required: true
+      schema: { type: string }
+
     TaskId:
       name: task_id
       in: path
@@ -1087,10 +1277,20 @@ components:
       in: query
       required: false
       description: |
-        只订阅这个阶段的事件，按「事件的阶段」匹配；不传或传空字符串表示不过滤。
-        不是合法阶段返回 400 `invalid_field`。
+        已不再接受。传入非空值返回 400 `invalid_field`，请改用 `status`。
       schema:
-        $ref: '#/components/schemas/TaskStage'
+        type: string
+
+    EventStatus:
+      name: status
+      in: query
+      required: false
+      description: |
+        只订阅这个调度状态的事件：`queued`、`running`、`parked`、`partial`、`done`、`failed`、`cancelled`。
+        不传或传空字符串表示不过滤。不合法时返回 400 `invalid_field`。
+      schema:
+        type: string
+        enum: [queued, running, parked, partial, done, failed, cancelled]
 
     IdempotencyKey:
       name: Idempotency-Key
@@ -1102,6 +1302,29 @@ components:
         maxLength: 255
 
   responses:
+    Profile:
+      description: 已保存的默认方案。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Profile'
+
+    ExtensionConfig:
+      description: 扩展的生效配置，省略 `secret` 字段。
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties:
+              type: [string, number, boolean]
+
+    ExtensionGrants:
+      description: 扩展已保存的能力批准。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ExtensionGrants'
+
     TaskCreated:
       description: 已创建
       headers:
@@ -1125,7 +1348,7 @@ components:
                 title: 凡人修仙传
                 episode: 203
                 kind: anime
-                stage: queued
+                status: queued
                 progress: 0
                 created_at: 1796630700000
                 updated_at: 1796630700000
@@ -1184,7 +1407,7 @@ components:
                     colour: 未知字段
 
     InvalidQuery:
-      description: 查询参数无效。`error.code` 为 `invalid_cursor`（游标无效）或 `invalid_field`（例如 `stage` 不是合法阶段）。
+      description: 查询参数无效。`error.code` 为 `invalid_cursor`（游标无效）或 `invalid_field`（例如 `status` 不是合法调度状态，或仍传了已删除的 `stage`）。
       content:
         application/json:
           schema:
@@ -1199,9 +1422,7 @@ components:
               value:
                 error:
                   code: invalid_field
-                  message: stage 不是合法阶段
-                  details:
-                    stage: 可选值为 queued、searching、validating、deciding、transferring、downloading、organizing、publishing、notifying、done、failed、cancelled
+                  message: stage 已不再使用，请改用 status
 
     Unauthorized:
       description: 未认证。缺少 `Authorization` 头或 token 无效。`error.code` 为 `unauthorized`。
@@ -1394,42 +1615,42 @@ components:
                   skipped: 1
 
   schemas:
+    Profile:
+      type: object
+      required: [name, steps]
+      properties:
+        name: { type: string }
+        steps:
+          type: array
+          minItems: 1
+          items:
+            oneOf:
+              - type: string
+              - type: object
+                required: [merge]
+                properties:
+                  merge:
+                    type: array
+                    minItems: 2
+                    uniqueItems: true
+                    items: { type: string }
+
+    ExtensionGrants:
+      type: object
+      additionalProperties:
+        type: object
+        required: [granted]
+        properties:
+          granted: { type: boolean }
+          hosts:
+            type: array
+            items: { type: string }
+            description: 仅 `http.fetch` 批准可带域名。
+
     TaskId:
       type: string
       description: 对外任务标识，数字字符串。内部主键不对外暴露。
       examples: ['42']
-
-    TaskStage:
-      type: string
-      description: |
-        管线阶段。任务从 `queued` 开始，按声明顺序推进；`done`、`failed`、`cancelled`
-        是终态。`failed` 可以通过 `/retry` 回到 `queued`，`cancelled` 不可恢复。
-      enum:
-        - queued
-        - searching
-        - validating
-        - deciding
-        - transferring
-        - downloading
-        - organizing
-        - publishing
-        - notifying
-        - done
-        - failed
-        - cancelled
-      x-enum-descriptions:
-        queued: 已入队，等工作线程取走
-        searching: 搜索插件在找候选资源；补全任务的父任务也在这个阶段，`message` 写着当前补到第几集
-        validating: 校验链接有效性，按规则过滤与排序
-        deciding: 决策插件在选候选，可能等待接入方调用 confirm 接口点选
-        transferring: 转存插件把分享内容秒传到网盘中转目录
-        downloading: 下载插件拉取到暂存目录，并核对大小
-        organizing: 宿主内置整理，按命名规则落到媒体库
-        publishing: 发布插件把成品送到媒体库所在的机器；没有安装发布插件时跳过这一阶段
-        notifying: 通知插件触发 Jellyfin 扫描并验证已索引
-        done: 全部阶段完成
-        failed: 某一阶段失败，`error` 给出原因，可重试
-        cancelled: 用户或管理员取消，不可恢复
 
     MediaKind:
       type: string
@@ -1460,7 +1681,15 @@ components:
           type: integer
           minimum: 0
           maximum: 9999
-          description: 指定集数，范围 0 到 9999，超出返回 422 `episode_out_of_range`。`movie` 不需要；`tv`/`anime` 不传表示补全任务：宿主向 metadata 插件查出已播出的集，对媒体库里缺的每一集各建一个子任务（单次最多 `GUYU_COMPLETE_LIMIT` 集），没有安装 metadata 插件时返回 422 `episode_required`。可选字段缺失时省略，不返回 `null`。
+          description: 指定一集，范围 0 到 9999，超出返回 422 `episode_out_of_range`。不能和 `episodes` 同时填。`movie` 不需要；`tv`/`anime` 两个都不传表示补全任务：宿主向 metadata 扩展查出已播出的集，对缺的每一集各建一个子任务（单次最多 `GUYU_COMPLETE_LIMIT` 集），没有安装 metadata 扩展时返回 422 `episode_required`。
+        episodes:
+          type: array
+          maxItems: 100
+          description: 一次任务里的多集。搜索和转存只跑一遍。不能和 `episode` 同时填，也不能是空数组。
+          items:
+            type: integer
+            minimum: 0
+            maximum: 9999
         kind:
           allOf:
             - $ref: '#/components/schemas/MediaKind'
@@ -1511,7 +1740,7 @@ components:
 
     Task:
       type: object
-      required: [id, title, kind, stage, progress, created_at, updated_at]
+      required: [id, title, kind, status, progress, created_at, updated_at]
       properties:
         id:
           $ref: '#/components/schemas/TaskId'
@@ -1520,13 +1749,30 @@ components:
         episode:
           type: integer
           minimum: 0
+        episodes:
+          type: array
+          items: { type: integer, minimum: 0, maximum: 9999 }
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EpisodeItem'
         kind:
           allOf:
             - $ref: '#/components/schemas/MediaKind'
           description: |
             媒体类型。省略时由宿主推断：片名在 `ANIME_TITLES`（逗号分隔、整串精确匹配）里就是 `anime`，否则是 `tv`。
-        stage:
-          $ref: '#/components/schemas/TaskStage'
+        status:
+          type: string
+          enum: [queued, running, parked, partial, done, failed, cancelled]
+          description: |
+            调度状态。业务步骤看 `step`，不要再根据 `stage` 判断是搜索还是转存。
+            分集有成功也有失败时是 `partial`。`parked` 是宿主记下的等待选择，不是从消息文本推断的。
+        step:
+          type: string
+          description: 方案里当前步骤的扩展名，例如 `transfer-quark`。
+        step_label:
+          type: string
+          description: 扩展声明的步骤展示名。
         progress:
           type: integer
           minimum: 0
@@ -1545,7 +1791,7 @@ components:
           description: 最终选中的候选标识。
         error:
           type: string
-          description: 失败原因，仅在 `stage` 为 `failed` 时出现。
+          description: 失败原因，仅在 `status` 为 `failed` 时出现。
         created_at:
           type: integer
           format: int64
@@ -1556,6 +1802,18 @@ components:
           format: int64
           description: 最近更新时间，Unix epoch 毫秒。
           examples: [1796630760000]
+
+    EpisodeItem:
+      type: object
+      required: [episode, status]
+      properties:
+        episode: { type: integer, minimum: 0, maximum: 9999 }
+        status:
+          type: string
+          enum: [pending, running, done, failed]
+        error:
+          type: string
+          description: 失败分集的原因。
 
     Candidate:
       type: object
@@ -1588,12 +1846,26 @@ components:
       description: |
         统一的任务事件。WebSocket 的每个 text 帧、SSE 的 `data`、Webhook 的请求体都是这个结构。
         可选字段缺失时省略，不返回 `null`。连接建立后的快照事件也是这个结构，`at` 取任务的 `updated_at`。
-      required: [task_id, stage, progress, at]
+      required: [task_id, status, progress, at]
       properties:
         task_id:
           $ref: '#/components/schemas/TaskId'
-        stage:
-          $ref: '#/components/schemas/TaskStage'
+        status:
+          type: string
+          enum: [queued, running, parked, partial, done, failed, cancelled]
+          description: |
+            调度状态。等待选择时是 `parked`。分集有成功也有失败时是 `partial`。
+            当前步骤看 `step`，不再返回 `searching`、`downloading` 这类阶段名。
+        step:
+          type: string
+          description: 方案里当前步骤的扩展名。
+        step_label:
+          type: string
+          description: 扩展声明的步骤展示名。
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EpisodeItem'
         progress:
           type: integer
           minimum: 0
@@ -1604,7 +1876,7 @@ components:
           description: 当前阶段的进度描述。
         candidates:
           type: array
-          description: 候选列表。**仅在 `stage` 为 `deciding` 时携带**，接入方据此展示选项，再调用 confirm 接口。
+          description: 候选列表。**仅在 `status` 为 `parked` 时携带**，接入方据此展示选项，再调用 confirm 接口。
           items:
             $ref: '#/components/schemas/Candidate'
         chosen:
@@ -1612,7 +1884,7 @@ components:
           description: 已选定的候选标识。
         error:
           type: string
-          description: 失败原因，仅在 `stage` 为 `failed` 时出现。
+          description: 失败原因，仅在 `status` 为 `failed` 时出现。
         at:
           type: integer
           format: int64
@@ -1796,6 +2068,12 @@ components:
         - method_not_allowed
         - payload_too_large
         - task_not_found
+        - extension_not_found
+        - action_not_found
+        - invalid_profile
+        - invalid_config
+        - invalid_grant
+        - action_failed
         - task_running
         - task_finished
         - task_not_failed
@@ -1816,7 +2094,7 @@ components:
         - upstream_unavailable
       x-enum-descriptions:
         invalid_json: 请求体不是合法 JSON（400）
-        invalid_field: 字段类型错误、出现未知字段或超出取值范围；未知字段与非法 stage 是 400，值校验失败是 422（400 / 422）
+        invalid_field: 字段类型错误、出现未知字段或超出取值范围；未知字段与非法 status 是 400，值校验失败是 422（400 / 422）
         invalid_cursor: cursor 无效，应使用上一页返回的 next_cursor（400）
         missing_field: 必填字段缺失，例如批量更新、批量删除的元素缺 id（400）
         unauthorized: 缺少 Authorization 头或 token 无效（401）
@@ -1825,17 +2103,23 @@ components:
         method_not_allowed: 路径存在但不支持该方法，Allow 头列出支持的方法（405）
         payload_too_large: 请求体超过 1 MiB（413）
         task_not_found: 指定的任务不存在（404）
-        task_running: 任务正在执行（searching 到 notifying，含 deciding），batch-update 不允许修改；只出现在 batch-update 的逐条结果里（409）
+        extension_not_found: 指定扩展未加载（404）
+        action_not_found: 扩展未声明指定动作（404）
+        invalid_profile: 方案依赖的扩展或产物不兼容（422）
+        invalid_config: 配置值不符合声明（422）
+        invalid_grant: 能力未声明或批准范围越界（422）
+        action_failed: 扩展动作执行失败（422）
+        task_running: 任务正在执行（`running` 或 `parked`），batch-update 不允许修改；只出现在 batch-update 的逐条结果里（409）
         task_finished: 任务已进入不允许该操作的终态（409）。cancel 接口里指 done / failed，重复取消 cancelled 不报错；batch-update 里指 done / cancelled
-        task_not_failed: 只有 failed 的任务可以重试（409）
-        task_not_deciding: 任务不在 deciding 阶段，不能确认候选（409）
+        task_not_failed: 只有 failed 或 partial 的任务可以重试（409）
+        task_not_deciding: 任务不在等待选择（`parked`），不能确认候选（409）
         candidate_not_found: 指定的候选不存在（404）
         candidate_already_chosen: 任务已经有选定的候选。多个客户端同时确认时后到者得到它，任务已推进到后续阶段时也是它（409）
         webhook_not_found: 指定的 Webhook 不存在（404）
         invalid_websocket_handshake: WebSocket 握手请求不合法，例如缺少 Upgrade 头或协议版本不受支持（400 / 426）
         idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
         episode_out_of_range: 集数超出 0 到 9999（422）
-        episode_required: tv/anime 没有指定 episode，且没有安装 metadata 插件，无法补全（422）
+        episode_required: tv/anime 没有指定 episode，且没有安装 metadata 扩展，无法补全（422）
         duplicate_id: 同一批量请求内出现重复的 id（422）
         id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）
         field_not_batchable: fields 里出现不在批量白名单（title、episode）内的字段（422）

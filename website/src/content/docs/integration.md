@@ -65,7 +65,7 @@ curl -i "$GUYU_URL/api/v1/tasks"
 
 ## 2. 创建任务与轮询
 
-创建一个任务。`title`（非空，最多 200 个字符）必填，`kind`（`tv` / `movie` / `anime`）可省略、由宿主按 `ANIME_TITLES` 推断，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 插件，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`。指定集号的任务若该集**已在媒体库**，默认返回 409 `episode_exists` 跳过不重复下载，带 `"force": true` 才会重新下载并替换：
+创建一个任务。`title`（非空，最多 200 个字符）必填，`kind`（`tv` / `movie` / `anime`）可省略、由宿主按 `ANIME_TITLES` 推断，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 扩展，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`。指定集号的任务若该集**已在媒体库**，默认返回 409 `episode_exists` 跳过不重复下载，带 `"force": true` 才会重新下载并替换：
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
@@ -81,7 +81,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 HTTP/1.1 201 Created
 location: /api/v1/tasks/42
 
-{"id":"42","title":"凡人修仙传","episode":203,"kind":"anime","stage":"queued","progress":0,"created_at":1796630700000,"updated_at":1796630700000}
+{"id":"42","title":"凡人修仙传","episode":203,"kind":"anime","status":"queued","progress":0,"created_at":1796630700000,"updated_at":1796630700000}
 ```
 
 查询单个任务、按条件列出任务：
@@ -89,49 +89,40 @@ location: /api/v1/tasks/42
 ```sh
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42"
 
-# stage 精确匹配，title 子串匹配，sort 默认 -created_at
+# status 精确匹配，title 子串匹配，sort 默认 -created_at
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
-  "$GUYU_URL/api/v1/tasks?stage=failed&title=凡人&limit=20&sort=-updated_at"
+  "$GUYU_URL/api/v1/tasks?status=failed&title=凡人&limit=20&sort=-updated_at"
 ```
 
-列表是游标分页：把响应里的 `next_cursor` 原样填进下一次请求的 `cursor`，`next_cursor` 为 `null` 就是末页。游标是不透明字符串，不要解析；无效游标返回 400 `invalid_cursor`，丢掉它从首页重来。非法的 `stage` 返回 400 `invalid_field`。
+列表是游标分页：把响应里的 `next_cursor` 原样填进下一次请求的 `cursor`，`next_cursor` 为 `null` 就是末页。游标是不透明字符串，不要解析；无效游标返回 400 `invalid_cursor`，丢掉它从首页重来。非法的 `status` 返回 400 `invalid_field`。
 
-最简单的轮询是每隔几秒读一次任务，直到进入终态（`done`、`failed`、`cancelled`）：
+最简单的轮询是每隔几秒读一次任务，直到进入终态（`done`、`partial`、`failed`、`cancelled`）：
 
 ```sh
 while true; do
-  stage=$(curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42" | jq -r .stage)
-  echo "stage=$stage"
-  case "$stage" in done|failed|cancelled) break ;; esac
+  status=$(curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42" | jq -r .status)
+  echo "status=$status"
+  case "$status" in done|partial|failed|cancelled) break ;; esac
   sleep 5
 done
 ```
 
 轮询是兜底方案：两次读取之间经过的中间阶段你看不到，每次读取还要消耗限流额度。能用 WebSocket 或 SSE 就用它们。
 
-### 批量创建（区间下载）
+### 一项任务处理多集
 
-一次下载多集时用 `POST /api/v1/tasks/batch-create`，一个请求建完整个区间（最多 100 条，超出会被 422 `batch_too_large` 拒绝）：
+将区间展开成集号数组，用 `POST /api/v1/tasks` 提交。`episode` 和 `episodes` 二选一。
 
 ```sh
-curl -i -X POST "$GUYU_URL/api/v1/tasks/batch-create" \
+curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: <每次用户意图一个 UUID>" \
-  -d '{"items":[{"title":"凡人修仙传","kind":"anime","episode":1},
-                {"title":"凡人修仙传","kind":"anime","episode":2},
-                {"title":"凡人修仙传","kind":"anime","episode":3}]}'
+  -d '{"title":"凡人修仙传","kind":"anime","episodes":[1,2,3]}'
 ```
 
-返回 200，`results` 与 `items` 一一对应：成功条带 `id`、状态码 201；失败条带 4xx/422 和 `error`。**逐条独立成败**，创建失败的条目不影响其余条目，把 `results` 里没有 `id` 的条目标出来重发即可：
+响应只有一个任务 ID。任务的 `items` 分别记录每集状态与失败原因。客户端可用 `guyu-core` 的 `EpisodeSet` 解析 `1-5`、`1-3,7` 等输入。
 
-```json
-{"results":[{"index":0,"id":"42","status":201},
-            {"index":1,"status":422,"error":{"code":"episode_out_of_range","message":"..."}}],
- "summary":{"succeeded":1,"failed":1,"skipped":0}}
-```
-
-每个元素单独计一次限流；整批带同一个 `Idempotency-Key` 时，24 小时内重发只返回首次结果。区间语法解析（`1-5`、`1-3,7`）是客户端的事，官方接入方共用 `guyu-core` 的 `EpisodeSet`，各接入方可按自己的输入习惯实现。
+`partial` 任务的分集失败原因可通过 `GET /api/v1/tasks/{id}` 查看。
 
 其它任务操作：
 
@@ -139,7 +130,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks/batch-create" \
 # 取消：done / failed 返回 409 task_finished；已是 cancelled 再取消返回 200（幂等）
 curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42/cancel"
 
-# 重试：仅 failed 可以（重置为 queued，清空候选与选择），成功返回 202；其它阶段 409 task_not_failed
+# 重试 failed 或已结束的 partial 任务，仅处理失败集
 curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks/42/retry"
 
 # 删除：软删除，不存在也返回 204；未结束的任务先取消再删除
@@ -165,7 +156,7 @@ confirm 的检查顺序固定，按返回的 `code` 分支：
 | --- | --- | --- | --- |
 | 1 | `task_not_found` | 404 | 任务不存在 |
 | 2 | `candidate_already_chosen` | 409 | 任务已经有选定候选 |
-| 3 | `task_not_deciding` | 409 | 任务不在 `deciding` 阶段 |
+| 3 | `task_not_deciding` | 409 | 任务未停在 `parked` 等待点选 |
 | 4 | `candidate_not_found` | 404 | 候选 id 不存在 |
 
 多个客户端同时确认时先到先得，后到者拿到 `candidate_already_chosen`，即使任务已经推进到后续阶段也是这个码。对用户来说这不是故障：提示「已被别人选走」，再读一次任务状态即可。
@@ -177,7 +168,8 @@ WebSocket、SSE、Webhook 用**同一个** `TaskEvent` JSON，可选字段缺失
 ```json
 {
   "task_id": "42",
-  "stage": "deciding",
+  "status": "parked",
+  "step": "decider-user-choice",
   "progress": 0,
   "message": "等待选择候选",
   "candidates": [
@@ -191,23 +183,24 @@ WebSocket、SSE、Webhook 用**同一个** `TaskEvent` JSON，可选字段缺失
 | 字段 | 说明 |
 | --- | --- |
 | `task_id` | 任务 id，字符串 |
-| `stage` | `queued`、`searching`、`validating`、`deciding`、`transferring`、`downloading`、`organizing`、`publishing`、`notifying`、`done`、`failed`、`cancelled` |
-| `progress` | 阶段内进度，0 到 100 的整数 |
-| `message` | 可选，当前阶段的描述 |
-| `candidates` | 可选，**只在 `stage` 为 `deciding` 时携带**，元素同候选对象 |
+| `status` | `queued`、`running`、`parked`、`partial`、`done`、`failed`、`cancelled` |
+| `step` | 可选，当前步骤的扩展名 |
+| `progress` | 进度，0 到 100 的整数 |
+| `message` | 可选，当前状态的描述 |
+| `candidates` | 可选，在 `parked` 时携带，元素同候选对象 |
 | `chosen` | 可选，已选定的候选 id |
 | `error` | 可选，`failed` 时的失败原因 |
 | `at` | 事件时间，毫秒时间戳 |
 
 ## 5. WebSocket 订阅（主）
 
-`GET /api/v1/events`，只认 `Authorization: Bearer`。可选 query 过滤：`task_id`（只看一个任务）、`stage`（按事件的阶段匹配）。空字符串等同于不传；非法 `stage` 返回 400 `invalid_field`。
+`GET /api/v1/events`，只认 `Authorization: Bearer`。可选 query 过滤：`task_id`（只看一个任务）、`status`（按调度状态匹配）。空字符串等同于不传；非法 `status` 返回 400 `invalid_field`。
 
 命令行里用 [websocat](https://github.com/vi/websocat) 快速看一眼：
 
 ```sh
 websocat -H "Authorization: Bearer $GUYU_API_KEY" \
-  "ws://127.0.0.1:5266/api/v1/events?stage=deciding"
+  "ws://127.0.0.1:5266/api/v1/events?status=parked"
 ```
 
 连接建立后服务端先补发**快照**：每个匹配任务的最新状态，最多取最近更新的 500 条，快照事件的 `at` 是任务的 `updated_at`。之后推增量事件。
@@ -234,14 +227,14 @@ def confirm(task_id: str, candidate_id: str) -> None:
         timeout=10,
     )
     if response.status_code == 409:
-        print("已被别人选走或任务已离开 deciding：", response.json()["error"]["code"])
+        print("已被别人选走或任务已离开 parked：", response.json()["error"]["code"])
     else:
         response.raise_for_status()
 
 
 async def handle(event: dict) -> None:
-    print(event["task_id"], event["stage"], event["progress"])
-    if event["stage"] == "deciding" and event.get("candidates"):
+    print(event["task_id"], event["status"], event["progress"])
+    if event["status"] == "parked" and event.get("candidates"):
         await asyncio.to_thread(confirm, event["task_id"], event["candidates"][0]["id"])
 
 
@@ -259,7 +252,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-这个示例会对每个 `deciding` 事件自动选第一个候选，仅用于演示。快照和重连都可能让同一个 `deciding` 事件再来一次，真实的接入方要先去重（见[第 12 节](#12-断线重连)）。
+这个示例会对每个 `parked` 事件自动选第一个候选，仅用于演示。快照和重连都可能让同一个 `parked` 事件再来一次，真实的接入方要先去重（见[第 12 节](#12-断线重连)）。
 
 心跳：
 
@@ -283,7 +276,7 @@ curl -N -H "Authorization: Bearer $GUYU_API_KEY" \
 ```text
 event: task
 id: 1
-data: {"task_id":"42","stage":"downloading","progress":35,"message":"正在下载","at":1796630760000}
+data: {"task_id":"42","status":"running","step":"downloader-openlist","progress":35,"message":"正在下载","at":1796630760000}
 
 :
 ```
@@ -329,7 +322,7 @@ Content-Type: application/json
 X-Guyu-Event: task
 X-Guyu-Signature: sha256=<64 位小写十六进制>
 
-{"task_id":"42","stage":"failed","progress":35,"error":"下载的文件大小与网盘记录不一致","at":1796630880000}
+{"task_id":"42","status":"failed","progress":35,"error":"下载的文件大小与网盘记录不一致","at":1796630880000}
 ```
 
 `X-Guyu-Signature` 里的十六进制，是以 webhook 密钥为 key、对**请求体原始字节**做 HMAC-SHA256 的结果。验签必须用收到的原始字节，不能先解析 JSON 再重新序列化，否则空格、字段顺序一变签名就对不上。
@@ -360,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         event = json.loads(body)
-        print(event["task_id"], event["stage"])
+        print(event["task_id"], event["status"])
 
         self.send_response(204)
         self.end_headers()
@@ -377,7 +370,7 @@ HTTPServer(("127.0.0.1", 9000), Handler).serve_forever()
 
 ```sh
 export GUYU_WEBHOOK_SECRET=change-me-to-a-random-string
-printf '%s' '{"task_id":"42","stage":"done","progress":100,"at":1796630940000}' > body.json
+printf '%s' '{"task_id":"42","status":"done","progress":100,"at":1796630940000}' > body.json
 
 signature=$(openssl dgst -sha256 -hmac "$GUYU_WEBHOOK_SECRET" -r body.json | cut -d' ' -f1)
 
@@ -394,20 +387,20 @@ curl -i -X POST http://127.0.0.1:9000/hook \
 
 - 返回任意 2xx 视为成功，**请尽快返回**，耗时的处理放到后台；
 - 失败（非 2xx、超时、连不上）按 1 秒、5 秒、30 秒退避，最多重试 3 次；仍失败只在宿主日志里记一条 `warn`，不影响任务本身；
-- 因为有重试，同一事件可能收到多次，处理要幂等。`(task_id, stage, at)` 可以当作去重键。
+- 因为有重试，同一事件可能收到多次，处理要幂等。`(task_id, status, at)` 可以当作去重键。
 
 ## 8. 背压与节流
 
 宿主对每个事件订阅连接做两件事，接入方要知道它们的后果：
 
 - **节流**：同一任务在同一阶段内的进度更新，最多每 250 毫秒推一次，取最新值。阶段变更立即推送。所以不要期望收到每一个 `progress` 值。
-- **背压**：每个连接有 256 条的有界队列。队列满了丢弃最旧的**进度事件**（同阶段内的 `progress` / `message` 更新）；阶段变更和终态事件（`done`、`failed`、`cancelled`）**不丢**，也不会因为客户端慢而断开连接。
+- **背压**：每个连接有 256 条的有界队列。队列满了丢弃最旧的**进度事件**（同阶段内的 `progress` / `message` 更新）；阶段变更和终态事件（`done`、`partial`、`failed`、`cancelled`）**不丢**，也不会因为客户端慢而断开连接。
 
 对接入方的含义：
 
 - 进度只用来显示，不要拿它做逻辑；真正依赖的是阶段变更和终态；
 - 慢客户端不会被踢，但会丢进度。在事件回调里不要做耗时或阻塞的事，把处理交给队列或线程池；
-- 不需要进度的接入方，可以用 `stage` 过滤，或者改用 Webhook，天然只收阶段变更和终态。
+- 不需要进度的接入方，可以用 `status` 过滤，或者改用 Webhook，天然只收阶段变更和终态。
 
 ## 9. 浏览器与反向代理
 
@@ -467,7 +460,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 | `invalid_json` / `invalid_field` / `missing_field` | 400 / 422 | 请求本身有问题，修正后再发，不要重试 |
 | `invalid_cursor` | 400 | 丢掉游标，从首页重新翻页 |
 | `episode_out_of_range` | 422 | 集数必须在 0 到 9999 |
-| `episode_required` | 422 | tv/anime 没有指定集数，且没有安装 metadata 插件，无法补全 |
+| `episode_required` | 422 | tv/anime 没有指定集数，且没有安装 metadata 扩展，无法补全 |
 | `episode_exists` | 409 | 指定集号的剧集任务，该集已在媒体库；带 `"force": true` 可强制重新下载替换 |
 | `payload_too_large` | 413 | 请求体超过 1 MiB，拆分请求 |
 | `task_not_found` / `candidate_not_found` / `webhook_not_found` | 404 | 资源不存在，不要重试 |
@@ -527,7 +520,7 @@ def call(method: str, path: str, **kwargs) -> requests.Response:
 
 WebSocket 和 SSE 都**没有续传**。每次（重新）连接，服务端都先补发一轮快照，也就是每个匹配任务的最新状态，再推增量。对客户端有三条要求：
 
-1. **容忍重复事件**。快照里的事件你可能已经处理过。用任务的 `(task_id, stage)` 加 `at` 做去重，或者让处理本身幂等，例如「把任务状态更新为 X」天然幂等，「发一条通知消息」则需要先查是否已发过。
+1. **容忍重复事件**。快照里的事件你可能已经处理过。用任务的 `(task_id, status)` 加 `at` 做去重，或者让处理本身幂等，例如「把任务状态更新为 X」天然幂等，「发一条通知消息」则需要先查是否已发过。
 2. **不要假设没有遗漏**。断线期间的中间阶段不会回放，快照只给最新状态。需要完整的阶段历史时，自己在收到每个事件时落盘。
 3. **退避重连**。断开后从 1 秒起指数退避，上限 30 秒左右，并加随机抖动，避免宿主重启时所有客户端同时涌回来。
 
@@ -535,7 +528,7 @@ WebSocket 和 SSE 都**没有续传**。每次（重新）连接，服务端都�
 
 ## 13. 配置接口与设置页
 
-宿主把业务配置（夸克 Cookie、PanSou、OpenList、TMDb、Jellyfin、AI、webhook、补全上限、`GUYU_API_KEY` 等约 23 项）管理在 `GET /api/v1/config` / `PATCH /api/v1/config` 上，浏览器界面是 `/settings`（输 API Key 登录后填表保存）。字段与状态码以 [API 参考](/api/)为准，这里讲怎么用：
+用 `GET /api/v1/config` 和 `PATCH /api/v1/config` 管理宿主设置与官方扩展的兼容配置。也可打开 `/settings`，用 API Key 登录。逐扩展配置优先于同名兼容值。
 
 ```sh
 # 读：stored = 设置页保存值；env_overrides = 被真实环境变量覆盖的键（只读）；
@@ -545,7 +538,7 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/config"
 # 改：局部更新，写空值删除对应条目
 curl -s -X PATCH -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"values":{"QUARK_COOKIE":"<新 Cookie>","ANIME_TITLES":"凡人修仙传"}}' \
+  -d '{"values":{"ANIME_TITLES":"凡人修仙传"}}' \
   "$GUYU_URL/api/v1/config"
 ```
 
@@ -553,9 +546,13 @@ curl -s -X PATCH -H "Authorization: Bearer $GUYU_API_KEY" \
 
 - 保存前服务端做整体校验（越界的 `GUYU_COMPLETE_LIMIT`、不成对的 webhook 等直接 422 `invalid_config`）；
 - 未知键返回 422 `unknown_config_key`；`values` 为空返回 400；
-- **保存即生效**：API Key、补全上限、动画片名下一次读取即新值，扩展凭据重新注入 kv，无需重启（修改 API Key 后需用新 Key 重新登录）；
+- **保存即生效**：API Key、补全上限、动画片名下一次读取即新值，扩展调用读取新配置，无需重启（修改 API Key 后需用新 Key 重新登录）；
 - 优先级：真实环境变量 > 设置页保存值 > `.env` > 默认值。被环境变量覆盖的键在页面上只读；
 - 浏览器调用时用设置页登录得到的会话 Cookie（`guyu_session`）代替 `Authorization` 头。
+
+### 逐扩展配置和批准
+
+扩展资源位于 `/api/v1/extensions/{extension_id}`。读取资源可检查配置声明和可批准的能力范围。对 `/config` 发 GET 或 PUT 读取或整体替换已保存的配置，响应省略 `secret` 原文。对 `/grants` 发 GET 或 PUT 读取或整体替换批准。配置了 URL 仍需显式批准它的主机。请求体和完整流程见[配置参考](/docs/configuration/#配置并批准扩展)。
 
 ### 连通性测试
 

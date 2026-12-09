@@ -1,7 +1,8 @@
-//! 引擎：任务状态机 + 管线阶段执行（搜索→校验→决策→转存→下载→整理→发布→通知）。
+//! 引擎：按任务保存的方案顺序执行扩展，并持久化续跑产物。
 
 use std::{
-    path::PathBuf,
+    collections::HashSet,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     time::Duration,
 };
@@ -13,8 +14,8 @@ use guyu_core::*;
 
 use crate::config::Config;
 use crate::events::event_of;
-use crate::extension::{EngineHandle, ExtensionRegistry, LoadedExtension};
-use crate::state::{State, TaskError, TaskRecord, now_ms};
+use crate::extension::{DownloadProgressFn, EngineHandle, ExtensionRegistry, LoadedExtension};
+use crate::state::{State, TaskError, TaskRecord, TaskStepOutput, now_ms};
 
 /// 提交前就被拒绝的任务：请求本身不合法或当前环境没法安全地执行它。
 #[derive(Debug)]
@@ -33,7 +34,7 @@ impl std::error::Error for RequestRejected {}
 
 /// 不带集号的剧集任务是「补全」任务：按元数据算出缺哪几集，逐集补上。电影没有集号，不算。
 pub fn is_completion(req: &TaskRequest) -> bool {
-    req.episode.is_none() && req.kind != MediaKind::Movie
+    req.episode.is_none() && req.episodes.is_empty() && req.kind != MediaKind::Movie
 }
 
 /// 下载进度消息，例如 `下载 1.93/2.37 GiB · 18.6 MB/s`；总量未知时只显示已下字节。
@@ -128,7 +129,7 @@ impl Engine {
     fn update(
         &self,
         id: &str,
-        stage: TaskStage,
+        schedule: ScheduleStatus,
         progress: u8,
         message: Option<&str>,
         candidates: Option<&[Candidate]>,
@@ -138,30 +139,30 @@ impl Engine {
         match message {
             Some(message) => tracing::info!(
                 task_id = %id,
-                stage = %stage.as_str(),
+                schedule = %schedule.as_str(),
                 progress,
                 message,
-                "任务阶段变更"
+                "任务状态变更"
             ),
             None => tracing::info!(
                 task_id = %id,
-                stage = %stage.as_str(),
+                schedule = %schedule.as_str(),
                 progress,
-                "任务阶段变更"
+                "任务状态变更"
             ),
         }
         self.state
-            .update_task(id, stage, progress, message, candidates, chosen, error)?;
+            .update_task(id, schedule, progress, message, candidates, chosen, error)?;
         self.emit(id);
         Ok(())
     }
 
-    /// 补全任务依赖元数据插件。没有它就拒绝：不知道缺哪几集时，转存会把整个分享一次存进网盘。
+    /// 补全任务依赖元数据扩展。没有它就拒绝：不知道缺哪几集时，转存会把整个分享一次存进网盘。
     pub fn check_request(&self, req: &TaskRequest) -> Result<(), RequestRejected> {
         if is_completion(req) && self.registry.by_kind(ExtensionKind::Metadata).is_empty() {
             return Err(RequestRejected {
                 code: "episode_required",
-                message: "tv/anime 任务需要指定 episode；不指定就是补全任务，要求安装 metadata 插件（如 metadata-tmdb）来查出缺哪几集".to_string(),
+                message: "tv/anime 任务需要指定 episode；不指定就是补全任务，要求安装 metadata 扩展（如 metadata-tmdb）来查出缺哪几集".to_string(),
             });
         }
         Ok(())
@@ -171,7 +172,12 @@ impl Engine {
     pub fn start_task_sync(&self, req: TaskRequest) -> Result<String> {
         self.check_request(&req)?;
         let id = self.state.create_task(&req)?;
-        self.run_task(&id)?;
+        if let Err(error) = self.run_task(&id) {
+            if !self.reload(&id)?.schedule.is_terminal() {
+                self.mark_failed(&id, &error.to_string())?;
+            }
+            return Err(error);
+        }
         Ok(id)
     }
 
@@ -187,7 +193,15 @@ impl Engine {
 
     /// 失败终态(更新 + 广播事件)
     pub fn mark_failed(&self, id: &str, error: &str) -> Result<()> {
-        self.update(id, TaskStage::Failed, 100, None, None, None, Some(error))
+        self.update(
+            id,
+            ScheduleStatus::Failed,
+            100,
+            None,
+            None,
+            None,
+            Some(error),
+        )
     }
 
     /// 取消任务并广播事件；对已取消的任务是无副作用的幂等操作。
@@ -198,12 +212,12 @@ impl Engine {
         self.state.get_task(id)?.ok_or(TaskError::NotFound)
     }
 
-    /// 重试 failed 任务：重置为 queued、广播事件并唤醒 worker。
+    /// 重试已失败的任务或失败分集，广播排队状态并唤醒 worker。
     pub fn retry_task(&self, id: &str) -> Result<TaskRecord, TaskError> {
-        self.state.retry_task(id)?;
+        let record = self.state.retry_task(id)?;
         self.emit(id);
         self.handle.wake(id);
-        self.state.get_task(id)?.ok_or(TaskError::NotFound)
+        Ok(record)
     }
 
     /// 确认候选并唤醒 worker 续跑。并发确认先到先得，后到者得到 [`TaskError::AlreadyChosen`]。
@@ -226,348 +240,532 @@ impl Engine {
         self.state.delete_task(id)
     }
 
-    /// 执行一个任务到当前可推进的阶段（可重入：断点恢复/重试）
+    /// 按保存的方案继续执行，直到完成、挂起等待选择或遇到错误。
+    ///
+    /// # Errors
+    /// 方案步骤缺失、持久产物不完整或扩展调用失败时，返回带步骤上下文的错误。
     pub fn run_task(&self, id: &str) -> Result<()> {
-        let rec = self
-            .state
-            .get_task(id)?
-            .ok_or_else(|| anyhow!("任务 {id} 不存在"))?;
-        match rec.stage {
-            TaskStage::Done | TaskStage::Failed | TaskStage::Cancelled => return Ok(()),
-            _ => {}
+        let mut record = self.reload(id)?;
+        if record.schedule.is_terminal() || record.schedule == ScheduleStatus::Parked {
+            return Ok(());
         }
-        let req = rec.req.clone();
-        if is_completion(&req) {
-            return self.run_completion(id, &req);
+        if is_completion(&record.req) {
+            return self.run_completion(id, &record.req);
         }
-        let mut rec = rec;
-
-        // 1. Searching
-        if rec.stage == TaskStage::Queued {
-            let candidates = self.search(&req)?;
-            if candidates.is_empty() {
-                let msg = "未找到候选资源";
-                self.mark_failed(id, msg)?;
-                bail!(msg);
+        let profile = record.profile.clone();
+        let start = resume_index(&record, &profile)?;
+        for (index, step) in profile.steps.iter().enumerate().skip(start) {
+            let names = step_names(step);
+            let representative = names.first().context("方案步骤没有扩展")?;
+            let (progress, end) = step_progress(index, profile.steps.len());
+            if let Some(extension) = self.registry.get(representative) {
+                self.state.set_task_step_with_label(
+                    id,
+                    index,
+                    representative,
+                    &extension.manifest.declaration.label,
+                )?;
+            } else {
+                self.state.set_task_step_at(id, index, representative)?;
             }
+            let group = self.resolve_step(&profile, index, &names)?;
+            let declaration = &group
+                .first()
+                .context("方案步骤没有扩展")?
+                .manifest
+                .declaration;
             self.update(
                 id,
-                TaskStage::Validating,
-                20,
-                Some("候选校验"),
-                Some(&candidates),
+                ScheduleStatus::Running,
+                progress,
+                None,
+                None,
                 None,
                 None,
             )?;
-            rec = self.reload(id)?;
+            let request = attempt_request(&record)?;
+            let output = self
+                .run_step(&record, &request, &group, declaration, progress, end)
+                .with_context(|| {
+                    format!(
+                        "方案「{}」第 {} 步（{}）失败",
+                        profile.name,
+                        index + 1,
+                        names.join("、")
+                    )
+                })?;
+            let Some(output) = output else {
+                return Ok(());
+            };
+            self.state.finish_task_step(id, index, output)?;
+            record = self.reload(id)?;
         }
 
-        // 2. Validating
-        if rec.stage == TaskStage::Validating {
-            let q = query_of(&rec.req);
-            let validator = self.registry.require(ExtensionKind::Validator, None)?;
-            let candidates = validator.call_validate(q, rec.candidates.clone())?;
-            if candidates.is_empty() {
-                let msg = "候选校验后无有效资源";
-                self.mark_failed(id, msg)?;
-                bail!(msg);
+        if record.published_files.is_empty() && !record.local_files.is_empty() {
+            let request = attempt_request(&record)?;
+            self.library_files(id, &request, &record.local_files)?;
+        }
+        self.update(
+            id,
+            ScheduleStatus::Done,
+            100,
+            Some("完成"),
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn resolve_step<'a>(
+        &'a self,
+        profile: &Profile,
+        index: usize,
+        names: &[&str],
+    ) -> Result<Vec<&'a LoadedExtension>> {
+        let group = names
+            .iter()
+            .map(|name| {
+                self.registry.get(name).with_context(|| {
+                    format!(
+                        "方案「{}」第 {} 步需要扩展 {name}，请安装并加载该扩展",
+                        profile.name,
+                        index + 1
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = group.first().context("方案步骤没有扩展")?;
+        let declaration = &first.manifest.declaration;
+        for extension in group.iter().skip(1) {
+            let member = &extension.manifest.declaration;
+            if declaration.input != member.input
+                || declaration.output != member.output
+                || declaration.produces != member.produces
+                || declaration.accepts != member.accepts
+            {
+                bail!(
+                    "方案「{}」第 {} 步无法合并 {} 和 {} 的产物",
+                    profile.name,
+                    index + 1,
+                    declaration.name,
+                    member.name
+                );
             }
-            self.update(
-                id,
-                TaskStage::Deciding,
-                30,
-                Some("决策"),
-                Some(&candidates),
-                None,
-                None,
-            )?;
-            rec = self.reload(id)?;
         }
+        if let Some(previous) = index
+            .checked_sub(1)
+            .and_then(|previous| profile.steps.get(previous))
+            && let Some(producer) = step_names(previous)
+                .into_iter()
+                .find_map(|name| self.registry.get(name))
+        {
+            let producer = &producer.manifest.declaration;
+            if !producer.output.can_feed(declaration.input) {
+                bail!(
+                    "扩展 {} 产出 {}，{} 需要 {}",
+                    producer.name,
+                    producer.output.as_str(),
+                    declaration.name,
+                    declaration.input.as_str()
+                );
+            }
+            match (&producer.produces, declaration.accepts.as_slice()) {
+                (None, []) => {}
+                (Some(format), accepted) if accepted.contains(format) => {}
+                _ => bail!(
+                    "扩展 {} 的产物格式无法交给 {}",
+                    producer.name,
+                    declaration.name
+                ),
+            }
+        }
+        Ok(group)
+    }
 
-        // 3. Deciding
-        if rec.stage == TaskStage::Deciding {
-            let chosen = match rec.chosen.clone() {
-                Some(cid) => cid,
-                None => {
-                    let strategy = req.decision_strategy.as_deref().map(normalize_decider);
-                    let decider = self
-                        .registry
-                        .require(ExtensionKind::Decider, strategy.as_deref())?;
-                    let ctx = DecisionContext {
-                        task: req.clone(),
-                        candidates: rec.candidates.clone(),
-                        params: req.decision_params.clone().unwrap_or_else(|| "{}".into()),
-                    };
-                    match decider.call_decide(ctx)? {
-                        Decision::Pick(cid) => cid,
+    fn run_step(
+        &self,
+        record: &TaskRecord,
+        request: &TaskRequest,
+        group: &[&LoadedExtension],
+        declaration: &ExtensionDeclaration,
+        progress: u8,
+        end: u8,
+    ) -> Result<Option<TaskStepOutput>> {
+        use ArtifactKind::*;
+        let id = &record.id;
+        let episodes = task_episodes(request);
+        let output = match (declaration.input, declaration.output) {
+            (Query, Candidates) => {
+                let mut found = Vec::new();
+                if let Some(candidate) = direct_candidate(request) {
+                    found.push(candidate);
+                } else {
+                    let query = query_of(request);
+                    for extension in group {
+                        found.extend(extension.call_search(query.clone(), &episodes)?);
+                    }
+                }
+                if found.is_empty() {
+                    bail!("未找到候选资源");
+                }
+                TaskStepOutput::Candidates(dedupe_candidates(found))
+            }
+            (Candidates, Candidates) => {
+                let candidates = step_candidates(record, request)?;
+                let mut found = Vec::new();
+                let query = query_of(request);
+                for extension in group {
+                    found.extend(extension.call_validate(
+                        query.clone(),
+                        candidates.clone(),
+                        &episodes,
+                    )?);
+                }
+                if found.is_empty() {
+                    bail!("候选校验后无有效资源");
+                }
+                TaskStepOutput::Candidates(dedupe_candidates(found))
+            }
+            (Candidates, Choice) => {
+                let candidates = step_candidates(record, request)?;
+                let chosen = match record.chosen.clone() {
+                    Some(chosen) => chosen,
+                    None => match self.decide(group, request, &candidates)? {
+                        Decision::Pick(chosen) => chosen,
                         Decision::AwaitUser => {
+                            // 直链起步也要先把候选落库，确认接口才能核对选项。
                             self.update(
                                 id,
-                                TaskStage::Deciding,
-                                30,
-                                Some("等待用户选择候选"),
+                                ScheduleStatus::Running,
+                                progress,
                                 None,
+                                Some(&candidates),
                                 None,
                                 None,
                             )?;
-                            return Ok(());
+                            self.state.mark_parked(id, "等待用户选择候选")?;
+                            self.emit(id);
+                            return Ok(None);
                         }
-                        Decision::RejectAll(reason) => {
-                            self.mark_failed(id, &format!("决策拒绝:{reason}"))?;
-                            bail!("决策拒绝:{reason}");
-                        }
-                    }
-                }
-            };
-            let cand = rec
-                .candidates
-                .iter()
-                .find(|c| c.id == chosen)
-                .cloned()
-                .ok_or_else(|| anyhow!("决策选中的候选不存在"))?;
-            self.update(
-                id,
-                TaskStage::Transferring,
-                40,
-                Some("转存"),
-                None,
-                Some(&chosen),
-                None,
-            )?;
-
-            // 4. Transferring
-            let transfer = self.registry.require(ExtensionKind::Transfer, None)?;
-            // dest = 夸克中转根目录 fid（空 = 扩展在网盘根下自动创建 guyu-staging）
-            let dest = self
-                .config()
-                .envs
-                .get("QUARK_STAGE_FID")
-                .cloned()
-                .unwrap_or_default();
-            // params = 任务上下文 JSON（扩展据此选文件/建目录）
-            let params = serde_json::json!({
-                "episode": req.episode,
-                "title": req.title,
-                "kind": req.kind.as_str(),
-            })
-            .to_string();
-            let tres = transfer.call_transfer(&cand, &dest, &params)?;
-            if tres.paths.is_empty() {
-                let msg = "转存结果为空";
-                self.mark_failed(id, msg)?;
-                bail!(msg);
-            }
-            let files: Vec<CloudFile> = tres
-                .paths
-                .iter()
-                .map(|p| CloudFile {
-                    id: p.clone(),
-                    name: PathBuf::from(p)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    size: None,
-                })
-                .collect();
-            self.update(
-                id,
-                TaskStage::Downloading,
-                60,
-                Some("下载"),
-                None,
-                None,
-                None,
-            )?;
-
-            // 5. Downloading
-            let downloader = self.registry.require(ExtensionKind::Downloader, None)?;
-            let dparams = self.config().extension_config(&downloader.manifest);
-            std::fs::create_dir_all(&self.config().staging_dir).with_context(|| {
-                format!(
-                    "无法创建下载暂存目录 {}（STAGING_DIR）",
-                    self.config().staging_dir.display()
-                )
-            })?;
-            let staging = self.config().staging_dir.to_string_lossy().into_owned();
-            // 下载进度回调：宿主流式下载时周期上报，把字节进度写入任务记录并广播事件。
-            let progress_state = self.state.clone();
-            let progress_sink = self
-                .event_sink
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let progress_id = id.to_string();
-            let download_progress = move |bytes: u64, total: u64, speed: f64| {
-                // 下载阶段占据 60–79 的进度带；总量未知时停留在 60。
-                let percent = if total > 0 {
-                    (60.0 + 19.0 * (bytes as f64 / total as f64))
-                        .round()
-                        .clamp(60.0, 79.0) as u8
-                } else {
-                    60
+                        Decision::RejectAll(reason) => bail!("决策拒绝:{reason}"),
+                    },
                 };
-                let message = download_progress_message(bytes, total, speed);
-                if let Err(error) = progress_state.update_task(
-                    &progress_id,
-                    TaskStage::Downloading,
-                    percent,
-                    Some(&message),
-                    None,
-                    None,
-                    None,
-                ) {
-                    warn!("任务 {progress_id} 下载进度写入失败:{error:#}");
-                    return;
+                if !candidates.iter().any(|candidate| candidate.id == chosen) {
+                    bail!("决策选中的候选 {chosen} 不存在");
                 }
-                if let Some(sink) = &progress_sink
-                    && let Ok(Some(record)) = progress_state.get_task(&progress_id)
-                {
-                    sink(event_of(&record, now_ms()));
+                // 转存续跑只读已经落库的候选和选择。
+                if record.candidates.is_empty() {
+                    self.update(
+                        id,
+                        ScheduleStatus::Running,
+                        progress,
+                        None,
+                        Some(&candidates),
+                        None,
+                        None,
+                    )?;
                 }
-            };
-            let downloaded = downloader.call_download(
-                files,
-                &staging,
-                &dparams,
-                Some(Box::new(download_progress)),
-            )?;
-            if downloaded.is_empty() {
-                let msg = "下载结果为空";
-                self.mark_failed(id, msg)?;
-                bail!(msg);
+                TaskStepOutput::Choice(chosen)
             }
-            self.update(
-                id,
-                TaskStage::Organizing,
-                80,
-                Some("整理入库"),
-                None,
-                None,
-                None,
-            )?;
-
-            // 6. Organizing（宿主内置整理规则）
-            let installed = self.organize(&req, &downloaded)?;
-            if installed.is_empty() {
-                let msg = "没有文件入库";
-                self.mark_failed(id, msg)?;
-                bail!(msg);
+            (Choice, RemoteFiles) => {
+                let candidate = record
+                    .candidates
+                    .iter()
+                    .find(|candidate| Some(&candidate.id) == record.chosen.as_ref())
+                    .context("缺少已选候选，不能转存；请重试任务")?;
+                let files = self.transfer_files(group, request, candidate, &episodes)?;
+                let files =
+                    self.scope_files(id, request, files, "分享内没有目标集", |file| {
+                        file_episode(&file.name).or_else(|| file_episode(&file.id))
+                    })?;
+                TaskStepOutput::RemoteFiles(files)
             }
-            // 6.5 Publishing:成品送到媒体库真正所在的位置。没有任何 publisher 插件时跳过，
-            // 即宿主与媒体库在同一台机器、MEDIA_ROOT 本身就是媒体库目录的情形。
-            let publishers = self.registry.by_kind(ExtensionKind::Publisher);
-            if publishers.is_empty() {
-                debug!("任务 {id} 没有安装 publisher 插件，跳过发布");
-            } else {
-                let published = self.published_files(&downloaded, &installed)?;
-                self.update(
+            (RemoteFiles, LocalFiles) => {
+                if record.files.is_empty() {
+                    bail!("缺少云端文件，不能下载；请重试任务");
+                }
+                let files =
+                    self.download_files(id, group, &record.files, &episodes, progress, end)?;
+                let files =
+                    self.scope_files(id, request, files, "没有下载到目标集", |file| {
+                        file_episode(&file.path)
+                    })?;
+                TaskStepOutput::LocalFiles(files)
+            }
+            (LocalFiles, LibraryFiles) => {
+                let files = self.library_files(id, request, &record.local_files)?;
+                let mut published = Vec::new();
+                let mut targets = HashSet::new();
+                for extension in group {
+                    for file in extension.call_publish(files.clone(), &episodes)? {
+                        if targets.insert(file.target.clone()) {
+                            published.push(file);
+                        }
+                    }
+                }
+                let files =
+                    self.scope_files(id, request, published, "没有发布目标集", |file| {
+                        file_episode(&file.target)
+                    })?;
+                TaskStepOutput::LibraryFiles(files)
+            }
+            (LibraryFiles, Indexed) => {
+                let files = if record.published_files.is_empty() {
+                    self.library_files(id, request, &record.local_files)?
+                } else {
+                    record.published_files.clone()
+                };
+                let library = self.library_dir(request);
+                for extension in group {
+                    extension.call_notify_scan(&library, &episodes)?;
+                }
+                let mut indexed = Vec::new();
+                for file in files {
+                    let mut found = false;
+                    for extension in group {
+                        found |= self.wait_indexed(extension, &file.target, &episodes)?;
+                    }
+                    if found {
+                        indexed.push(file);
+                    }
+                }
+                let files = self.scope_files(
                     id,
-                    TaskStage::Publishing,
-                    85,
-                    Some("发布到媒体库"),
-                    None,
-                    None,
-                    None,
+                    request,
+                    indexed,
+                    "媒体库未索引到目标文件",
+                    |file| file_episode(&file.target),
                 )?;
-                for publisher in publishers {
-                    let pparams = self.config().extension_config(&publisher.manifest);
-                    info!(
-                        "任务 {id} 由 {} 发布 {} 个文件",
-                        publisher.manifest.name,
-                        published.len()
-                    );
-                    if let Err(error) = publisher.call_publish(published.clone(), &pparams) {
-                        let msg = format!("发布到媒体库失败:{error:#}");
-                        self.mark_failed(id, &msg)?;
-                        bail!(msg);
+                TaskStepOutput::Indexed(files)
+            }
+            (input, output) => bail!(
+                "扩展 {} 声明了宿主无法执行的端口 {} → {}",
+                declaration.name,
+                input.as_str(),
+                output.as_str()
+            ),
+        };
+        Ok(Some(output))
+    }
+
+    fn decide(
+        &self,
+        group: &[&LoadedExtension],
+        request: &TaskRequest,
+        candidates: &[Candidate],
+    ) -> Result<Decision> {
+        let context = DecisionContext {
+            task: request.clone(),
+            candidates: candidates.to_vec(),
+            params: request
+                .decision_params
+                .clone()
+                .unwrap_or_else(|| "{}".into()),
+        };
+        if let Some(strategy) = request
+            .decision_strategy
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let name = normalize_decider(strategy);
+            let extension = self.require_decider(&name)?;
+            return extension.call_decide(context);
+        }
+        let decisions = group
+            .iter()
+            .map(|extension| extension.call_decide(context.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(merge_decisions(&decisions))
+    }
+
+    fn require_decider(&self, name: &str) -> Result<&LoadedExtension> {
+        let extension = self
+            .registry
+            .get(name)
+            .with_context(|| format!("决策扩展 {name} 未安装或未构建"))?;
+        let declaration = &extension.manifest.declaration;
+        if (declaration.input, declaration.output)
+            != (ArtifactKind::Candidates, ArtifactKind::Choice)
+        {
+            bail!("扩展 {name} 不能将 candidates 产物转换成 choice");
+        }
+        Ok(extension)
+    }
+
+    fn transfer_files(
+        &self,
+        group: &[&LoadedExtension],
+        request: &TaskRequest,
+        candidate: &Candidate,
+        episodes: &[u32],
+    ) -> Result<Vec<CloudFile>> {
+        let mut query = query_of(request);
+        query.params = serde_json::json!({
+            "episode": request.episode,
+            "episodes": episodes,
+            "title": request.title,
+            "kind": request.kind.as_str(),
+        })
+        .to_string();
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for extension in group {
+            for file in extension.call_transfer(query.clone(), candidate, episodes)? {
+                if seen.insert(file.id.clone()) {
+                    files.push(file);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn download_files(
+        &self,
+        id: &str,
+        group: &[&LoadedExtension],
+        remote: &[CloudFile],
+        episodes: &[u32],
+        start: u8,
+        end: u8,
+    ) -> Result<Vec<DownloadedFile>> {
+        let staging = self.config().staging_dir.clone();
+        std::fs::create_dir_all(&staging).with_context(|| {
+            format!("无法创建下载暂存目录 {}（STAGING_DIR）", staging.display())
+        })?;
+        let mut progress = Some(self.download_progress(id, start, end));
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for extension in group {
+            for file in extension.call_download(remote.to_vec(), episodes, progress.take())? {
+                if seen.insert(file.path.clone()) {
+                    files.push(file);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn download_progress(&self, id: &str, start: u8, end: u8) -> DownloadProgressFn {
+        let state = self.state.clone();
+        let sink = self
+            .event_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let id = id.to_string();
+        Box::new(move |bytes, total, speed| {
+            let percent = if total > 0 {
+                (f64::from(start) + f64::from(end - start) * bytes as f64 / total as f64)
+                    .round()
+                    .clamp(f64::from(start), f64::from(end)) as u8
+            } else {
+                start
+            };
+            let message = download_progress_message(bytes, total, speed);
+            if let Err(error) = state.update_task(
+                &id,
+                ScheduleStatus::Running,
+                percent,
+                Some(&message),
+                None,
+                None,
+                None,
+            ) {
+                warn!(task_id = %id, %error, "无法写入下载进度");
+                return;
+            }
+            if let Some(sink) = &sink {
+                match state.get_task(&id) {
+                    Ok(Some(record)) => sink(event_of(&record, now_ms())),
+                    Ok(None) => {}
+                    Err(error) => warn!(task_id = %id, %error, "无法发出下载进度"),
+                }
+            }
+        })
+    }
+
+    fn scope_files<T>(
+        &self,
+        id: &str,
+        request: &TaskRequest,
+        mut files: Vec<T>,
+        missing: &str,
+        episode_of: impl Fn(&T) -> Option<u32>,
+    ) -> Result<Vec<T>> {
+        let episodes = task_episodes(request);
+        if !episodes.is_empty() {
+            files
+                .retain(|file| episode_of(file).is_some_and(|episode| episodes.contains(&episode)));
+            for episode in episodes {
+                if !files.iter().any(|file| episode_of(file) == Some(episode)) {
+                    self.state.set_episode_result(
+                        id,
+                        episode,
+                        true,
+                        Some(&format!("{missing}（第 {episode} 集）")),
+                    )?;
+                }
+            }
+        }
+        if files.is_empty() {
+            bail!("{missing}");
+        }
+        Ok(files)
+    }
+
+    fn library_files(
+        &self,
+        id: &str,
+        request: &TaskRequest,
+        downloaded: &[DownloadedFile],
+    ) -> Result<Vec<PublishedFile>> {
+        if downloaded.is_empty() {
+            bail!("缺少本机文件，不能整理入库；请重试任务");
+        }
+        let episodes = task_episodes(request);
+        let root = self.config().media_root.clone();
+        let mut output = Vec::new();
+        let mut failures = Vec::new();
+        for file in downloaded {
+            let episode = file_episode(&file.path);
+            if !episodes.is_empty() && episode.is_none_or(|episode| !episodes.contains(&episode)) {
+                continue;
+            }
+            match self.organize(request, file, &root) {
+                Ok(file) => output.push(file),
+                Err(error) => {
+                    if request.kind == MediaKind::Movie {
+                        return Err(error);
+                    }
+                    if let Some(episode) = episode {
+                        failures.push((episode, format!("整理第 {episode} 集失败:{error:#}")));
                     }
                 }
             }
-            self.update(
-                id,
-                TaskStage::Notifying,
-                90,
-                Some("通知媒体库"),
-                None,
-                None,
-                None,
-            )?;
-
-            // 7. Notifying
-            let notifier = self.registry.require(ExtensionKind::Notifier, None)?;
-            let nparams = self.config().extension_config(&notifier.manifest);
-            let lib = self.library_dir(&req);
-            notifier.call_notify_scan(&lib, &nparams)?;
-            let first = installed
-                .first()
-                .and_then(|path| path.strip_prefix(&self.config().media_root).ok())
-                .map(|relative| {
-                    relative
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-                .ok_or_else(|| {
-                    anyhow!(
-                        "入库路径不在 MEDIA_ROOT {} 之下",
-                        self.config().media_root.display()
-                    )
-                })?;
-            let indexed = self.wait_indexed(notifier, &first, &nparams)?;
-            if !indexed {
-                let msg = "媒体库未索引到目标文件";
-                self.mark_failed(id, msg)?;
-                bail!(msg);
-            }
-            self.update(id, TaskStage::Done, 100, Some("完成"), None, None, None)?;
-            info!("任务 {id} 完成:{first}");
         }
-
-        Ok(())
+        for (episode, error) in failures {
+            if !output
+                .iter()
+                .any(|file| file_episode(&file.target) == Some(episode))
+            {
+                self.state
+                    .set_episode_result(id, episode, true, Some(&error))?;
+            }
+        }
+        if output.is_empty() {
+            bail!("没有文件入库");
+        }
+        Ok(output)
     }
 
-    /// 把「暂存里的源文件」与「媒体库里的目标路径」配成 publisher 的输入。
-    /// `organize` 按下载顺序一一产出目标路径，所以两个列表按下标对应。
-    fn published_files(
-        &self,
-        downloaded: &[DownloadedFile],
-        installed: &[PathBuf],
-    ) -> Result<Vec<PublishedFile>> {
-        downloaded
-            .iter()
-            .zip(installed)
-            .map(|(file, target)| {
-                let relative = target
-                    .strip_prefix(&self.config().media_root)
-                    .with_context(|| {
-                        format!(
-                            "入库路径 {} 不在 MEDIA_ROOT {} 之下",
-                            target.display(),
-                            self.config().media_root.display()
-                        )
-                    })?;
-                Ok(PublishedFile {
-                    source: file.path.clone(),
-                    target: relative
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    size: file.size,
-                })
-            })
-            .collect()
-    }
-
-    /// 补全任务：查元数据算出缺哪几集，对每个缺集建一个子任务（走完整的单集流水线）。
+    /// 补全任务：查元数据算出缺哪些集，写进这一个任务，然后走同一条方案。
     ///
-    /// 子任务是普通任务，各有自己的状态和事件，失败可以单独重试。父任务在 `searching` 阶段，
-    /// 消息里写当前进度，结束时无论补齐与否都是 `done`，缺集写在消息里。
+    /// 不再为每一集建子任务。一次最多处理 [`Config::complete_limit`] 集，剩下的留在完成消息里。
     fn run_completion(&self, id: &str, req: &TaskRequest) -> Result<()> {
         self.update(
             id,
-            TaskStage::Searching,
+            ScheduleStatus::Running,
             5,
             Some("查询剧集元数据"),
             None,
@@ -598,7 +796,7 @@ impl Engine {
                 info.aired.len(),
                 info.latest_aired
             );
-            self.update(id, TaskStage::Done, 100, Some(&msg), None, None, None)?;
+            self.update(id, ScheduleStatus::Done, 100, Some(&msg), None, None, None)?;
             return Ok(());
         }
 
@@ -607,58 +805,17 @@ impl Engine {
             .copied()
             .take(self.config().complete_limit)
             .collect();
-        let mut succeeded = 0usize;
-        let mut failed: Vec<u32> = Vec::new();
-        for (index, episode) in batch.iter().enumerate() {
-            if self.is_cancelled(id)? {
-                info!("补全任务 {id} 已被取消，停止");
-                return Ok(());
-            }
-            let progress = 10 + (80 * index / batch.len()) as u8;
-            let msg = format!("补全 {}/{}：第 {episode} 集", index + 1, batch.len());
-            self.update(
-                id,
-                TaskStage::Searching,
-                progress,
-                Some(&msg),
-                None,
-                None,
-                None,
-            )?;
-
-            if self.run_child(req, *episode)? {
-                succeeded += 1;
-            } else {
-                failed.push(*episode);
-            }
-        }
-
-        let have = local_episodes(&self.config().media_root, &req.title)?;
-        let remaining = missing_episodes(&info.aired, &have);
-        let mut msg = if remaining.is_empty() {
-            format!(
-                "补全完成：补了 {succeeded} 集，已播出的 {} 集都齐了",
-                info.aired.len()
-            )
-        } else {
-            format!(
-                "补了 {succeeded} 集，仍缺第 {} 集（已播出到第 {} 集）",
-                format_episode_ranges(&remaining),
-                info.latest_aired
-            )
-        };
-        if !failed.is_empty() {
-            msg.push_str(&format!("；失败的集：{}", format_episode_ranges(&failed)));
-        }
+        self.state.set_task_episodes(id, &batch)?;
+        let mut msg = format!("补全 {} 集：{}", batch.len(), format_episode_ranges(&batch));
         if missing.len() > batch.len() {
             msg.push_str(&format!(
                 "；本次最多处理 {} 集（GUYU_COMPLETE_LIMIT），可再提交一次继续补",
                 self.config().complete_limit
             ));
         }
-        self.update(id, TaskStage::Done, 100, Some(&msg), None, None, None)?;
-        info!("补全任务 {id} 结束:{msg}");
-        Ok(())
+        self.update(id, ScheduleStatus::Queued, 10, Some(&msg), None, None, None)?;
+        info!("任务 {id} 改为一次补全:{msg}");
+        self.run_task(id)
     }
 
     fn lookup_series(&self, req: &TaskRequest) -> Result<SeriesInfo> {
@@ -667,141 +824,105 @@ impl Engine {
         metadata.call_lookup(&req.title, req.kind, params)
     }
 
-    fn is_cancelled(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .state
-            .get_task(id)?
-            .is_some_and(|record| record.stage == TaskStage::Cancelled))
-    }
-
-    /// 为一集建子任务并同步跑完。补全是自动流程，没指定决策策略时用 `auto`，
-    /// 否则每个子任务都会停下来等人点选。返回这一集是否成功入库。
-    fn run_child(&self, parent: &TaskRequest, episode: u32) -> Result<bool> {
-        let child = TaskRequest {
-            episode: Some(episode),
-            decision_strategy: parent
-                .decision_strategy
-                .clone()
-                .or_else(|| Some("auto".to_string())),
-            ..parent.clone()
-        };
-        let child_id = self.state.create_task(&child)?;
-        self.emit(&child_id);
-
-        if let Err(error) = self.run_task(&child_id) {
-            warn!("补全子任务 {child_id}（第 {episode} 集）失败:{error:#}");
-            let finished = self
-                .state
-                .get_task(&child_id)?
-                .is_some_and(|record| record.stage.is_terminal());
-            if !finished {
-                self.mark_failed(&child_id, &format!("{error:#}"))?;
-            }
-        }
-        Ok(self
-            .state
-            .get_task(&child_id)?
-            .is_some_and(|record| record.stage == TaskStage::Done))
-    }
-
-    /// Jellyfin 的扫描是异步的，触发后要过一会儿才会出现条目，所以轮询到出现或超时。
-    /// 单次查询失败（如网络抖动）不立刻放弃，最后一次仍失败才把错误抛出去。
+    // Jellyfin 扫描异步，单次网络失败不代表目标文件没有索引。
     fn wait_indexed(
         &self,
         notifier: &LoadedExtension,
         relative: &str,
-        params: &str,
+        episodes: &[u32],
     ) -> Result<bool> {
         for attempt in 1..=INDEX_POLL_ATTEMPTS {
-            match notifier.call_verify_indexed(relative, params) {
+            match notifier.call_verify_indexed(relative, episodes) {
                 Ok(true) => return Ok(true),
-                Ok(false) => debug!("第 {attempt} 次查询尚未索引到 {relative}"),
+                Ok(false) => debug!(attempt, path = relative, "目标文件尚未索引"),
                 Err(error) if attempt == INDEX_POLL_ATTEMPTS => return Err(error),
-                Err(error) => warn!("第 {attempt} 次验证索引失败，稍后重试:{error:#}"),
+                Err(error) => warn!(attempt, %error, "验证索引失败，稍后重试"),
             }
-            std::thread::sleep(INDEX_POLL_INTERVAL);
+            if attempt < INDEX_POLL_ATTEMPTS {
+                std::thread::sleep(INDEX_POLL_INTERVAL);
+            }
         }
         Ok(false)
     }
 
-    fn search(&self, req: &TaskRequest) -> Result<Vec<Candidate>> {
-        if let Some(link) = &req.share_url {
-            return Ok(vec![Candidate {
-                id: "manual".into(),
-                title: req.title.clone(),
-                share_url: link.clone(),
-                source: "manual".into(),
-                size: None,
-                files: vec![],
-                meta: "{}".into(),
-            }]);
+    fn organize(
+        &self,
+        request: &TaskRequest,
+        file: &DownloadedFile,
+        root: &Path,
+    ) -> Result<PublishedFile> {
+        let staging = self.config().staging_dir.clone();
+        let file_path = Path::new(&file.path);
+        if !file_path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            bail!("下载扩展必须返回暂存目录内的相对文件路径");
         }
-        let q = query_of(req);
-        let search = self.registry.require(ExtensionKind::Search, None)?;
-        search.call_search(q)
-    }
-
-    /// 下载文件 → 媒体库（大小核对 + 命名对齐）
-    fn organize(&self, req: &TaskRequest, downloaded: &[DownloadedFile]) -> Result<Vec<PathBuf>> {
-        let root = &self.config().media_root;
-        let mut out = Vec::new();
-        for df in downloaded {
-            let src = self.config().staging_dir.join(&df.path);
-            let name = PathBuf::from(&df.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if name.is_empty() {
-                bail!("下载文件名无效:{}", df.path);
-            }
-            match req.kind {
-                MediaKind::Movie => {
-                    let dir = root.join("movies").join(&req.title);
-                    std::fs::create_dir_all(&dir).context("无法创建电影目录")?;
-                    let target = dir.join(&name);
-                    match std::fs::hard_link(&src, &target) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(_) => {
-                            std::fs::copy(&src, &target).context("电影归档失败")?;
-                        }
-                    }
-                    out.push(target);
-                }
-                _ => {
-                    let ep = req
-                        .episode
-                        .map(|e| e as u16)
-                        .or_else(|| episode_number(&name))
-                        .ok_or_else(|| anyhow!("无法识别集号:{name}"))?;
-                    // zip 压缩包：先解出视频再归档；裸视频走原路径。
-                    if is_archive(&name) {
-                        let unzip_dir = self.config().staging_dir.join(".unzip");
-                        std::fs::create_dir_all(&unzip_dir).context("无法创建解压目录")?;
-                        let video = extract_archive_video(&src, &unzip_dir)?;
-                        let video_name = video
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let ext = video_extension(&video_name).unwrap_or_else(|| "mkv".into());
-                        let video_size = std::fs::metadata(&video)
-                            .map(|meta| meta.len())
-                            .unwrap_or(0);
-                        let target =
-                            install(root, &req.title, ep, &video, &ext, video_size, req.force)?;
-                        if let Err(error) = std::fs::remove_file(&video) {
-                            debug!("清理解压临时文件失败:{error}");
-                        }
-                        out.push(target);
-                    } else {
-                        let ext = video_extension(&name).unwrap_or_else(|| "mkv".into());
-                        let target = install(root, &req.title, ep, &src, &ext, df.size, req.force)?;
-                        out.push(target);
-                    }
+        let source = staging.join(file_path);
+        let staging_root = staging.canonicalize().context("无法定位暂存目录")?;
+        let resolved = source.canonicalize().context("下载扩展返回的文件不可用")?;
+        if !resolved.starts_with(&staging_root) || !resolved.is_file() {
+            bail!("下载扩展返回的产物不是暂存目录内的文件");
+        }
+        let source = staging.join(resolved.strip_prefix(staging_root)?);
+        let name = Path::new(&file.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .with_context(|| format!("下载文件名无效:{}", file.path))?;
+        let (source, target, size) = if request.kind == MediaKind::Movie {
+            let dir = root.join("movies").join(&request.title);
+            std::fs::create_dir_all(&dir).context("无法创建电影目录")?;
+            let target = dir.join(name);
+            match std::fs::hard_link(&source, &target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => {
+                    std::fs::copy(&source, &target).context("电影归档失败")?;
                 }
             }
-        }
-        Ok(out)
+            (source, target, file.size)
+        } else {
+            let episode = episode_number(name).ok_or_else(|| anyhow!("无法识别集号:{name}"))?;
+            let (source, extension, size) = if is_archive(name) {
+                let unzip = staging
+                    .join(".unzip")
+                    .join(&request.title)
+                    .join(episode.to_string());
+                std::fs::create_dir_all(&unzip).context("无法创建解压目录")?;
+                let video = extract_archive_video(&source, &unzip)?;
+                let extension = video
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(video_extension)
+                    .unwrap_or_else(|| "mkv".into());
+                let size = std::fs::metadata(&video)
+                    .context("无法读取解压后的视频大小")?
+                    .len();
+                (video, extension, size)
+            } else {
+                (
+                    source,
+                    video_extension(name).unwrap_or_else(|| "mkv".into()),
+                    file.size,
+                )
+            };
+            let target = install(
+                root,
+                &request.title,
+                episode,
+                &source,
+                &extension,
+                size,
+                request.force,
+            )?;
+            (source, target, size)
+        };
+        Ok(PublishedFile {
+            source: relative_artifact_path(&source, &staging)?,
+            target: relative_artifact_path(&target, root)?,
+            size,
+        })
     }
 
     /// 通知媒体库的库目录（media_root 视角相对路径）
@@ -823,12 +944,12 @@ impl Engine {
     /// 决策超时兜底:调 fallback 策略(默认 decider-auto)自动选定候选。
     /// 触发来源有两个:`decision_timeout` 到期,或决策扩展自己要求兜底。用户通过 HTTP 确认候选
     /// 走 [`Engine::confirm_candidate`],与兜底共用同一个先到先得的写入。
-    /// 仅当任务仍处于 Deciding 且无 chosen 时生效;选定后由调用方重新 run_task 续跑。
+    /// 仅当任务仍处于等待选择且没有选定候选时生效，选定后由调用方重新执行任务。
     pub fn decide_fallback(&self, id: &str) -> Result<bool> {
         let Some(rec) = self.state.get_task(id)? else {
             return Ok(false);
         };
-        if rec.stage != TaskStage::Deciding || rec.chosen.is_some() {
+        if rec.schedule != ScheduleStatus::Parked || rec.chosen.is_some() {
             return Ok(false);
         }
         let params: serde_json::Value =
@@ -838,11 +959,10 @@ impl Engine {
             .get("fallback")
             .and_then(|f| f.as_str())
             .unwrap_or("decider-auto");
-        let decider = self
-            .registry
-            .require(ExtensionKind::Decider, Some(fallback))?;
+        let decider = self.require_decider(fallback)?;
+        warn!(task_id = %id, extension = fallback, "等待选择超时，调用兜底决策");
         let ctx = DecisionContext {
-            task: rec.req.clone(),
+            task: attempt_request(&rec)?,
             candidates: rec.candidates.clone(),
             params: rec
                 .req
@@ -900,10 +1020,137 @@ fn normalize_decider(name: &str) -> String {
     }
 }
 
+fn step_names(step: &ProfileStep) -> Vec<&str> {
+    match step {
+        ProfileStep::Extension(name) => vec![name.as_str()],
+        ProfileStep::Merge { merge } => merge.iter().map(String::as_str).collect(),
+    }
+}
+
+fn resume_index(record: &TaskRecord, profile: &Profile) -> Result<usize> {
+    let index = record
+        .completed_step
+        .map_or(0, |index| index.saturating_add(1));
+    if index > profile.steps.len() {
+        bail!(
+            "任务 {} 的已完成步号超出保存的方案范围；请重试任务",
+            record.id
+        );
+    }
+    if let Some(current) = record.step_index {
+        let expected = profile
+            .steps
+            .get(current)
+            .and_then(|step| step_names(step).first().map(|name| (*name).to_string()));
+        if expected.is_none()
+            || expected != record.step
+            || (current != index && Some(current) != record.completed_step)
+        {
+            bail!(
+                "任务 {} 的当前步骤与保存的方案不一致；请重试任务",
+                record.id
+            );
+        }
+    } else if record.step.is_some() || record.completed_step.is_some() {
+        bail!("任务 {} 的步骤记录没有有效的位置；请重试任务", record.id);
+    }
+    Ok(index)
+}
+
+fn step_progress(index: usize, total: usize) -> (u8, u8) {
+    let start = (index * 100 / total) as u8;
+    let end = (((index + 1) * 100 / total) as u8).saturating_sub(1);
+    (start, end.max(start))
+}
+
+fn direct_candidate(request: &TaskRequest) -> Option<Candidate> {
+    Some(Candidate {
+        id: "manual".into(),
+        title: request.title.clone(),
+        share_url: request.share_url.clone()?,
+        source: "manual".into(),
+        size: None,
+        files: Vec::new(),
+        meta: "{}".into(),
+    })
+}
+
+fn step_candidates(record: &TaskRecord, request: &TaskRequest) -> Result<Vec<Candidate>> {
+    if !record.candidates.is_empty() {
+        return Ok(record.candidates.clone());
+    }
+    if record.completed_step.is_none()
+        && let Some(candidate) = direct_candidate(request)
+    {
+        return Ok(vec![candidate]);
+    }
+    bail!("缺少候选资源；请重试任务或提供分享链接")
+}
+
+fn attempt_request(record: &TaskRecord) -> Result<TaskRequest> {
+    let mut request = record.req.clone();
+    if record.items.is_empty() {
+        return Ok(request);
+    }
+    request.episodes = record
+        .items
+        .iter()
+        .filter(|item| matches!(item.status, ItemStatus::Pending | ItemStatus::Running))
+        .map(|item| item.episode)
+        .collect();
+    if request.episodes.is_empty() {
+        bail!("任务没有可继续处理的分集");
+    }
+    request.episode = (request.episodes.len() == 1)
+        .then(|| request.episodes.first().copied())
+        .flatten();
+    Ok(request)
+}
+
+fn file_episode(path: &str) -> Option<u32> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    episode_number(name).map(u32::from)
+}
+
+fn relative_artifact_path(path: &Path, root: &Path) -> Result<String> {
+    let relative = path
+        .strip_prefix(root)
+        .with_context(|| format!("产物 {} 不在 {} 之下", path.display(), root.display()))?;
+    Ok(relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+fn dedupe_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for candidate in candidates {
+        if seen.insert(candidate.share_url.clone()) {
+            unique.push(candidate);
+        }
+    }
+    unique
+}
+
+fn task_episodes(req: &TaskRequest) -> Vec<u32> {
+    if !req.episodes.is_empty() {
+        return req.episodes.clone();
+    }
+    req.episode.into_iter().collect()
+}
+
 fn query_of(req: &TaskRequest) -> SearchQuery {
+    let episodes = task_episodes(req);
     SearchQuery {
         title: req.title.clone(),
-        episode: req.episode,
+        // 多集一起下时不把查询钉死在第一集，否则校验会丢掉包含其它集的分享。
+        episode: if episodes.len() > 1 {
+            None
+        } else {
+            episodes.first().copied()
+        },
         season: None,
         kind: req.kind,
         params: "{}".into(),

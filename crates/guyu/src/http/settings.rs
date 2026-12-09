@@ -2,13 +2,13 @@
 //!
 //! 配置目录（哪些键可编辑、如何分组与展示）只在这一处维护，键必须在
 //! [`SETTABLE_KEYS`] 白名单里；保存进 SQLite 的 config 表，server 启动时由
-//! [`Config::apply_stored`] 合并，多数配置**重启后生效**。
+//! [`crate::Config::apply_stored`] 合并，保存后热更新生效。
 //!
 //! 浏览器不能带 `Authorization` 头，所以设置页用「输 API Key 登录 → 会话 Cookie」
 //! 的方式认证：Cookie 的值就是 API Key（百分号编码往返），配置接口同时接受
 //! Bearer 与 Cookie 两种凭据。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use askama::Template;
 use axum::{
@@ -17,12 +17,15 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use guyu_core::{ConfigValueType, ExtensionDeclaration, Grant, Profile};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{
     config::{DEFAULT_API_KEY, DEFAULT_COMPLETE_LIMIT, SETTABLE_KEYS},
+    extension::{LoadedExtension, validate_grants},
     http::{
-        AppState, RawBody, SESSION_COOKIE,
+        ApiPath, AppState, RawBody, SESSION_COOKIE,
         error::{ApiError, field_details},
         parse_json, session_key,
     },
@@ -52,7 +55,7 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "PANSOU_BASE_URL",
         label: "PanSou 地址",
-        description: "搜索与校验插件使用",
+        description: "搜索与校验扩展使用",
         group: "搜索",
         secret: false,
     },
@@ -87,7 +90,7 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "OPENLIST_URL",
         label: "OpenList 地址",
-        description: "下载插件使用，形如 http://192.0.2.10:5244",
+        description: "下载扩展使用，形如 http://192.0.2.10:5244",
         group: "下载",
         secret: false,
     },
@@ -143,7 +146,7 @@ const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "JELLYFIN_URL",
         label: "Jellyfin 地址",
-        description: "通知插件扫描与验证用",
+        description: "通知扩展扫描与验证用",
         group: "通知",
         secret: false,
     },
@@ -210,7 +213,7 @@ const FIELDS: &[FieldSpec] = &[
 /// 连通性测试的超时：外部服务在内网或公网，10 秒足够给出明确结论。
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// TMDb 的默认镜像地址（设置页预填用，插件侧同样有这个默认值）。
+/// TMDb 的默认镜像地址（设置页预填用，扩展侧同样有这个默认值）。
 const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org";
 /// TMDb 的默认元数据语言。
 const DEFAULT_TMDB_LANGUAGE: &str = "zh-CN";
@@ -268,6 +271,201 @@ fn config_view(engine: &crate::engine::Engine) -> Result<ConfigView, ApiError> {
     })
 }
 
+fn require_extension<'a>(
+    registry: &'a crate::extension::ExtensionRegistry,
+    extension_id: &str,
+) -> Result<&'a LoadedExtension, ApiError> {
+    registry.get(extension_id).ok_or_else(|| {
+        ApiError::not_found("extension_not_found", format!("扩展 {extension_id} 未加载"))
+    })
+}
+
+/// `GET /api/v1/extensions/{extension_id}`：读取扩展声明及当前可批准的范围。
+pub async fn get_extension(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+) -> Result<Json<ExtensionDeclaration>, ApiError> {
+    app.blocking(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        let mut declaration = extension.manifest.declaration.clone();
+        declaration.capabilities = extension.capabilities().map_err(ApiError::from)?;
+        Ok(Json(declaration))
+    })
+    .await
+}
+
+fn visible_extension_config(
+    extension: &LoadedExtension,
+    saved: &HashMap<String, String>,
+) -> Result<Json<Map<String, Value>>, ApiError> {
+    let mut values = extension.configured_values(saved).map_err(ApiError::from)?;
+    for field in &extension.manifest.declaration.config {
+        if field.value_type == ConfigValueType::Secret {
+            values.remove(&field.key);
+        }
+    }
+    Ok(Json(values))
+}
+
+/// `GET /api/v1/extensions/{extension_id}/config`：读取生效配置，不返回秘密值。
+pub async fn get_extension_config(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+) -> Result<Json<Map<String, Value>>, ApiError> {
+    app.blocking(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        let saved = engine
+            .state
+            .extension_settings(&extension_id)
+            .map_err(ApiError::from)?;
+        visible_extension_config(extension, &saved)
+    })
+    .await
+}
+
+/// `PUT /api/v1/extensions/{extension_id}/config`：整体替换已保存配置。
+/// 未提供的字段和空值回到默认或兼容配置来源，响应不会返回秘密值。
+pub async fn put_extension_config(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+    RawBody(body): RawBody,
+) -> Result<Json<Map<String, Value>>, ApiError> {
+    let incoming = parse_json::<Map<String, Value>>(&body)?;
+    app.blocking(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        let mut saved = HashMap::new();
+        for (key, value) in incoming {
+            let field = extension
+                .manifest
+                .declaration
+                .config
+                .iter()
+                .find(|field| field.key == key)
+                .ok_or_else(|| ApiError::invalid_field(format!("未声明的配置项:{key}")))?;
+            if value.is_null() || value.as_str() == Some("") {
+                continue;
+            }
+            field
+                .matches(&value)
+                .map_err(|error| ApiError::unprocessable("invalid_config", error.to_string()))?;
+            let raw = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            saved.insert(key, raw);
+        }
+        let response = visible_extension_config(extension, &saved)?;
+        engine
+            .state
+            .extension_settings_replace(&extension_id, &saved)
+            .map_err(ApiError::from)?;
+        Ok(response)
+    })
+    .await
+}
+
+/// `GET /api/v1/extensions/{extension_id}/grants`：读取用户已经保存的批准。
+pub async fn get_extension_grants(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+) -> Result<Json<BTreeMap<String, Grant>>, ApiError> {
+    app.blocking(move |engine| {
+        require_extension(&engine.registry, &extension_id)?;
+        engine
+            .state
+            .grants_for(&extension_id)
+            .map(Json)
+            .map_err(ApiError::from)
+    })
+    .await
+}
+
+/// `PUT /api/v1/extensions/{extension_id}/grants`：整体替换批准，拒绝超出声明的条目。
+pub async fn put_extension_grants(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+    RawBody(body): RawBody,
+) -> Result<Json<BTreeMap<String, Grant>>, ApiError> {
+    let grants = parse_json::<BTreeMap<String, Grant>>(&body)?;
+    app.blocking(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        let capabilities = extension.capabilities().map_err(ApiError::from)?;
+        validate_grants(&capabilities, &grants)
+            .map_err(|error| ApiError::unprocessable("invalid_grant", error.to_string()))?;
+        engine
+            .state
+            .grants_replace(&extension_id, &grants)
+            .map_err(ApiError::from)?;
+        Ok(Json(grants))
+    })
+    .await
+}
+
+/// `POST /api/v1/extensions/{extension_id}/actions/{action_id}`：执行扩展声明的动作。
+pub async fn run_extension_action(
+    State(app): State<AppState>,
+    ApiPath((extension_id, action_id)): ApiPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    app.blocking(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        if !extension
+            .manifest
+            .declaration
+            .actions
+            .iter()
+            .any(|action| action.id == action_id)
+        {
+            return Err(ApiError::not_found(
+                "action_not_found",
+                format!("扩展 {extension_id} 未声明动作 {action_id}"),
+            ));
+        }
+        let result = extension
+            .call_action(&action_id)
+            .map_err(|error| ApiError::unprocessable("action_failed", error.to_string()))?;
+        Ok(Json(serde_json::json!({ "result": result })))
+    })
+    .await
+}
+
+/// `GET /api/v1/profile`：读取当前默认方案。
+pub async fn get_profile(State(app): State<AppState>) -> Result<Json<Profile>, ApiError> {
+    let profile = app
+        .blocking(|engine| {
+            engine
+                .state
+                .default_profile()
+                .map_err(ApiError::from)?
+                .ok_or_else(|| ApiError::internal("没有默认方案"))
+        })
+        .await?;
+    Ok(Json(profile))
+}
+
+/// `PUT /api/v1/profile`：整体替换默认方案。重复提交同一份方案没有额外效果。
+pub async fn put_profile(
+    State(app): State<AppState>,
+    RawBody(body): RawBody,
+) -> Result<Json<Profile>, ApiError> {
+    let value = parse_json::<serde_json::Value>(&body)?;
+    let yaml = serde_yaml::to_string(&value).map_err(|error| {
+        ApiError::unprocessable("invalid_field", format!("方案无法解析:{error}"))
+    })?;
+    let profile = Profile::parse(&yaml)
+        .map_err(|error| ApiError::unprocessable("invalid_field", error.to_string()))?;
+    app.blocking(move |engine| {
+        profile
+            .check(&engine.registry.declarations())
+            .map_err(|error| ApiError::unprocessable("invalid_profile", error.to_string()))?;
+        engine
+            .state
+            .save_profile(&profile, true)
+            .map_err(ApiError::from)?;
+        Ok(Json(profile))
+    })
+    .await
+}
+
 /// `GET /api/v1/config`：读取当前配置视图。
 pub async fn get_config(State(app): State<AppState>) -> Result<Json<ConfigView>, ApiError> {
     let view = app.blocking(move |engine| config_view(engine)).await?;
@@ -281,7 +479,7 @@ struct ConfigPatch {
 
 /// `PATCH /api/v1/config`：局部更新设置页配置；写空值删除对应条目。**保存即生效**：
 /// 落库后立刻热更新生效配置（API Key、补全上限、动画片名等下一次读取即新值），
-/// 并把变更的键重新注入扩展的 kv 与白名单，无需重启。
+/// 同时刷新官方扩展的兼容配置来源，不变更能力批准。
 ///
 /// 保存前把新值合并进当前配置做一次整体校验，非法配置（越界的补全上限、
 /// 不成对的 webhook 等）直接 422，不会留到运行时炸。
@@ -340,7 +538,7 @@ pub async fn patch_config(
                 prospective
             };
 
-            // 落库 → 热更新生效配置 → 重新注入扩展配置。
+            // 落库后热更新宿主和官方扩展的生效配置。
             engine
                 .state
                 .config_set(&patch.values)
@@ -349,15 +547,10 @@ pub async fn patch_config(
                 .config
                 .write()
                 .map_err(|_| ApiError::internal("写入生效配置失败"))? = prospective.clone();
-            let changed: HashSet<String> = patch.values.keys().cloned().collect();
             engine
                 .registry
-                .reinject_config(&prospective, &changed)
-                .map_err(|error| {
-                    ApiError::internal(format!(
-                        "配置已保存生效，但扩展注入失败，重启可兜底：{error:#}"
-                    ))
-                })?;
+                .update_config(&prospective)
+                .map_err(ApiError::from)?;
             Ok(prospective)
         })
         .await?;
@@ -652,7 +845,7 @@ pub async fn test_config(
     Ok(Json(result))
 }
 
-/// PanSou：试一次登录（与 search-pansou 插件同一接口），响应带 `token` 才算通过。
+/// PanSou：试一次登录（与 search-pansou 扩展同一接口），响应带 `token` 才算通过。
 async fn test_pansou(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
     let base = value_of(config, "PANSOU_BASE_URL").trim_end_matches('/');
     let body = serde_json::json!({
@@ -681,7 +874,7 @@ async fn test_pansou(client: &reqwest::Client, config: &HashMap<String, String>)
     }
 }
 
-/// OpenList：列根目录一次（与 downloader-openlist 插件同一接口）。令牌可留空（未开认证的实例）。
+/// OpenList：列根目录一次（与 downloader-openlist 扩展同一接口）。令牌可留空（未开认证的实例）。
 async fn test_openlist(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
     let base = value_of(config, "OPENLIST_URL").trim_end_matches('/');
     let body = serde_json::json!({ "path": "/", "page": 1, "per_page": 1, "refresh": false });

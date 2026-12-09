@@ -203,7 +203,7 @@ impl ApiError {
             ),
             TaskError::NotFailed => Self::conflict(
                 "task_not_failed",
-                format!("任务 {task_id} 不是 failed 阶段，不能重试"),
+                format!("任务 {task_id} 只有在失败或部分成功后才能重试"),
             ),
             TaskError::NotDeciding => Self::conflict(
                 "task_not_deciding",

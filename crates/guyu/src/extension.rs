@@ -1,16 +1,21 @@
 //! WASM 运行时：组件加载、宿主能力（kv/http/log/filesystem）实现、按 kind 调用扩展。
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, PoisonError},
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
+use guyu_core::kernel::{
+    CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,
+    CAP_HTTP_FETCH, CAP_KV_SELF,
+};
 use guyu_core::*;
 use guyu_wasm_abi as abi;
+use guyu_wasm_abi::extension::guyu::abi::types as wit;
 
 use crate::config::Config;
 use crate::manifests::load_manifests;
@@ -30,18 +35,14 @@ const MAX_EXTENSION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub type DownloadProgressFn = Box<dyn Fn(u64, u64, f64) + Send + Sync>;
 
 /// 扩展调用时可见的宿主状态（实现各 world 的 Host trait）
-#[derive(Clone)]
 pub struct HostState {
     pub extension_name: Arc<str>,
-    pub config: Config,
     pub state: Arc<State>,
     pub http: Arc<reqwest::blocking::Client>,
-    /// HTTP 白名单域名；设置页改了配置里的 URL 后热更新。
-    pub allowlist: Arc<std::sync::RwLock<Arc<[String]>>>,
-    /// 扩展可访问的本地暂存目录（文件系统操作被限制在其中）
-    pub staging_root: std::path::PathBuf,
-    /// 本次调用的下载进度回调（每个调用共享同一个槽，调用结束即失效）。
-    pub download_progress: Arc<Mutex<Option<DownloadProgressFn>>>,
+    capabilities: Vec<CapabilityRequest>,
+    config_values: serde_json::Map<String, serde_json::Value>,
+    staging_root: std::path::PathBuf,
+    download_progress: Option<DownloadProgressFn>,
 }
 
 impl HostState {
@@ -49,34 +50,148 @@ impl HostState {
         format!("{}/{}", self.extension_name, k)
     }
 
-    fn check_allowlist(&self, url: &url::Url) -> bool {
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        self.allowlist
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|a| host == a || host.ends_with(&format!(".{a}")))
+    fn require(&self, capability: &str, host: Option<&str>) -> Result<(), String> {
+        let grants = self
+            .state
+            .grants_for(&self.extension_name)
+            .map_err(|error| format!("读取能力批准失败:{error:#}"))?;
+        authorize(&self.capabilities, &grants, capability, host).map_err(|error| error.to_string())
     }
 
-    /// 文件系统操作统一入口：路径必须落在暂存目录内
+    fn check_allowlist(&self, url: &url::Url) -> Result<(), String> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("只允许 HTTP 或 HTTPS 地址".to_string());
+        }
+        let host = url.host_str().ok_or_else(|| "地址没有域名".to_string())?;
+        self.require(CAP_HTTP_FETCH, Some(host))
+    }
+
     fn staging_path(&self, path: &str) -> Result<std::path::PathBuf, String> {
+        use std::path::{Component, Path};
+
         let root = self
             .staging_root
             .canonicalize()
-            .map_err(|e| format!("暂存目录不可用:{e}"))?;
-        let joined = if std::path::Path::new(path).is_absolute() {
-            root.join(path.trim_start_matches('/'))
+            .map_err(|error| format!("暂存目录不可用:{error}"))?;
+        let path = Path::new(path);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&root)
+                .or_else(|_| path.strip_prefix(&self.staging_root))
+                .map_err(|_| format!("路径越界:{}", path.display()))?
         } else {
-            root.join(path)
+            path
         };
-        let normalized = joined.components().collect::<std::path::PathBuf>();
-        if !normalized.starts_with(&root) {
-            return Err(format!("路径越界:{path}"));
+        let mut resolved = root;
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return Err(format!("路径越界:{}", path.display()));
+            };
+            resolved.push(part);
+            match std::fs::symlink_metadata(&resolved) {
+                Ok(metadata) if metadata.is_symlink() => {
+                    return Err(format!("暂存路径不能包含符号链接:{}", path.display()));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("检查暂存路径失败:{error}")),
+            }
         }
-        Ok(joined)
+        Ok(resolved)
     }
+}
+
+fn legacy_config_key(extension: &str, key: &str) -> bool {
+    let keys: &[&str] = match extension {
+        "search-pansou" | "validator-pansou" => {
+            &["PANSOU_BASE_URL", "PANSOU_USER", "PANSOU_PASSWORD"]
+        }
+        "decider-ai" => &["AI_BASE_URL", "AI_API_KEY", "AI_MODEL"],
+        "transfer-quark" => &["QUARK_COOKIE", "QUARK_STAGE_FID"],
+        "downloader-openlist" => &["OPENLIST_URL", "OPENLIST_TOKEN", "OPENLIST_ROOT"],
+        "publisher-openlist" => &["OPENLIST_URL", "OPENLIST_TOKEN", "PUBLISH_OPENLIST_ROOT"],
+        "metadata-tmdb" => &["TMDB_API_KEY", "TMDB_BASE_URL", "TMDB_LANGUAGE"],
+        "notifier-jellyfin" => &["JELLYFIN_URL", "JELLYFIN_API_KEY", "JELLYFIN_MEDIA_ROOT"],
+        _ => &[],
+    };
+    keys.contains(&key)
+}
+
+fn configured_values(
+    config: &Config,
+    declaration: &ExtensionDeclaration,
+    saved: &HashMap<String, String>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::Value;
+
+    let mut values = serde_json::Map::new();
+    for field in &declaration.config {
+        let key = &field.key;
+        let fallback = || {
+            legacy_config_key(&declaration.name, key)
+                .then(|| config.envs.get(key))
+                .flatten()
+        };
+        if let Some(raw) = saved
+            .get(key)
+            .or_else(fallback)
+            .filter(|raw| !raw.is_empty())
+        {
+            let value = match field.value_type {
+                ConfigValueType::Number | ConfigValueType::Bool => serde_json::from_str(raw)
+                    .with_context(|| {
+                        format!("扩展 {} 的配置项 {key} 类型错误", declaration.name)
+                    })?,
+                _ => Value::String(raw.clone()),
+            };
+            field.matches(&value)?;
+            values.insert(key.clone(), value);
+        } else if let Some(default) = &field.default {
+            values.insert(key.clone(), default.clone());
+        }
+    }
+    Ok(values)
+}
+
+fn effective_capabilities(
+    declaration: &ExtensionDeclaration,
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<CapabilityRequest> {
+    let mut capabilities = declaration.capabilities.clone();
+    if let Some(http) = capabilities
+        .iter_mut()
+        .find(|capability| capability.id == CAP_HTTP_FETCH)
+    {
+        for field in declaration
+            .config
+            .iter()
+            .filter(|field| field.value_type == ConfigValueType::Url)
+        {
+            if let Some(url) = values.get(&field.key).and_then(serde_json::Value::as_str)
+                && let Ok(url) = url::Url::parse(url)
+                && let Some(host) = url.host_str()
+                && !http.hosts.iter().any(|declared| declared == host)
+            {
+                http.hosts.push(host.to_string());
+            }
+        }
+    }
+    capabilities
+}
+
+pub(crate) fn validate_grants(
+    capabilities: &[CapabilityRequest],
+    grants: &BTreeMap<String, Grant>,
+) -> Result<(), AuthorizeError> {
+    for (id, grant) in grants {
+        let request = capabilities
+            .iter()
+            .find(|request| &request.id == id)
+            .ok_or_else(|| AuthorizeError::Undeclared {
+                capability: id.clone(),
+            })?;
+        validate_grant(request, grant)?;
+    }
+    Ok(())
 }
 
 /// 为每个 world 实现宿主能力 trait。
@@ -86,14 +201,30 @@ macro_rules! impl_host_traits {
     ($m:ident, $with_fs:tt) => {
         impl abi::$m::guyu::abi::kv::Host for HostState {
             fn get(&mut self, k: String) -> Option<String> {
+                // 旧版官方扩展通过这两个保留键读取本次调用的配置。
+                if k == "config" {
+                    return Some(serde_json::Value::Object(self.config_values.clone()).to_string());
+                }
+                if let Some(key) = k.strip_prefix("env/") {
+                    return self.config_values.get(key).and_then(|value| value.as_str()).map(str::to_owned);
+                }
+                self.require(CAP_KV_SELF, None).ok()?;
                 self.state.kv_get(&self.kv_key(&k))
             }
             fn set(&mut self, k: String, v: String) -> Result<(), String> {
+                if k == "config" || k.starts_with("env/") {
+                    return Err("配置只能通过宿主更新".to_string());
+                }
+                self.require(CAP_KV_SELF, None)?;
                 self.state
                     .kv_set(&self.kv_key(&k), &v)
                     .map_err(|e| e.to_string())
             }
             fn delete(&mut self, k: String) -> Result<(), String> {
+                if k == "config" || k.starts_with("env/") {
+                    return Err("配置只能通过宿主更新".to_string());
+                }
+                self.require(CAP_KV_SELF, None)?;
                 self.state
                     .kv_delete(&self.kv_key(&k))
                     .map_err(|e| e.to_string())
@@ -113,12 +244,8 @@ macro_rules! impl_host_traits {
                     Ok(u) => u,
                     Err(e) => return Err(HttpError::Transport(e.to_string())),
                 };
-                if !self.check_allowlist(&url) {
-                    return Err(HttpError::Denied(format!(
-                        "域名 {} 不在扩展 {} 的 http_allowlist 内",
-                        url.host_str().unwrap_or_default(),
-                        self.extension_name
-                    )));
+                if let Err(reason) = self.check_allowlist(&url) {
+                    return Err(HttpError::Denied(reason));
                 }
                 let method = match reqwest::Method::from_bytes(req.method.as_bytes()) {
                     Ok(m) => m,
@@ -204,6 +331,7 @@ macro_rules! define_fs_host {
             }
 
             fn create_dir_all(&mut self, path: String) -> Result<(), String> {
+                self.require(CAP_FS_STAGE_WRITE, None)?;
                 let p = self.staging_path(&path)?;
                 std::fs::create_dir_all(&p).map_err(|e| e.to_string())
             }
@@ -214,14 +342,9 @@ macro_rules! define_fs_host {
                 headers: Vec<(String, String)>,
                 dest: String,
             ) -> Result<u64, String> {
+                self.require(CAP_FS_STAGE_DOWNLOAD, None)?;
                 let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
-                if !self.check_allowlist(&parsed) {
-                    return Err(format!(
-                        "域名 {} 不在扩展 {} 的 http_allowlist 内",
-                        parsed.host_str().unwrap_or_default(),
-                        self.extension_name
-                    ));
-                }
+                self.check_allowlist(&parsed)?;
                 let dest_path = self.staging_path(&dest)?;
                 if let Some(parent) = dest_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -237,10 +360,7 @@ macro_rules! define_fs_host {
                 let mut file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
                 // 分块拷贝并周期上报下载进度（字节数/总量/平均速率），供引擎更新任务进度。
                 let total_len = resp.content_length().unwrap_or(0);
-                let progress = self
-                    .download_progress
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let progress = &self.download_progress;
                 let started = std::time::Instant::now();
                 let mut last_report = std::time::Instant::now();
                 let mut done: u64 = 0;
@@ -267,7 +387,6 @@ macro_rules! define_fs_host {
                     let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     callback(done, total_len, done as f64 / elapsed);
                 }
-                drop(progress);
                 Ok(done)
             }
 
@@ -278,14 +397,10 @@ macro_rules! define_fs_host {
                 method: String,
                 headers: Vec<(String, String)>,
             ) -> Result<abi::$m::guyu::abi::filesystem::UploadResponse, String> {
+                self.require(CAP_FS_STAGE_READ, None)?;
+                self.require(CAP_FS_STAGE_UPLOAD, None)?;
                 let parsed = url::Url::parse(&url).map_err(|e| format!("上传地址无效:{e}"))?;
-                if !self.check_allowlist(&parsed) {
-                    return Err(format!(
-                        "域名 {} 不在扩展 {} 的 http_allowlist 内",
-                        parsed.host_str().unwrap_or_default(),
-                        self.extension_name
-                    ));
-                }
+                self.check_allowlist(&parsed)?;
                 let src_path = self.staging_path(&src)?;
                 let file = std::fs::File::open(&src_path)
                     .map_err(|e| format!("无法读取待上传文件 {src}:{e}"))?;
@@ -296,7 +411,7 @@ macro_rules! define_fs_host {
                 let method = reqwest::Method::from_bytes(method.as_bytes())
                     .map_err(|e| format!("上传方法无效:{e}"))?;
 
-                tracing::debug!(extension = %self.extension_name, %src, length, %url, "开始上传");
+                tracing::debug!(extension = %self.extension_name, length, "开始上传");
                 // 大文件上传耗时由网速决定，默认的 30 秒总超时会把正常上传截断。
                 let mut request = self
                     .http
@@ -317,6 +432,9 @@ macro_rules! define_fs_host {
             }
 
             fn exists(&mut self, path: String) -> bool {
+                if self.require(CAP_FS_STAGE_READ, None).is_err() {
+                    return false;
+                }
                 match self.staging_path(&path) {
                     Ok(p) => p.exists(),
                     Err(_) => false,
@@ -324,6 +442,7 @@ macro_rules! define_fs_host {
             }
 
             fn list_dir(&mut self, path: String) -> Result<Vec<String>, String> {
+                self.require(CAP_FS_STAGE_READ, None)?;
                 let p = self.staging_path(&path)?;
                 let mut out = Vec::new();
                 for entry in std::fs::read_dir(&p).map_err(|e| e.to_string())? {
@@ -336,11 +455,13 @@ macro_rules! define_fs_host {
             }
 
             fn read(&mut self, path: String) -> Result<Vec<u8>, String> {
+                self.require(CAP_FS_STAGE_READ, None)?;
                 let p = self.staging_path(&path)?;
                 std::fs::read(&p).map_err(|e| e.to_string())
             }
 
             fn write(&mut self, path: String, data: Vec<u8>) -> Result<(), String> {
+                self.require(CAP_FS_STAGE_WRITE, None)?;
                 let p = self.staging_path(&path)?;
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -352,14 +473,7 @@ macro_rules! define_fs_host {
     ($m:ident, false) => {};
 }
 
-impl_host_traits!(search, false);
-impl_host_traits!(validator, false);
-impl_host_traits!(decider, false);
-impl_host_traits!(transfer, true);
-impl_host_traits!(downloader, true);
-impl_host_traits!(publisher, true);
-impl_host_traits!(metadata, false);
-impl_host_traits!(notifier, false);
+impl_host_traits!(extension, true);
 
 /// 单次上传请求的总超时（秒）。
 const UPLOAD_TIMEOUT_SECS: u64 = 4 * 60 * 60;
@@ -369,7 +483,9 @@ pub struct LoadedExtension {
     pub manifest: ExtensionManifest,
     component: Component,
     engine: WasmEngine,
-    state: HostState,
+    state: Arc<State>,
+    config: Arc<RwLock<Config>>,
+    http: Arc<reqwest::blocking::Client>,
 }
 
 fn build_engine() -> Result<WasmEngine> {
@@ -382,207 +498,300 @@ fn build_engine() -> Result<WasmEngine> {
 }
 
 impl LoadedExtension {
-    pub fn load(
+    fn load(
         component_path: &std::path::Path,
         manifest: ExtensionManifest,
-        state: HostState,
+        state: Arc<State>,
+        config: Arc<RwLock<Config>>,
+        http: Arc<reqwest::blocking::Client>,
     ) -> Result<Self> {
         let engine = build_engine()?;
         let component = Component::from_file(&engine, component_path)
-            .map_err(|e| anyhow!("加载组件失败 {}:{e}", component_path.display()))?;
-        Ok(Self {
+            .map_err(|error| anyhow!("加载组件失败 {}:{error}", component_path.display()))?;
+        let extension = Self {
             manifest,
             component,
             engine,
             state,
-        })
+            config,
+            http,
+        };
+        let config = extension
+            .config
+            .read()
+            .map_err(|_| anyhow!("读取扩展生效配置失败"))?;
+        extension
+            .instantiate(&config, Default::default(), None)
+            .with_context(|| format!("检查组件 ABI 失败:{}", component_path.display()))?;
+        drop(config);
+        Ok(extension)
     }
 
-    // ---------- search ----------
-
-    pub fn call_search(&self, q: SearchQuery) -> Result<Vec<Candidate>> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
+    fn instantiate(
+        &self,
+        config: &Config,
+        config_values: serde_json::Map<String, serde_json::Value>,
+        download_progress: Option<DownloadProgressFn>,
+    ) -> Result<(Store<HostState>, abi::extension::Extension)> {
+        let declaration = &self.manifest.declaration;
+        let capabilities = effective_capabilities(declaration, &config_values);
+        let mut store = Store::new(
+            &self.engine,
+            HostState {
+                extension_name: Arc::from(declaration.name.as_str()),
+                state: self.state.clone(),
+                http: self.http.clone(),
+                capabilities,
+                config_values,
+                staging_root: config.staging_dir.clone(),
+                download_progress,
+            },
+        );
+        store
+            .set_fuel(FUEL_PER_CALL)
+            .map_err(|error| anyhow!("无法设置扩展燃料:{error}"))?;
         let mut linker = Linker::new(&self.engine);
-        abi::search::SearchExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(
+        abi::extension::Extension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(
             &mut linker,
-            |x| x,
+            |state| state,
         )?;
         let bindings =
-            abi::search::SearchExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_q: abi::search::guyu::abi::types::SearchQuery = q.into();
-        let res = bindings
-            .call_perform_search(&mut store, &wit_q)?
-            .map_err(|e| anyhow!("search 扩展返回错误:{e}"))?;
-        Ok(res.into_iter().map(Into::into).collect())
+            abi::extension::Extension::instantiate(&mut store, &self.component, &linker)?;
+        Ok((store, bindings))
     }
 
-    // ---------- validator ----------
+    pub(crate) fn configured_values(
+        &self,
+        saved: &HashMap<String, String>,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let config = self
+            .config
+            .read()
+            .map_err(|_| anyhow!("读取扩展生效配置失败"))?;
+        configured_values(&config, &self.manifest.declaration, saved)
+    }
+
+    pub(crate) fn capabilities(&self) -> Result<Vec<CapabilityRequest>> {
+        let declaration = &self.manifest.declaration;
+        let saved = self.state.extension_settings(&declaration.name)?;
+        let values = self.configured_values(&saved)?;
+        Ok(effective_capabilities(declaration, &values))
+    }
+
+    fn prepare_call(
+        &self,
+        params: &str,
+        episodes: &[u32],
+        progress: Option<DownloadProgressFn>,
+    ) -> Result<(
+        Store<HostState>,
+        abi::extension::Extension,
+        wit::CallContext,
+    )> {
+        let declaration = &self.manifest.declaration;
+        let config = self
+            .config
+            .read()
+            .map_err(|_| anyhow!("读取扩展生效配置失败"))?
+            .clone();
+        let saved = self.state.extension_settings(&declaration.name)?;
+        let values = configured_values(&config, declaration, &saved)?;
+        let values = resolve_config(&declaration.config, &values)
+            .with_context(|| format!("扩展 {} 配置无效", declaration.name))?;
+
+        let mut input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(params)
+            .with_context(|| format!("扩展 {} 调用参数必须是 JSON 对象", declaration.name))?;
+        input.retain(|key, _| !declaration.config.iter().any(|field| &field.key == key));
+        input.extend(values.clone());
+        let context = wit::CallContext {
+            config_json: serde_json::to_string(&input)?,
+            library_root: declaration
+                .needs
+                .contains(&HostFact::LibraryRoot)
+                .then(|| config.media_root.display().to_string()),
+            staging_dir: declaration
+                .needs
+                .contains(&HostFact::StagingDir)
+                .then(|| config.staging_dir.display().to_string()),
+            episodes: episodes.to_vec(),
+        };
+        let (store, bindings) = self.instantiate(&config, values, progress)?;
+        Ok((store, bindings, context))
+    }
+
+    fn call_run(
+        &self,
+        input: wit::StepInput,
+        config_json: &str,
+        episodes: &[u32],
+        progress: Option<DownloadProgressFn>,
+    ) -> Result<wit::StepResult> {
+        let (mut store, bindings, context) = self.prepare_call(config_json, episodes, progress)?;
+        let name = &self.manifest.declaration.name;
+        bindings
+            .call_run(&mut store, &input, &context)
+            .map_err(|error| anyhow!("扩展 {name} 调用失败:{error}"))?
+            .map_err(|error| anyhow!("扩展 {name} 返回错误:{error}"))
+    }
+
+    /// 执行声明过的管理动作，返回本次调用的结果，不生成任务。
+    pub fn call_action(&self, action: &str) -> Result<String> {
+        let declaration = &self.manifest.declaration;
+        if !declaration.actions.iter().any(|entry| entry.id == action) {
+            bail!("扩展 {} 未声明动作 {action}", declaration.name);
+        }
+        let (mut store, bindings, context) = self.prepare_call("{}", &[], None)?;
+        bindings
+            .call_act(&mut store, action, &context)
+            .map_err(|error| anyhow!("扩展 {} 动作调用失败:{error}", declaration.name))?
+            .map_err(|error| anyhow!("扩展 {} 动作执行失败:{error}", declaration.name))
+    }
+
+    pub fn call_search(&self, query: SearchQuery, episodes: &[u32]) -> Result<Vec<Candidate>> {
+        let wit_query: wit::SearchQuery = query.into();
+        match self.call_run(wit::StepInput::Query(wit_query), "{}", episodes, None)? {
+            wit::StepResult::Done(wit::StepOutput::Candidates(items)) => {
+                Ok(items.into_iter().map(Into::into).collect())
+            }
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("search 扩展返回了无法识别的结果"),
+        }
+    }
 
     pub fn call_validate(
         &self,
-        q: SearchQuery,
+        query: SearchQuery,
         candidates: Vec<Candidate>,
+        episodes: &[u32],
     ) -> Result<Vec<Candidate>> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::validator::ValidatorExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings =
-            abi::validator::ValidatorExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_q: abi::validator::guyu::abi::types::SearchQuery = q.into();
-        let wit_cands: Vec<abi::validator::guyu::abi::types::Candidate> =
-            candidates.into_iter().map(Into::into).collect();
-        let res = bindings
-            .call_validate(&mut store, &wit_q, &wit_cands)?
-            .map_err(|e| anyhow!("validator 扩展返回错误:{e}"))?;
-        Ok(res.into_iter().map(Into::into).collect())
+        let input = wit::StepInput::Candidates(wit::CandidateBatch {
+            query: query.into(),
+            items: candidates.into_iter().map(Into::into).collect(),
+        });
+        match self.call_run(input, "{}", episodes, None)? {
+            wit::StepResult::Done(wit::StepOutput::Candidates(items)) => {
+                Ok(items.into_iter().map(Into::into).collect())
+            }
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("validator 扩展返回了无法识别的结果"),
+        }
     }
 
-    // ---------- decider ----------
-
-    pub fn call_decide(&self, ctx: DecisionContext) -> Result<Decision> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::decider::DeciderExtension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(
-            &mut linker,
-            |x| x,
-        )?;
-        let bindings =
-            abi::decider::DeciderExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_ctx: abi::decider::guyu::abi::types::DecisionContext = ctx.into();
-        let res = bindings
-            .call_decide(&mut store, &wit_ctx)?
-            .map_err(|e| anyhow!("decider 扩展返回错误:{e}"))?;
-        Ok(res.into())
+    pub fn call_decide(&self, context: DecisionContext) -> Result<Decision> {
+        let episodes = if context.task.episodes.is_empty() {
+            context.task.episode.into_iter().collect()
+        } else {
+            context.task.episodes.clone()
+        };
+        let query = wit::SearchQuery {
+            title: context.task.title.clone(),
+            episode: context.task.episode,
+            season: None,
+            kind: context.task.kind.into(),
+            params: context.params.clone(),
+        };
+        let input = wit::StepInput::Candidates(wit::CandidateBatch {
+            query,
+            items: context.candidates.into_iter().map(Into::into).collect(),
+        });
+        match self.call_run(input, &context.params, &episodes, None)? {
+            wit::StepResult::Park => Ok(Decision::AwaitUser),
+            wit::StepResult::Failed(message) => Ok(Decision::RejectAll(message)),
+            wit::StepResult::Done(wit::StepOutput::Choice(candidate)) => {
+                Ok(Decision::Pick(candidate.id))
+            }
+            _ => bail!("decider 扩展返回了无法识别的结果"),
+        }
     }
 
-    // ---------- transfer ----------
-
-    pub fn call_transfer(&self, c: &Candidate, dest: &str, params: &str) -> Result<TransferResult> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::transfer::TransferExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings =
-            abi::transfer::TransferExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_c: abi::transfer::guyu::abi::types::Candidate = c.clone().into();
-        let res = bindings
-            .call_transfer(&mut store, &wit_c, dest, params)?
-            .map_err(|e| anyhow!("transfer 扩展返回错误:{e}"))?;
-        Ok(res.into())
+    pub fn call_transfer(
+        &self,
+        query: SearchQuery,
+        candidate: &Candidate,
+        episodes: &[u32],
+    ) -> Result<Vec<CloudFile>> {
+        let input = wit::StepInput::Choice(wit::Chosen {
+            query: query.into(),
+            candidate: candidate.clone().into(),
+        });
+        match self.call_run(input, "{}", episodes, None)? {
+            wit::StepResult::Done(wit::StepOutput::RemoteFiles(files)) => {
+                Ok(files.into_iter().map(Into::into).collect())
+            }
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("transfer 扩展返回了无法识别的结果"),
+        }
     }
-
-    // ---------- downloader ----------
 
     pub fn call_download(
         &self,
         files: Vec<CloudFile>,
-        staging: &str,
-        params: &str,
+        episodes: &[u32],
         progress: Option<DownloadProgressFn>,
     ) -> Result<Vec<DownloadedFile>> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        if let Some(callback) = progress {
-            *store
-                .data_mut()
-                .download_progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(callback);
+        let input = wit::StepInput::RemoteFiles(files.into_iter().map(Into::into).collect());
+        match self.call_run(input, "{}", episodes, progress)? {
+            wit::StepResult::Done(wit::StepOutput::LocalFiles(files)) => {
+                Ok(files.into_iter().map(Into::into).collect())
+            }
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("downloader 扩展返回了无法识别的结果"),
         }
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::downloader::DownloaderExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings = abi::downloader::DownloaderExtension::instantiate(
-            &mut store,
-            &self.component,
-            &linker,
-        )?;
-        let wit_files: Vec<abi::downloader::guyu::abi::types::CloudFile> =
-            files.into_iter().map(Into::into).collect();
-        let res = bindings
-            .call_download(&mut store, &wit_files, staging, params)?
-            .map_err(|e| anyhow!("downloader 扩展返回错误:{e}"))?;
-        Ok(res.into_iter().map(Into::into).collect())
     }
-
-    // ---------- metadata ----------
 
     pub fn call_lookup(&self, title: &str, kind: MediaKind, params: &str) -> Result<SeriesInfo> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::metadata::MetadataExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings =
-            abi::metadata::MetadataExtension::instantiate(&mut store, &self.component, &linker)?;
-        let info = bindings
-            .call_lookup(&mut store, title, kind.into(), params)?
-            .map_err(|e| anyhow!("metadata 扩展返回错误:{e}"))?;
-        Ok(info.into())
+        let input = wit::StepInput::Query(wit::SearchQuery {
+            title: title.to_string(),
+            episode: None,
+            season: None,
+            kind: kind.into(),
+            params: params.to_string(),
+        });
+        match self.call_run(input, params, &[], None)? {
+            wit::StepResult::Done(wit::StepOutput::Series(info)) => Ok(info.into()),
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("metadata 扩展返回了无法识别的结果"),
+        }
     }
 
-    // ---------- publisher ----------
-
-    pub fn call_publish(&self, files: Vec<PublishedFile>, params: &str) -> Result<()> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::publisher::PublisherExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings =
-            abi::publisher::PublisherExtension::instantiate(&mut store, &self.component, &linker)?;
-        let wit_files: Vec<abi::publisher::guyu::abi::types::PublishedFile> =
-            files.into_iter().map(Into::into).collect();
-        bindings
-            .call_publish(&mut store, &wit_files, params)?
-            .map_err(|e| anyhow!("publisher 扩展返回错误:{e}"))
+    pub fn call_publish(
+        &self,
+        files: Vec<PublishedFile>,
+        episodes: &[u32],
+    ) -> Result<Vec<PublishedFile>> {
+        let input = wit::StepInput::LibraryFiles(files.iter().cloned().map(Into::into).collect());
+        match self.call_run(input, "{}", episodes, None)? {
+            wit::StepResult::Done(wit::StepOutput::LibraryFiles(output)) => {
+                Ok(output.into_iter().map(Into::into).collect())
+            }
+            wit::StepResult::Skip => Ok(files),
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("publisher 扩展返回了无法识别的结果"),
+        }
     }
 
-    // ---------- notifier ----------
-
-    pub fn call_notify_scan(&self, lib: &str, params: &str) -> Result<()> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::notifier::NotifierExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings =
-            abi::notifier::NotifierExtension::instantiate(&mut store, &self.component, &linker)?;
-        bindings
-            .call_notify_scan(&mut store, lib, params)?
-            .map_err(|e| anyhow!("notifier 扩展返回错误:{e}"))
+    pub fn call_notify_scan(&self, library: &str, episodes: &[u32]) -> Result<()> {
+        let input = wit::StepInput::Notify(wit::NotifyRequest {
+            library: library.to_string(),
+            path: String::new(),
+        });
+        match self.call_run(input, "{}", episodes, None)? {
+            wit::StepResult::Done(_) | wit::StepResult::Skip => Ok(()),
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            wit::StepResult::Park => bail!("notifier 扩展不能把任务挂起"),
+        }
     }
 
-    pub fn call_verify_indexed(&self, path: &str, params: &str) -> Result<bool> {
-        let mut store = Store::new(&self.engine, self.state.clone());
-        store.set_fuel(FUEL_PER_CALL).ok();
-        let mut linker = Linker::new(&self.engine);
-        abi::notifier::NotifierExtension::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<HostState>,
-        >(&mut linker, |x| x)?;
-        let bindings =
-            abi::notifier::NotifierExtension::instantiate(&mut store, &self.component, &linker)?;
-        bindings
-            .call_verify_indexed(&mut store, path, params)?
-            .map_err(|e| anyhow!("notifier 扩展返回错误:{e}"))
+    pub fn call_verify_indexed(&self, path: &str, episodes: &[u32]) -> Result<bool> {
+        let input = wit::StepInput::Notify(wit::NotifyRequest {
+            library: String::new(),
+            path: path.to_string(),
+        });
+        match self.call_run(input, "{}", episodes, None)? {
+            wit::StepResult::Done(wit::StepOutput::Indexed(indexed)) => Ok(indexed),
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("notifier 扩展返回了无法识别的结果"),
+        }
     }
 }
 
@@ -590,6 +799,7 @@ impl LoadedExtension {
 pub struct ExtensionRegistry {
     extensions: HashMap<String, LoadedExtension>,
     defaults: HashMap<ExtensionKind, String>,
+    config: Option<Arc<RwLock<Config>>>,
 }
 
 impl ExtensionRegistry {
@@ -597,97 +807,56 @@ impl ExtensionRegistry {
         let http = Arc::new(
             reqwest::blocking::Client::builder()
                 .user_agent("guyu/0.1")
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .context("创建 HTTP 客户端失败")?,
         );
+        let manifests = load_manifests(&config.extensions_dir)?;
+        let shared_config = Arc::new(RwLock::new(config.clone()));
         let mut extensions = HashMap::new();
         let mut defaults = HashMap::new();
-        for loaded in load_manifests(&config.extensions_dir)? {
-            let name = loaded.manifest.name.clone();
+        for loaded in manifests {
+            let name = loaded.manifest.declaration.name.clone();
             let kind = loaded.manifest.kind;
-            // 配置注入：扩展通过 kv.get("config") / kv.get("env/<KEY>") 读取
-            let config_json = config.extension_config(&loaded.manifest);
-            state.kv_set(&format!("{name}/config"), &config_json)?;
-            for key in &loaded.manifest.config.env_keys {
-                if let Some(v) = config.envs.get(key) {
-                    state.kv_set(&format!("{name}/env/{key}"), v)?;
-                }
+            if extensions.contains_key(&name) {
+                bail!("重复安装扩展 {name}");
             }
-            // env 中的 URL 域名自动加入白名单（如 PANSOU_BASE_URL 是用户配置的域名）
-            let mut allowlist: Vec<String> = loaded.manifest.config.http_allowlist.clone();
-            for key in &loaded.manifest.config.env_keys {
-                if let Some(v) = config.envs.get(key)
-                    && let Ok(u) = url::Url::parse(v)
-                    && let Some(h) = u.host_str()
-                {
-                    allowlist.push(h.to_string());
-                }
+            let extension = LoadedExtension::load(
+                &loaded.component_path,
+                loaded.manifest,
+                state.clone(),
+                shared_config.clone(),
+                http.clone(),
+            )?;
+            if extension.manifest.default && defaults.insert(kind, name.clone()).is_some() {
+                bail!("{kind:?} 存在多个默认扩展");
             }
-            let host_state = HostState {
-                extension_name: name.clone().into(),
-                config: config.clone(),
-                state: state.clone(),
-                http: http.clone(),
-                allowlist: Arc::new(std::sync::RwLock::new(allowlist.into())),
-                staging_root: config.staging_dir.clone(),
-                download_progress: Arc::new(Mutex::new(None)),
-            };
-            let extension =
-                LoadedExtension::load(&loaded.component_path, loaded.manifest, host_state)?;
-            if extension.manifest.default {
-                defaults.insert(kind, name.clone());
-            }
-            tracing::info!("已加载扩展 {name}（{kind:?}）");
+            tracing::info!(extension = %name, ?kind, "已加载扩展");
             extensions.insert(name, extension);
         }
         Ok(Self {
             extensions,
             defaults,
+            config: Some(shared_config),
         })
     }
 
-    /// 设置页保存后热更新：把变更的键重新注入所有已加载扩展的 kv（`config` 与 `env/<KEY>`），
-    /// 并同步白名单域名。扩展每次调用都重新读 kv，因此下一次调用即用上新值，无需重启。
-    pub fn reinject_config(&self, config: &Config, changed: &HashSet<String>) -> Result<()> {
-        for (name, loaded) in &self.extensions {
-            let manifest = &loaded.manifest;
-            if !manifest
-                .config
-                .env_keys
-                .iter()
-                .any(|key| changed.contains(key.as_str()))
-            {
-                continue;
-            }
-
-            loaded.state.state.kv_set(
-                &format!("{name}/config"),
-                &config.extension_config(manifest),
-            )?;
-            for key in &manifest.config.env_keys {
-                let env_key = format!("{name}/env/{key}");
-                match config.envs.get(key) {
-                    Some(value) => loaded.state.state.kv_set(&env_key, value)?,
-                    None => loaded.state.state.kv_delete(&env_key)?,
-                }
-            }
-
-            let mut allowlist: Vec<String> = manifest.config.http_allowlist.clone();
-            for key in &manifest.config.env_keys {
-                if let Some(value) = config.envs.get(key)
-                    && let Ok(parsed) = url::Url::parse(value)
-                    && let Some(host) = parsed.host_str()
-                {
-                    allowlist.push(host.to_string());
-                }
-            }
-            *loaded
-                .state
-                .allowlist
+    /// 更新官方扩展兼容配置的来源，保留用户批准记录。
+    pub(crate) fn update_config(&self, config: &Config) -> Result<()> {
+        if let Some(shared_config) = &self.config {
+            *shared_config
                 .write()
-                .map_err(|_| anyhow!("扩展 {name} 白名单写锁中毒"))? = allowlist.into();
+                .map_err(|_| anyhow!("更新扩展生效配置失败"))? = config.clone();
         }
         Ok(())
+    }
+
+    /// 返回已加载扩展的调度声明，用来校验已保存方案的输入输出。
+    pub fn declarations(&self) -> BTreeMap<String, ExtensionDeclaration> {
+        self.extensions
+            .iter()
+            .map(|(name, extension)| (name.clone(), extension.manifest.declaration.clone()))
+            .collect()
     }
 
     /// 不含任何扩展的注册表，用于只验证 HTTP 层的测试与示例。
@@ -695,6 +864,7 @@ impl ExtensionRegistry {
         Self {
             extensions: HashMap::new(),
             defaults: HashMap::new(),
+            config: None,
         }
     }
 
@@ -708,7 +878,7 @@ impl ExtensionRegistry {
             .values()
             .map(|p| {
                 (
-                    p.manifest.name.clone(),
+                    p.manifest.declaration.name.clone(),
                     format!(
                         "kind={}{}",
                         p.manifest.kind.as_str(),
@@ -719,6 +889,10 @@ impl ExtensionRegistry {
             .collect();
         out.sort();
         out
+    }
+
+    pub fn get(&self, name: &str) -> Option<&LoadedExtension> {
+        self.extensions.get(name)
     }
 
     /// 按 kind 取扩展：显式名字优先，其次默认扩展
@@ -744,7 +918,7 @@ impl ExtensionRegistry {
             .values()
             .filter(|p| p.manifest.kind == kind)
             .collect();
-        out.sort_by_key(|p| p.manifest.name.as_str());
+        out.sort_by_key(|p| p.manifest.declaration.name.as_str());
         out
     }
 }

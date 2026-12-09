@@ -15,7 +15,7 @@ use std::{collections::HashMap, net::SocketAddr, thread::sleep, time::Duration};
 
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
-use guyu_core::{EpisodeSet, MediaKind, TaskStage};
+use guyu_core::{EpisodeSet, MediaKind, RunStatus};
 use guyu_host::{Config, State};
 use serde::Deserialize;
 
@@ -39,7 +39,7 @@ enum Command {
     OnDemand {
         /// 剧名/片名
         title: String,
-        /// 集号或区间，如 203、1-5、1-3,7；缺省 = 补缺集（需要 metadata 插件）
+        /// 集号或区间，如 203、1-5、1-3,7；缺省 = 补缺集（需要 metadata 扩展）
         episodes: Option<String>,
         /// 决策策略（user-choice / auto / ai；缺省用默认 decider）
         #[arg(long)]
@@ -91,7 +91,12 @@ fn main() -> anyhow::Result<()> {
 struct TaskView {
     id: String,
     title: String,
-    stage: TaskStage,
+    status: RunStatus,
+    /// 方案里当前步骤的扩展名。
+    #[serde(default)]
+    step: Option<String>,
+    #[serde(default)]
+    step_label: Option<String>,
     progress: u8,
     #[serde(default)]
     message: Option<String>,
@@ -164,10 +169,14 @@ fn on_demand(
         .transpose()?;
     let kind = kind.map(parse_kind).transpose()?;
 
-    let build_item = |episode: Option<u32>| -> anyhow::Result<serde_json::Value> {
+    let build_item = |episodes: Option<&[u32]>| -> anyhow::Result<serde_json::Value> {
         let mut item = serde_json::json!({ "title": title });
-        if let Some(episode) = episode {
-            item["episode"] = episode.into();
+        if let Some(episodes) = episodes {
+            if episodes.len() == 1 {
+                item["episode"] = episodes[0].into();
+            } else {
+                item["episodes"] = serde_json::json!(episodes);
+            }
         }
         if let Some(kind) = kind {
             item["kind"] = serde_json::to_value(kind).context("序列化 kind 失败")?;
@@ -184,15 +193,7 @@ fn on_demand(
         Ok(item)
     };
 
-    let mut items = Vec::new();
-    match &episodes {
-        Some(set) => {
-            for episode in set.episodes() {
-                items.push(build_item(Some(*episode))?);
-            }
-        }
-        None => items.push(build_item(None)?),
-    }
+    let items = vec![build_item(episodes.as_ref().map(|set| set.episodes()))?];
 
     let created: BatchCreateView = decode(
         &base,
@@ -207,9 +208,14 @@ fn on_demand(
     // 任务 id 按提交顺序递增，集号升序，两者一一对应。
     let mut created_ids = Vec::new();
     for (index, result) in created.results.iter().enumerate() {
-        let episode = episodes
-            .as_ref()
-            .and_then(|set| set.episodes().get(index).copied());
+        let episode = episodes.as_ref().and_then(|set| {
+            let numbers = set.episodes();
+            if numbers.len() == 1 {
+                numbers.first().copied()
+            } else {
+                None
+            }
+        });
         match (&result.id, &result.error) {
             (Some(id), _) => created_ids.push((episode, id.clone())),
             (None, Some(error)) => {
@@ -268,7 +274,9 @@ fn track(
                 eprintln!("任务 {} 不在任务列表里（可能已被删除）", task.id);
                 continue;
             };
-            if fresh.stage != task.stage
+            if fresh.status != task.status
+                || fresh.step != task.step
+                || fresh.step_label != task.step_label
                 || fresh.progress != task.progress
                 || fresh.message != task.message
             {
@@ -276,24 +284,19 @@ fn track(
             }
             task = fresh.clone();
 
-            if fresh.stage == TaskStage::Deciding {
-                println!(
-                    "任务 {} 停在 deciding，等你选候选：用 HTTP 接口确认，或改用 --strategy auto",
-                    fresh.id
-                );
-                deciding += 1;
-                continue;
-            }
-            if fresh.stage.is_terminal() {
-                match fresh.stage {
-                    TaskStage::Done => done += 1,
-                    TaskStage::Failed => failed.push((episode, task)),
-                    TaskStage::Cancelled => cancelled += 1,
-                    _ => {}
+            match fresh.status {
+                RunStatus::Parked => {
+                    println!(
+                        "任务 {} 停在等待选择，用 HTTP 接口确认，或改用 --strategy auto",
+                        fresh.id
+                    );
+                    deciding += 1;
                 }
-                continue;
+                RunStatus::Done => done += 1,
+                RunStatus::Partial | RunStatus::Failed => failed.push((episode, task)),
+                RunStatus::Cancelled => cancelled += 1,
+                RunStatus::Queued | RunStatus::Running => remaining.push((episode, task)),
             }
-            remaining.push((episode, task));
         }
         tasks = remaining;
     }
@@ -346,7 +349,7 @@ fn print_line(episode: &Option<u32>, task: &TaskView) {
         task.title,
         episode_label(*episode),
         if episode.is_some() { " " } else { "" },
-        task.stage.as_str(),
+        fresh_label(task),
         task.progress,
         task.message
             .as_deref()
@@ -354,6 +357,18 @@ fn print_line(episode: &Option<u32>, task: &TaskView) {
             .map(|message| format!("（{message}）"))
             .unwrap_or_default()
     );
+}
+
+fn fresh_label(task: &TaskView) -> &str {
+    if let Some(step) = task
+        .step_label
+        .as_deref()
+        .or(task.step.as_deref())
+        .filter(|step| !step.is_empty())
+    {
+        return step;
+    }
+    task.status.as_str()
 }
 
 fn episode_label(episode: Option<u32>) -> String {

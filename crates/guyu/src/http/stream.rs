@@ -16,7 +16,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use guyu_core::TaskStage;
+use guyu_core::RunStatus;
 
 use crate::events::{EventFilter, Subscription};
 
@@ -26,16 +26,19 @@ use super::{AppState, QueryParams, error::ApiError};
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
 
 fn filter_from(params: &QueryParams) -> Result<EventFilter, ApiError> {
-    let stage = params
-        .get("stage")
+    if params.get("stage").is_some() {
+        return Err(ApiError::invalid_field("stage 已不再使用，请改用 status"));
+    }
+    let status = params
+        .get("status")
         .map(|raw| {
-            TaskStage::parse(raw)
-                .ok_or_else(|| ApiError::invalid_field(format!("stage 不是合法的阶段:{raw}")))
+            raw.parse::<RunStatus>()
+                .map_err(|error| ApiError::invalid_field(error.to_string()))
         })
         .transpose()?;
     Ok(EventFilter {
         task_id: params.get("task_id").map(str::to_string),
-        stage,
+        status,
     })
 }
 

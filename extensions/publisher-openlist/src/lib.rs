@@ -1,7 +1,7 @@
 //! publisher-openlist：整理完成后，把成品经 OpenList 上传到媒体库所在的机器。
 //!
 //! 宿主和媒体库（如 Jellyfin 所在的 NAS）不在同一台机器时，整理好的文件还在宿主本地。
-//! 本插件把它们通过 OpenList 的 `PUT /api/fs/put` 送到 `PUBLISH_OPENLIST_ROOT` 指向的目录，
+//! 本扩展把它们通过 OpenList 的 `PUT /api/fs/put` 送到 `PUBLISH_OPENLIST_ROOT` 指向的目录，
 //! 该目录在 OpenList 里应是一个挂载了媒体库目录的 Local 存储。
 //!
 //! 流程：
@@ -10,9 +10,11 @@
 //! 3. 宿主流式上传字节（扩展自己不接触文件内容）；
 //! 4. 再次 `fs/get` 核对大小，不一致即失败。
 //!
-//! 未配置 `PUBLISH_OPENLIST_ROOT` 时本插件什么都不做，视为宿主本机就是媒体库。
+//! 未配置 `PUBLISH_OPENLIST_ROOT` 时本扩展什么都不做，视为宿主本机就是媒体库。
 
-wit_bindgen::generate!({ path: "../../wit", world: "publisher-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use std::fmt::Write as _;
 
@@ -186,28 +188,45 @@ fn publish_one(base: &str, token: &str, root: &str, file: &PublishedFile) -> Res
     }
 }
 
-impl Guest for Component {
-    fn publish(files: Vec<PublishedFile>, _params: String) -> Result<(), String> {
-        let cfg = config();
-        let Some(root) = env_value(&cfg, "PUBLISH_OPENLIST_ROOT") else {
-            log::info(
-                "publisher-openlist：未配置 PUBLISH_OPENLIST_ROOT，视为宿主本机就是媒体库，跳过发布",
-            );
-            return Ok(());
-        };
-        let base = env_value(&cfg, "OPENLIST_URL")
-            .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
-        let token = env_value(&cfg, "OPENLIST_TOKEN")
-            .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
+fn publish(files: &[PublishedFile]) -> Result<bool, String> {
+    let cfg = config();
+    let Some(root) = env_value(&cfg, "PUBLISH_OPENLIST_ROOT") else {
+        log::info(
+            "publisher-openlist：未配置 PUBLISH_OPENLIST_ROOT，视为宿主本机就是媒体库，跳过发布",
+        );
+        return Ok(false);
+    };
+    let base = env_value(&cfg, "OPENLIST_URL")
+        .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
+    let token = env_value(&cfg, "OPENLIST_TOKEN")
+        .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
 
-        for file in &files {
-            publish_one(&base, &token, &root, file)?;
+    for file in files {
+        publish_one(&base, &token, &root, file)?;
+    }
+    log::info(&format!(
+        "publisher-openlist：已发布 {} 个文件",
+        files.len()
+    ));
+    Ok(true)
+}
+
+impl Guest for Component {
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::LibraryFiles(files) = input else {
+            return Ok(StepResult::Failed(
+                "publisher-openlist 只接受 library-files".into(),
+            ));
+        };
+        match publish(&files) {
+            Ok(true) => Ok(StepResult::Done(StepOutput::LibraryFiles(files))),
+            Ok(false) => Ok(StepResult::Skip),
+            Err(message) => Ok(StepResult::Failed(message)),
         }
-        log::info(&format!(
-            "publisher-openlist：已发布 {} 个文件",
-            files.len()
-        ));
-        Ok(())
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("publisher-openlist 没有动作 {name}"))
     }
 }
 

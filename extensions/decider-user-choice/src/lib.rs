@@ -8,23 +8,40 @@
 //! 按 params 处理，本扩展不参与。
 //! 候选为空时返回 `RejectAll("没有候选")`，避免前端出现空选择列表。
 
-wit_bindgen::generate!({ path: "../../wit", world: "decider-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use guyu::abi::log;
 
 struct Component;
 
+fn decide(candidates: &[Candidate], params: &str) -> Result<(), String> {
+    if candidates.is_empty() {
+        return Err("没有候选".to_string());
+    }
+    log::info(&format!(
+        "等待用户选择候选(共 {} 个),params:{params}",
+        candidates.len()
+    ));
+    Ok(())
+}
+
 impl Guest for Component {
-    fn decide(ctx: DecisionContext) -> Result<Decision, String> {
-        if ctx.candidates.is_empty() {
-            return Ok(Decision::RejectAll("没有候选".to_string()));
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Candidates(batch) = input else {
+            return Ok(StepResult::Failed(
+                "decider-user-choice 只接受 candidates".into(),
+            ));
+        };
+        match decide(&batch.items, &batch.query.params) {
+            Ok(()) => Ok(StepResult::Park),
+            Err(message) => Ok(StepResult::Failed(message)),
         }
-        log::info(&format!(
-            "等待用户选择候选(共 {} 个),params:{}",
-            ctx.candidates.len(),
-            ctx.params
-        ));
-        Ok(Decision::AwaitUser)
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("decider-user-choice 没有动作 {name}"))
     }
 }
 

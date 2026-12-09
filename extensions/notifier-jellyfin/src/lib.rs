@@ -6,7 +6,9 @@
 //! 2. verify_indexed:GET /Items(取最近入库的条目),按「媒体根 + 相对路径」比对 Path,
 //!    验证目标文件已出现在 Jellyfin 条目里。扫描是异步的，调用方负责重试等待。
 
-wit_bindgen::generate!({ path: "../../wit", world: "notifier-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use std::fmt::Write as _;
 
@@ -122,61 +124,81 @@ pub fn is_indexed(media_root: &str, relative: &str, indexed: &[String]) -> bool 
     })
 }
 
-impl Guest for Component {
-    fn notify_scan(lib: String, _params: String) -> Result<(), String> {
-        let cfg = config();
-        let base = env_value(&cfg, "JELLYFIN_URL")
-            .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
-        let key = env_value(&cfg, "JELLYFIN_API_KEY")
-            .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
-        let media_root = env_value(&cfg, "JELLYFIN_MEDIA_ROOT").unwrap_or_default();
-        let media_root = media_root.trim_end_matches('/');
-        let lib = lib.trim_start_matches('/').to_string();
-        let mut url = format!("{}/Library/Refresh", base.trim_end_matches('/'));
-        // Path 可选:媒体根非空时定位到库目录;本地开发媒体根为空则触发全库扫描。
-        if !media_root.is_empty() && !lib.is_empty() {
-            let _ = write!(
-                url,
-                "?Path={}",
-                percent_encode(&format!("{media_root}/{lib}"))
-            );
-        } else {
-            log::info("JELLYFIN_MEDIA_ROOT 未配置,触发 Jellyfin 全库扫描");
-        }
-        let resp = http::fetch(&http::HttpRequest {
-            method: "POST".to_string(),
+fn notify_scan(lib: String) -> Result<(), String> {
+    let cfg = config();
+    let base = env_value(&cfg, "JELLYFIN_URL")
+        .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
+    let key = env_value(&cfg, "JELLYFIN_API_KEY")
+        .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
+    let media_root = env_value(&cfg, "JELLYFIN_MEDIA_ROOT").unwrap_or_default();
+    let media_root = media_root.trim_end_matches('/');
+    let lib = lib.trim_start_matches('/').to_string();
+    let mut url = format!("{}/Library/Refresh", base.trim_end_matches('/'));
+    // Path 可选:媒体根非空时定位到库目录;本地开发媒体根为空则触发全库扫描。
+    if !media_root.is_empty() && !lib.is_empty() {
+        let _ = write!(
             url,
-            headers: vec![auth_header(&key)],
-            body: None,
-            timeout_ms: Some(30_000),
-        })
-        .map_err(http_error)?;
-        match resp.status {
-            200..=299 => {
-                log::info("已触发 Jellyfin 库扫描");
-                Ok(())
-            }
-            401 | 403 => Err("Jellyfin 拒绝访问,请核对 JELLYFIN_API_KEY".to_string()),
-            status => Err(format!("Jellyfin 扫描请求失败(HTTP {status})")),
+            "?Path={}",
+            percent_encode(&format!("{media_root}/{lib}"))
+        );
+    } else {
+        log::info("JELLYFIN_MEDIA_ROOT 未配置,触发 Jellyfin 全库扫描");
+    }
+    let resp = http::fetch(&http::HttpRequest {
+        method: "POST".to_string(),
+        url,
+        headers: vec![auth_header(&key)],
+        body: None,
+        timeout_ms: Some(30_000),
+    })
+    .map_err(http_error)?;
+    match resp.status {
+        200..=299 => {
+            log::info("已触发 Jellyfin 库扫描");
+            Ok(())
+        }
+        401 | 403 => Err("Jellyfin 拒绝访问,请核对 JELLYFIN_API_KEY".to_string()),
+        status => Err(format!("Jellyfin 扫描请求失败(HTTP {status})")),
+    }
+}
+
+fn verify_indexed(path: String) -> Result<bool, String> {
+    let cfg = config();
+    let base = env_value(&cfg, "JELLYFIN_URL")
+        .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
+    let key = env_value(&cfg, "JELLYFIN_API_KEY")
+        .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
+    let media_root = env_value(&cfg, "JELLYFIN_MEDIA_ROOT").unwrap_or_default();
+
+    // 条目名在拿到元数据后会变成剧集标题，不再等于文件名，所以不能按文件名搜索；
+    // 改为取最近入库的条目，用路径比对。
+    let recent = format!(
+        "{}/Items?Recursive=true&Fields=Path&IncludeItemTypes=Episode,Movie&SortBy=DateCreated&SortOrder=Descending&Limit=200",
+        base.trim_end_matches('/'),
+    );
+    let indexed = get_items(&recent, &key)?;
+    Ok(is_indexed(&media_root, &path, &indexed))
+}
+
+impl Guest for Component {
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Notify(request) = input else {
+            return Ok(StepResult::Failed("notifier-jellyfin 只接受 notify".into()));
+        };
+        if request.path.is_empty() {
+            return match notify_scan(request.library) {
+                Ok(()) => Ok(StepResult::Done(StepOutput::Indexed(false))),
+                Err(message) => Ok(StepResult::Failed(message)),
+            };
+        }
+        match verify_indexed(request.path) {
+            Ok(indexed) => Ok(StepResult::Done(StepOutput::Indexed(indexed))),
+            Err(message) => Ok(StepResult::Failed(message)),
         }
     }
 
-    fn verify_indexed(path: String, _params: String) -> Result<bool, String> {
-        let cfg = config();
-        let base = env_value(&cfg, "JELLYFIN_URL")
-            .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
-        let key = env_value(&cfg, "JELLYFIN_API_KEY")
-            .ok_or_else(|| "未配置 JELLYFIN_URL/JELLYFIN_API_KEY".to_string())?;
-        let media_root = env_value(&cfg, "JELLYFIN_MEDIA_ROOT").unwrap_or_default();
-
-        // 条目名在拿到元数据后会变成剧集标题，不再等于文件名，所以不能按文件名搜索；
-        // 改为取最近入库的条目，用路径比对。
-        let recent = format!(
-            "{}/Items?Recursive=true&Fields=Path&IncludeItemTypes=Episode,Movie&SortBy=DateCreated&SortOrder=Descending&Limit=200",
-            base.trim_end_matches('/'),
-        );
-        let indexed = get_items(&recent, &key)?;
-        Ok(is_indexed(&media_root, &path, &indexed))
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("notifier-jellyfin 没有动作 {name}"))
     }
 }
 

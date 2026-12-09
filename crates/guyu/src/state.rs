@@ -4,23 +4,27 @@
 //! 并发请求因此先到先得，后到者拿到明确的 [`TaskError`]，不会出现两个调用方都认为自己成功。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 
-use guyu_core::{Candidate, TaskRequest, TaskStage};
+use guyu_core::{
+    Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, Profile, PublishedFile,
+    RunStatus, ScheduleStatus, TaskRequest, run_status,
+};
 
 /// 任务记录（含对外展示用的时间戳）。
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
     pub id: String,
     pub req: TaskRequest,
-    pub stage: TaskStage,
+    /// 记下的调度事实。对外的 `partial` 不在这里，读的时候用 [`run_status`] 汇总。
+    pub schedule: ScheduleStatus,
     pub progress: u8,
     pub message: Option<String>,
     pub candidates: Vec<Candidate>,
@@ -30,6 +34,40 @@ pub struct TaskRecord {
     pub created_at: i64,
     /// 最近更新时间，Unix epoch 毫秒
     pub updated_at: i64,
+    /// 创建时保存的方案，供执行、断点恢复和重试使用。
+    pub profile: Profile,
+    /// 当前步骤在方案中的下标，从零开始。旧任务可能只有扩展名。
+    pub step_index: Option<usize>,
+    /// 最近一个已经保存产物的方案步骤下标，从零开始。
+    pub completed_step: Option<usize>,
+    /// 方案里当前这一步的扩展名。没有推进到具体步骤时为空。
+    pub step: Option<String>,
+    /// 当前扩展在 manifest 中声明的展示名。
+    pub step_label: Option<String>,
+    /// 每一集的状态。没有分集时为空。
+    pub items: Vec<EpisodeItem>,
+    /// 转存得到的云端路径。下载续跑用它，不再重做转存。
+    pub files: Vec<CloudFile>,
+    /// 下载得到的暂存文件。整理续跑用它，不再重新下载。
+    pub local_files: Vec<DownloadedFile>,
+    /// 发布步骤返回的媒体库文件，通知与断点恢复用。
+    pub published_files: Vec<PublishedFile>,
+}
+
+/// 方案一步执行完成后要与位置一起提交的产物。
+pub enum TaskStepOutput {
+    /// 搜索或校验返回的候选。
+    Candidates(Vec<Candidate>),
+    /// 决策选中的候选标识。
+    Choice(String),
+    /// 转存得到的云端文件。
+    RemoteFiles(Vec<CloudFile>),
+    /// 下载得到的暂存文件。
+    LocalFiles(Vec<DownloadedFile>),
+    /// 已发布的媒体库文件。
+    LibraryFiles(Vec<PublishedFile>),
+    /// 通知步骤使用的媒体库文件，也可能来自宿主整理。
+    Indexed(Vec<PublishedFile>),
 }
 
 /// 状态转换被拒绝的原因。HTTP 层把它们映射成 404 / 409，不同变体对应不同的错误码。
@@ -41,7 +79,7 @@ pub enum TaskError {
     Running,
     /// 任务已结束，当前操作不允许
     Finished,
-    /// 只有 failed 任务可以重试
+    /// 只有 failed 和已结束的 partial 任务可以重试。保持 HTTP 错误码 `task_not_failed`。
     NotFailed,
     /// 只有 deciding 阶段可以确认候选
     NotDeciding,
@@ -59,7 +97,7 @@ impl fmt::Display for TaskError {
             TaskError::NotFound => write!(f, "任务不存在"),
             TaskError::Running => write!(f, "任务正在执行"),
             TaskError::Finished => write!(f, "任务已结束或已取消"),
-            TaskError::NotFailed => write!(f, "只有 failed 阶段的任务可以重试"),
+            TaskError::NotFailed => write!(f, "只有失败或部分成功的终态任务可以重试"),
             TaskError::NotDeciding => write!(f, "任务不在决策阶段"),
             TaskError::AlreadyChosen => write!(f, "任务已选定候选"),
             TaskError::CandidateNotFound => write!(f, "候选不在任务的候选列表里"),
@@ -99,7 +137,8 @@ pub enum SortField {
 /// 列表查询。`after` 是上一页最后一条的 `(排序字段值, 内部主键)`，用来做键集分页。
 #[derive(Debug, Clone)]
 pub struct TaskListQuery {
-    pub stage: Option<TaskStage>,
+    /// 对外状态。`partial` 表示分集有成功也有失败。
+    pub status: Option<RunStatus>,
     pub title_contains: Option<String>,
     pub sort: SortField,
     pub descending: bool,
@@ -133,6 +172,39 @@ pub struct State {
     conn: Mutex<Connection>,
 }
 
+const DEFAULT_PROFILE_YAML: &str = "\
+name: 默认
+steps:
+  - search-pansou
+  - validator-pansou
+  - decider-user-choice
+  - transfer-quark
+  - downloader-openlist
+  - notifier-jellyfin
+";
+
+fn seed_default_profile(conn: &Connection) -> Result<()> {
+    let exists = conn
+        .query_row(
+            "SELECT COUNT(*) FROM profile WHERE is_default = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .context("检查默认方案失败")?;
+    if exists > 0 {
+        return Ok(());
+    }
+    let profile =
+        Profile::parse(DEFAULT_PROFILE_YAML).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let body = serde_yaml::to_string(&profile).context("序列化默认方案失败")?;
+    conn.execute(
+        "INSERT INTO profile(name, body, is_default) VALUES(?1, ?2, 1)",
+        params![profile.name, body],
+    )
+    .context("写入默认方案失败")?;
+    Ok(())
+}
+
 /// 当前时间，Unix epoch 毫秒。
 pub fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -142,7 +214,14 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at";
+const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label";
+
+const DEFAULT_PROFILE_BODY: &str =
+    "SELECT body FROM profile WHERE is_default = 1 ORDER BY name LIMIT 1";
+
+/// 与 [`run_status`] 一致：只有已结束且未取消的任务可以派生 partial。
+const SPLIT_ITEMS_SQL: &str = "schedule IN ('done', 'failed')
+    AND items_json LIKE '%\"status\":\"done\"%' AND items_json LIKE '%\"status\":\"failed\"%'";
 
 /// 对外任务 id 必须是规范的十进制数字串，避免 `042`、`+42` 这类别名指向同一任务。
 fn parse_id(id: &str) -> Option<i64> {
@@ -150,17 +229,103 @@ fn parse_id(id: &str) -> Option<i64> {
     (value.to_string() == id).then_some(value)
 }
 
+fn status_condition(status: RunStatus) -> String {
+    match status {
+        RunStatus::Partial => format!("({SPLIT_ITEMS_SQL})"),
+        RunStatus::Queued => schedule_column(ScheduleStatus::Queued),
+        RunStatus::Running => schedule_column(ScheduleStatus::Running),
+        RunStatus::Parked => schedule_column(ScheduleStatus::Parked),
+        RunStatus::Done => schedule_column(ScheduleStatus::Done),
+        RunStatus::Failed => schedule_column(ScheduleStatus::Failed),
+        RunStatus::Cancelled => schedule_column(ScheduleStatus::Cancelled),
+    }
+}
+
+fn schedule_column(schedule: ScheduleStatus) -> String {
+    format!(
+        "schedule = '{}' AND NOT ({SPLIT_ITEMS_SQL})",
+        schedule.as_str()
+    )
+}
+
+fn record_matches_status(record: &TaskRecord, status: RunStatus) -> bool {
+    run_status(record.schedule, &record.items) == status
+}
+
+fn normalized_episodes(request: &TaskRequest) -> &[u32] {
+    if request.episodes.is_empty() {
+        request.episode.as_slice()
+    } else {
+        &request.episodes
+    }
+}
+
+fn pending_items(episodes: &[u32]) -> Vec<EpisodeItem> {
+    episodes
+        .iter()
+        .map(|episode| EpisodeItem {
+            episode: *episode,
+            status: ItemStatus::Pending,
+            error: None,
+        })
+        .collect()
+}
+
+fn settle_items(
+    conn: &Connection,
+    id: i64,
+    schedule: ScheduleStatus,
+    error: Option<&str>,
+) -> Result<(), TaskError> {
+    if !schedule.is_terminal() {
+        return Ok(());
+    }
+    let raw: String =
+        conn.query_row("SELECT items_json FROM tasks WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })?;
+    let mut items: Vec<EpisodeItem> = serde_json::from_str(&raw).context("分集状态反序列化失败")?;
+    for item in &mut items {
+        match schedule {
+            ScheduleStatus::Done if item.status != ItemStatus::Failed => {
+                item.status = ItemStatus::Done;
+                item.error = None;
+            }
+            ScheduleStatus::Failed | ScheduleStatus::Cancelled
+                if item.status != ItemStatus::Done =>
+            {
+                item.status = ItemStatus::Failed;
+                if item.error.is_none() {
+                    item.error = error.map(str::to_string);
+                }
+            }
+            _ => {}
+        }
+    }
+    let items_json = serde_json::to_string(&items).context("分集状态序列化失败")?;
+    conn.execute(
+        "UPDATE tasks SET items_json = ?2 WHERE id = ?1",
+        params![id, items_json],
+    )?;
+    Ok(())
+}
+
 fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
     let row_id: i64 = row.get(0)?;
     let req_json: String = row.get(1)?;
-    let stage_text: String = row.get(2)?;
     let progress: i64 = row.get(3)?;
     let candidates_json: String = row.get(5)?;
+    let schedule_text: String = row.get(12)?;
+    let schedule = ScheduleStatus::parse(&schedule_text)
+        .ok_or_else(|| anyhow::anyhow!("任务 {row_id} 的调度状态无法识别:{schedule_text}"))?;
+    let profile_yaml: String = row.get(15)?;
+    let profile = Profile::parse(&profile_yaml)
+        .map_err(|error| anyhow::anyhow!("任务 {row_id} 的方案快照无法解析:{error}"))?;
 
     Ok(TaskRecord {
         id: row_id.to_string(),
         req: serde_json::from_str(&req_json).context("任务反序列化失败")?,
-        stage: TaskStage::parse(&stage_text).unwrap_or(TaskStage::Failed),
+        schedule,
         progress: progress.clamp(0, 100) as u8,
         message: row.get(4)?,
         candidates: serde_json::from_str(&candidates_json).context("候选反序列化失败")?,
@@ -168,7 +333,25 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
         error: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        step: row.get(10)?,
+        step_label: row.get(19)?,
+        items: serde_json::from_str(&row.get::<_, String>(11)?).context("分集状态反序列化失败")?,
+        files: serde_json::from_str(&row.get::<_, String>(13)?).context("云端文件反序列化失败")?,
+        local_files: serde_json::from_str(&row.get::<_, String>(14)?)
+            .context("本机文件反序列化失败")?,
+        profile,
+        step_index: row.get(16)?,
+        completed_step: row.get(17)?,
+        published_files: serde_json::from_str(&row.get::<_, String>(18)?)
+            .context("已发布文件反序列化失败")?,
     })
+}
+
+fn get_task_record(conn: &Connection, id: i64) -> Result<Option<TaskRecord>> {
+    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1 AND deleted_at IS NULL");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([id])?;
+    rows.next()?.map(record_from_row).transpose()
 }
 
 impl State {
@@ -202,7 +385,17 @@ impl State {
                 error TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                deleted_at INTEGER
+                deleted_at INTEGER,
+                step TEXT,
+                items_json TEXT NOT NULL DEFAULT '[]',
+                schedule TEXT NOT NULL DEFAULT 'queued',
+                files_json TEXT NOT NULL DEFAULT '[]',
+                local_json TEXT NOT NULL DEFAULT '[]',
+                profile_yaml TEXT NOT NULL,
+                step_index INTEGER,
+                step_label TEXT,
+                completed_step INTEGER,
+                published_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE IF NOT EXISTS idempotency (
                 scope TEXT NOT NULL,
@@ -224,9 +417,28 @@ impl State {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS extension_setting (
+                extension TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (extension, key)
+            );
+            CREATE TABLE IF NOT EXISTS extension_grant (
+                extension TEXT NOT NULL,
+                capability TEXT NOT NULL,
+                granted INTEGER NOT NULL,
+                hosts TEXT NOT NULL,
+                PRIMARY KEY (extension, capability)
+            );
+            CREATE TABLE IF NOT EXISTS profile (
+                name TEXT PRIMARY KEY,
+                body TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )
         .context("初始化状态表失败")?;
+        seed_default_profile(&conn)?;
 
         // 旧版本建的 tasks 表没有软删除列，CREATE TABLE IF NOT EXISTS 不会补上。
         let has_deleted_at = conn
@@ -236,6 +448,90 @@ impl State {
             conn.execute("ALTER TABLE tasks ADD COLUMN deleted_at INTEGER", [])
                 .context("为 tasks 表补充 deleted_at 列失败")?;
         }
+        let has_step = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'step'")?
+            .exists([])?;
+        if !has_step {
+            conn.execute("ALTER TABLE tasks ADD COLUMN step TEXT", [])
+                .context("为 tasks 表补充 step 列失败")?;
+        }
+        let has_items = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'items_json'")?
+            .exists([])?;
+        if !has_items {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .context("为 tasks 表补充 items_json 列失败")?;
+        }
+        let has_schedule = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'schedule'")?
+            .exists([])?;
+        if !has_schedule {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN schedule TEXT NOT NULL DEFAULT 'queued'",
+                [],
+            )
+            .context("为 tasks 表补充 schedule 列失败")?;
+            // 补列之前，等待选择只写在 message 里。只在这一次把旧行抄进 schedule，之后不再读消息。
+            conn.execute(
+                "UPDATE tasks SET schedule = CASE
+                    WHEN stage = 'queued' THEN 'queued'
+                    WHEN stage = 'done' THEN 'done'
+                    WHEN stage = 'failed' THEN 'failed'
+                    WHEN stage = 'cancelled' THEN 'cancelled'
+                    WHEN stage = 'deciding' AND IFNULL(message, '') LIKE '%等%' THEN 'parked'
+                    ELSE 'running'
+                 END",
+                [],
+            )
+            .context("回填任务调度状态失败")?;
+        }
+        let has_files = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'files_json'")?
+            .exists([])?;
+        if !has_files {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .context("为 tasks 表补充 files_json 列失败")?;
+        }
+        let has_local = conn
+            .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'local_json'")?
+            .exists([])?;
+        if !has_local {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN local_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .context("为 tasks 表补充 local_json 列失败")?;
+        }
+
+        for (column, definition) in [
+            ("profile_yaml", "TEXT"),
+            ("step_index", "INTEGER"),
+            ("step_label", "TEXT"),
+            ("completed_step", "INTEGER"),
+            ("published_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ] {
+            let exists = conn
+                .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1")?
+                .exists([column])?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE tasks ADD COLUMN {column} {definition}"),
+                    [],
+                )
+                .with_context(|| format!("为 tasks 表补充 {column} 列失败"))?;
+            }
+        }
+        conn.execute(
+            &format!("UPDATE tasks SET profile_yaml = ({DEFAULT_PROFILE_BODY}) WHERE profile_yaml IS NULL"),
+            [],
+        )
+        .context("回填旧任务的方案快照失败")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -314,19 +610,384 @@ impl State {
         Ok(())
     }
 
+    /// 读某个扩展保存在宿主里的配置。空表表示还没填。
+    pub fn extension_settings(&self, extension: &str) -> Result<HashMap<String, String>> {
+        let conn = self.conn();
+        let mut statement = conn
+            .prepare("SELECT key, value FROM extension_setting WHERE extension = ?1")
+            .context("准备读取扩展配置失败")?;
+        let rows = statement
+            .query_map([extension], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .context("查询扩展配置失败")?;
+        let mut values = HashMap::new();
+        for row in rows {
+            let (key, value) = row.context("读取扩展配置行失败")?;
+            values.insert(key, value);
+        }
+        Ok(values)
+    }
+
+    /// 保存某个扩展的配置。空值删除该字段。
+    pub fn extension_settings_set(
+        &self,
+        extension: &str,
+        values: &HashMap<String, String>,
+    ) -> Result<()> {
+        let conn = self.conn();
+        for (key, value) in values {
+            if value.is_empty() {
+                conn.execute(
+                    "DELETE FROM extension_setting WHERE extension = ?1 AND key = ?2",
+                    params![extension, key],
+                )
+                .context("删除扩展配置失败")?;
+            } else {
+                conn.execute(
+                    "INSERT INTO extension_setting(extension, key, value) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(extension, key) DO UPDATE SET value = excluded.value",
+                    params![extension, key, value],
+                )
+                .context("保存扩展配置失败")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 原子替换扩展在宿主内保存的全部配置。
+    pub fn extension_settings_replace(
+        &self,
+        extension: &str,
+        values: &HashMap<String, String>,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let transaction = conn.transaction().context("无法开始扩展配置更新")?;
+        transaction
+            .execute(
+                "DELETE FROM extension_setting WHERE extension = ?1",
+                [extension],
+            )
+            .context("清空扩展配置失败")?;
+        for (key, value) in values.iter().filter(|(_, value)| !value.is_empty()) {
+            transaction
+                .execute(
+                    "INSERT INTO extension_setting(extension, key, value) VALUES(?1, ?2, ?3)",
+                    params![extension, key, value],
+                )
+                .context("保存扩展配置失败")?;
+        }
+        transaction.commit().context("提交扩展配置失败")
+    }
+
+    /// 读某个扩展已经批准的能力。
+    pub fn grants_for(&self, extension: &str) -> Result<BTreeMap<String, Grant>> {
+        let conn = self.conn();
+        let mut statement = conn
+            .prepare("SELECT capability, granted, hosts FROM extension_grant WHERE extension = ?1")
+            .context("准备读取能力批准失败")?;
+        let rows = statement
+            .query_map([extension], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .context("查询能力批准失败")?;
+        let mut grants = BTreeMap::new();
+        for row in rows {
+            let (capability, granted, hosts) = row.context("读取能力批准行失败")?;
+            let hosts: Vec<String> =
+                serde_json::from_str(&hosts).context("能力批准的域名列表无法解析")?;
+            grants.insert(
+                capability,
+                Grant {
+                    granted: granted != 0,
+                    hosts,
+                },
+            );
+        }
+        Ok(grants)
+    }
+
+    /// 整体替换某个扩展的能力批准。没出现在 `grants` 里的能力会被删掉。
+    pub fn grants_replace(&self, extension: &str, grants: &BTreeMap<String, Grant>) -> Result<()> {
+        let mut conn = self.conn();
+        let transaction = conn.transaction().context("无法开始能力批准更新")?;
+        transaction
+            .execute(
+                "DELETE FROM extension_grant WHERE extension = ?1",
+                [extension],
+            )
+            .context("清空能力批准失败")?;
+        for (capability, grant) in grants {
+            let hosts = serde_json::to_string(&grant.hosts).context("序列化批准域名失败")?;
+            transaction
+                .execute(
+                    "INSERT INTO extension_grant(extension, capability, granted, hosts)
+                 VALUES(?1, ?2, ?3, ?4)",
+                    params![extension, capability, i64::from(grant.granted), hosts],
+                )
+                .context("保存能力批准失败")?;
+        }
+        transaction.commit().context("提交能力批准失败")
+    }
+
+    /// 保存一项能力批准。`hosts` 只对 `http.fetch` 有意义。
+    pub fn grant_set(&self, extension: &str, capability: &str, grant: &Grant) -> Result<()> {
+        let hosts = serde_json::to_string(&grant.hosts).context("序列化批准域名失败")?;
+        self.conn()
+            .execute(
+                "INSERT INTO extension_grant(extension, capability, granted, hosts)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(extension, capability) DO UPDATE SET
+                   granted = excluded.granted,
+                   hosts = excluded.hosts",
+                params![extension, capability, i64::from(grant.granted), hosts],
+            )
+            .context("保存能力批准失败")?;
+        Ok(())
+    }
+
+    /// 保存方案。`make_default` 为真时，清掉其它方案的默认标记。
+    pub fn save_profile(&self, profile: &Profile, make_default: bool) -> Result<()> {
+        let body = serde_yaml::to_string(profile).context("序列化方案失败")?;
+        let conn = self.conn();
+        if make_default {
+            conn.execute("UPDATE profile SET is_default = 0", [])
+                .context("清除默认方案标记失败")?;
+        }
+        conn.execute(
+            "INSERT INTO profile(name, body, is_default) VALUES(?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET body = excluded.body, is_default = excluded.is_default",
+            params![profile.name, body, i64::from(make_default)],
+        )
+        .context("保存方案失败")?;
+        Ok(())
+    }
+
+    /// 按名字读取方案。不存在时返回 `None`，正文损坏时返回错误。
+    pub fn load_profile(&self, name: &str) -> Result<Option<Profile>> {
+        let body = self
+            .conn()
+            .query_row("SELECT body FROM profile WHERE name = ?1", [name], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .context("读取方案失败")?;
+        body.map(|body| Profile::parse(&body).map_err(|error| anyhow::anyhow!("{error}")))
+            .transpose()
+            .context("方案正文无法解析")
+    }
+
+    /// 当前默认方案。还没有保存过时返回 `None`。
+    pub fn default_profile(&self) -> Result<Option<Profile>> {
+        let body = self
+            .conn()
+            .query_row(DEFAULT_PROFILE_BODY, [], |row| row.get::<_, String>(0))
+            .optional()
+            .context("读取默认方案失败")?;
+        body.map(|body| Profile::parse(&body).map_err(|error| anyhow::anyhow!("{error}")))
+            .transpose()
+            .context("默认方案无法解析")
+    }
+
     // ---------- 任务 ----------
 
     pub fn create_task(&self, req: &TaskRequest) -> Result<String> {
         let req_json = serde_json::to_string(req).context("任务序列化失败")?;
+        let episodes = normalized_episodes(req);
+        let items_json =
+            serde_json::to_string(&pending_items(&episodes)).context("分集状态序列化失败")?;
         let now = now_ms();
         let conn = self.conn();
+        let profile_yaml: String = conn
+            .query_row(DEFAULT_PROFILE_BODY, [], |row| row.get(0))
+            .context("创建任务时读取默认方案失败")?;
         conn.execute(
-            "INSERT INTO tasks(req_json, stage, created_at, updated_at)
-             VALUES(?1, 'queued', ?2, ?2)",
-            params![req_json, now],
+            "INSERT INTO tasks(req_json, stage, schedule, created_at, updated_at, items_json, profile_yaml)
+             VALUES(?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+            params![
+                req_json,
+                ScheduleStatus::Queued.as_str(),
+                ScheduleStatus::Queued.as_str(),
+                now,
+                items_json,
+                profile_yaml,
+            ],
         )
         .context("创建任务失败")?;
         Ok(conn.last_insert_rowid().to_string())
+    }
+
+    /// 记下某一集已经完成或失败。已完成的集不会被后续整任务失败覆盖。
+    pub fn set_episode_result(
+        &self,
+        id: &str,
+        episode: u32,
+        failed: bool,
+        error: Option<&str>,
+    ) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
+        let raw: String = conn
+            .query_row(
+                "SELECT items_json FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                [id_num],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(TaskError::NotFound)?;
+        let mut items: Vec<EpisodeItem> =
+            serde_json::from_str(&raw).context("分集状态反序列化失败")?;
+        let Some(item) = items.iter_mut().find(|item| item.episode == episode) else {
+            return Err(TaskError::NotFound);
+        };
+        if failed {
+            item.status = ItemStatus::Failed;
+            item.error = error.map(str::to_string);
+        } else {
+            item.status = ItemStatus::Done;
+            item.error = None;
+        }
+        let items_json = serde_json::to_string(&items).context("分集状态序列化失败")?;
+        conn.execute(
+            "UPDATE tasks SET items_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id_num, items_json, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 记下转存得到的云端路径，供下载步骤续跑。取消后的任务不再写入。
+    pub fn set_remote_files(&self, id: &str, files: &[CloudFile]) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let files_json = serde_json::to_string(files).context("云端文件序列化失败")?;
+        let changed = self.conn().execute(
+            "UPDATE tasks SET files_json = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule != 'cancelled'",
+            params![id_num, files_json, now_ms()],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            match Self::schedule_of(&self.conn(), id_num)? {
+                Some(_) => Err(TaskError::Finished),
+                None => Err(TaskError::NotFound),
+            }
+        }
+    }
+
+    /// 记下下载得到的暂存文件，供整理续跑。取消后的任务不再写入。
+    pub fn set_local_files(&self, id: &str, files: &[DownloadedFile]) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let local_json = serde_json::to_string(files).context("本机文件序列化失败")?;
+        let changed = self.conn().execute(
+            "UPDATE tasks SET local_json = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule != 'cancelled'",
+            params![id_num, local_json, now_ms()],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            match Self::schedule_of(&self.conn(), id_num)? {
+                Some(_) => Err(TaskError::Finished),
+                None => Err(TaskError::NotFound),
+            }
+        }
+    }
+
+    /// 记下方案里当前这一步的扩展名。下一步 [`Self::update_task`] 发出的事件会带上它。
+    pub fn set_task_step(&self, id: &str, step: &str) -> Result<(), TaskError> {
+        self.write_task_step(id, None, step, None)
+    }
+
+    /// 记下当前步骤的位置和名字。同名步骤通过从零开始的 `index` 区分。
+    pub fn set_task_step_at(&self, id: &str, index: usize, step: &str) -> Result<(), TaskError> {
+        self.write_task_step(id, Some(index), step, None)
+    }
+
+    /// 保存步骤位置、扩展名与供 HTTP 和事件消费者展示的名称。
+    pub fn set_task_step_with_label(
+        &self,
+        id: &str,
+        index: usize,
+        step: &str,
+        label: &str,
+    ) -> Result<(), TaskError> {
+        self.write_task_step(id, Some(index), step, Some(label))
+    }
+
+    fn write_task_step(
+        &self,
+        id: &str,
+        index: Option<usize>,
+        step: &str,
+        label: Option<&str>,
+    ) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE tasks SET step = ?2, step_index = ?3, updated_at = ?4, step_label = ?5
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule NOT IN ('done', 'failed', 'cancelled')",
+            params![id_num, step, index, now_ms(), label],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            match Self::schedule_of(&conn, id_num)? {
+                Some(_) => Err(TaskError::Finished),
+                None => Err(TaskError::NotFound),
+            }
+        }
+    }
+
+    /// 原子记录当前步骤的产物和完成位置，后续步骤直接从这批产物续跑。
+    ///
+    /// # Errors
+    ///
+    /// 任务不存在返回 [`TaskError::NotFound`]。任务已结束或当前位置不再匹配时拒绝写入。
+    pub fn finish_task_step(
+        &self,
+        id: &str,
+        index: usize,
+        output: TaskStepOutput,
+    ) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let (column, value) = match output {
+            TaskStepOutput::Candidates(candidates) => (
+                "candidates_json",
+                serde_json::to_string(&candidates).context("候选序列化失败")?,
+            ),
+            TaskStepOutput::Choice(choice) => ("chosen", choice),
+            TaskStepOutput::RemoteFiles(files) => (
+                "files_json",
+                serde_json::to_string(&files).context("云端文件序列化失败")?,
+            ),
+            TaskStepOutput::LocalFiles(files) => (
+                "local_json",
+                serde_json::to_string(&files).context("本机文件序列化失败")?,
+            ),
+            TaskStepOutput::LibraryFiles(files) | TaskStepOutput::Indexed(files) => (
+                "published_json",
+                serde_json::to_string(&files).context("已发布文件序列化失败")?,
+            ),
+        };
+        let sql = format!(
+            "UPDATE tasks SET completed_step = ?2, updated_at = ?3, {column} = ?4
+             WHERE id = ?1 AND deleted_at IS NULL AND step_index = ?2
+               AND schedule NOT IN ('done', 'failed', 'cancelled')"
+        );
+        let conn = self.conn();
+        let changed = conn.execute(&sql, params![id_num, index, now_ms(), value])?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            match Self::schedule_of(&conn, id_num)? {
+                Some(_) => Err(TaskError::Finished),
+                None => Err(TaskError::NotFound),
+            }
+        }
     }
 
     /// 写入引擎推进后的状态。`candidates` 与 `chosen` 传 `None` 表示保持原值，
@@ -339,7 +1000,7 @@ impl State {
     pub fn update_task(
         &self,
         id: &str,
-        stage: TaskStage,
+        schedule: ScheduleStatus,
         progress: u8,
         message: Option<&str>,
         candidates: Option<&[Candidate]>,
@@ -351,16 +1012,19 @@ impl State {
             .transpose()
             .context("候选序列化失败")?;
         let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let transaction = conn.transaction()?;
 
-        let changed = conn.execute(
-            "UPDATE tasks SET stage = ?2, progress = ?3, message = ?4,
-             candidates_json = COALESCE(?5, candidates_json), chosen = COALESCE(?6, chosen),
-             error = ?7, updated_at = ?8
-             WHERE id = ?1 AND deleted_at IS NULL AND stage != 'cancelled'",
+        let stored = schedule.as_str();
+        let changed = transaction.execute(
+            "UPDATE tasks SET stage = ?2, schedule = ?3, progress = ?4, message = ?5,
+             candidates_json = COALESCE(?6, candidates_json), chosen = COALESCE(?7, chosen),
+             error = ?8, updated_at = ?9
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule != 'cancelled'",
             params![
                 id_num,
-                stage.as_str(),
+                stored,
+                stored,
                 progress,
                 message,
                 candidates_json,
@@ -370,10 +1034,37 @@ impl State {
             ],
         )?;
         if changed == 1 {
+            settle_items(&transaction, id_num, schedule, error)?;
+            transaction.commit()?;
             return Ok(());
         }
 
-        match Self::stage_of(&conn, id_num)? {
+        match Self::schedule_of(&transaction, id_num)? {
+            Some(_) => Err(TaskError::Finished),
+            None => Err(TaskError::NotFound),
+        }
+    }
+
+    /// 把任务标成等待选择。调度事实写成 [`ScheduleStatus::Parked`]。
+    pub fn mark_parked(&self, id: &str, message: &str) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE tasks SET stage = ?2, schedule = ?3, message = ?4,
+             error = NULL, updated_at = ?5
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule != 'cancelled'",
+            params![
+                id_num,
+                ScheduleStatus::Parked.as_str(),
+                ScheduleStatus::Parked.as_str(),
+                message,
+                now_ms()
+            ],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        match Self::schedule_of(&conn, id_num)? {
             Some(_) => Err(TaskError::Finished),
             None => Err(TaskError::NotFound),
         }
@@ -384,14 +1075,29 @@ impl State {
         let Some(id_num) = parse_id(id) else {
             return Ok(None);
         };
+        get_task_record(&self.conn(), id_num)
+    }
+
+    /// 读取 worker 启动时要恢复的任务，按创建顺序返回标识和调度状态。
+    pub(crate) fn unfinished_tasks(&self) -> Result<Vec<(String, ScheduleStatus)>> {
         let conn = self.conn();
-        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1 AND deleted_at IS NULL");
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query([id_num])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(record_from_row(row)?)),
-            None => Ok(None),
-        }
+        let mut statement = conn.prepare(
+            "SELECT id, schedule FROM tasks WHERE deleted_at IS NULL
+             AND schedule IN (?1, ?2, ?3) ORDER BY id",
+        )?;
+        let rows = statement.query_map(
+            [
+                ScheduleStatus::Queued.as_str(),
+                ScheduleStatus::Running.as_str(),
+                ScheduleStatus::Parked.as_str(),
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        rows.map(|row| {
+            let (id, status) = row?;
+            Ok((id.to_string(), status.parse()?))
+        })
+        .collect()
     }
 
     /// 按过滤、排序、游标取最多 `query.limit` 条。调用方想知道有没有下一页时多取一条。
@@ -408,9 +1114,8 @@ impl State {
 
         let mut conditions = vec!["deleted_at IS NULL".to_string()];
         let mut values: Vec<Value> = Vec::new();
-        if let Some(stage) = query.stage {
-            conditions.push("stage = ?".into());
-            values.push(Value::Text(stage.as_str().into()));
+        if let Some(status) = query.status {
+            conditions.push(status_condition(status));
         }
         if let Some(needle) = &query.title_contains {
             conditions.push("json_extract(req_json, '$.title') LIKE ? ESCAPE '\\'".into());
@@ -444,19 +1149,19 @@ impl State {
     /// 事件总线补发快照用：按最近更新倒序取最多 `limit` 条，再翻成正序返回。
     pub fn recent_tasks(
         &self,
-        stage: Option<TaskStage>,
+        status: Option<RunStatus>,
         task_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TaskRecord>> {
         if let Some(id) = task_id {
             return Ok(self
                 .get_task(id)?
-                .filter(|record| stage.is_none_or(|wanted| wanted == record.stage))
+                .filter(|record| status.is_none_or(|wanted| record_matches_status(record, wanted)))
                 .into_iter()
                 .collect());
         }
         let mut records = self.list_tasks(&TaskListQuery {
-            stage,
+            status,
             title_contains: None,
             sort: SortField::UpdatedAt,
             descending: true,
@@ -468,7 +1173,15 @@ impl State {
     }
 
     pub fn mark_failed(&self, id: &str, error: &str) -> Result<(), TaskError> {
-        self.update_task(id, TaskStage::Failed, 100, None, None, None, Some(error))
+        self.update_task(
+            id,
+            ScheduleStatus::Failed,
+            100,
+            None,
+            None,
+            None,
+            Some(error),
+        )
     }
 
     /// 取消任务。返回 `true` 表示这次调用完成了取消，`false` 表示任务本来就是 cancelled。
@@ -481,40 +1194,68 @@ impl State {
         let conn = self.conn();
 
         let changed = conn.execute(
-            "UPDATE tasks SET stage = 'cancelled', progress = 100, message = NULL, updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL AND stage NOT IN ('done', 'failed', 'cancelled')",
-            params![id_num, now_ms()],
+            "UPDATE tasks SET stage = ?2, schedule = ?3, progress = 100, message = NULL, updated_at = ?4
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule NOT IN ('done', 'failed', 'cancelled')",
+            params![
+                id_num,
+                ScheduleStatus::Cancelled.as_str(),
+                ScheduleStatus::Cancelled.as_str(),
+                now_ms()
+            ],
         )?;
         if changed == 1 {
             return Ok(true);
         }
 
-        match Self::stage_of(&conn, id_num)?.as_deref() {
+        match Self::schedule_of(&conn, id_num)?.as_deref() {
             Some("cancelled") => Ok(false),
             Some(_) => Err(TaskError::Finished),
             None => Err(TaskError::NotFound),
         }
     }
 
-    /// failed 任务回到 queued，清空上一轮的候选与选择，让整条管线重新跑。
-    pub fn retry_task(&self, id: &str) -> Result<(), TaskError> {
+    /// 将 failed 或已结束的 partial 任务放回队列，并返回重新入队时的快照。
+    /// partial 只把失败分集恢复成待处理，保留已完成分集和任务原有的集数范围。
+    ///
+    /// # Errors
+    /// 任务不存在返回 [`TaskError::NotFound`]，状态不允许重试返回 [`TaskError::NotFailed`]。
+    pub fn retry_task(&self, id: &str) -> Result<TaskRecord, TaskError> {
         let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
 
-        let changed = conn.execute(
-            "UPDATE tasks SET stage = 'queued', progress = 0, message = NULL,
-             candidates_json = '[]', chosen = NULL, error = NULL, updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL AND stage = 'failed'",
-            params![id_num, now_ms()],
+        let partial = run_status(record.schedule, &record.items) == RunStatus::Partial;
+        match record.schedule {
+            ScheduleStatus::Failed => {}
+            ScheduleStatus::Done if partial => {}
+            _ => return Err(TaskError::NotFailed),
+        }
+
+        if record.items.is_empty() {
+            record.items = pending_items(normalized_episodes(&record.req));
+        } else {
+            for item in &mut record.items {
+                if item.status == ItemStatus::Failed
+                    || (!partial && item.status != ItemStatus::Done)
+                {
+                    item.status = ItemStatus::Pending;
+                    item.error = None;
+                }
+            }
+        }
+        let items_json = serde_json::to_string(&record.items).context("分集状态序列化失败")?;
+        let now = now_ms();
+        transaction.execute(
+            "UPDATE tasks SET stage = ?2, schedule = ?2, progress = 0, message = NULL,
+             candidates_json = '[]', chosen = NULL, error = NULL, step = NULL, step_index = NULL, step_label = NULL,
+             completed_step = NULL, files_json = '[]', local_json = '[]', published_json = '[]',
+             items_json = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id_num, ScheduleStatus::Queued.as_str(), items_json, now],
         )?;
-        if changed == 1 {
-            return Ok(());
-        }
-
-        match Self::stage_of(&conn, id_num)? {
-            Some(_) => Err(TaskError::NotFailed),
-            None => Err(TaskError::NotFound),
-        }
+        let queued = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        transaction.commit()?;
+        Ok(queued)
     }
 
     /// 选定候选，先到先得：检查与写入在同一把锁内完成。
@@ -533,20 +1274,20 @@ impl State {
 
         let row: Option<(String, Option<String>, String)> = conn
             .query_row(
-                "SELECT stage, chosen, candidates_json FROM tasks
+                "SELECT schedule, chosen, candidates_json FROM tasks
                  WHERE id = ?1 AND deleted_at IS NULL",
                 [id_num],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((stage, chosen, candidates_json)) = row else {
+        let Some((schedule, chosen, candidates_json)) = row else {
             return Err(TaskError::NotFound);
         };
 
         if chosen.is_some() {
             return Err(TaskError::AlreadyChosen);
         }
-        if stage != TaskStage::Deciding.as_str() {
+        if schedule != ScheduleStatus::Parked.as_str() {
             return Err(TaskError::NotDeciding);
         }
         let candidates: Vec<Candidate> =
@@ -556,10 +1297,57 @@ impl State {
         }
 
         conn.execute(
-            "UPDATE tasks SET chosen = ?2, message = ?3, updated_at = ?4
-             WHERE id = ?1 AND chosen IS NULL AND stage = 'deciding'",
-            params![id_num, candidate_id, message, now_ms()],
+            "UPDATE tasks SET chosen = ?2, message = ?3, schedule = ?4, updated_at = ?5
+             WHERE id = ?1 AND chosen IS NULL AND schedule = ?6",
+            params![
+                id_num,
+                candidate_id,
+                message,
+                ScheduleStatus::Running.as_str(),
+                now_ms(),
+                ScheduleStatus::Parked.as_str()
+            ],
         )?;
+        Ok(())
+    }
+
+    /// 把补全算出的缺集写回这个任务。多于一集时清掉单集字段，避免校验只盯着第一集。
+    /// 没有指定决策策略时用 `decider-auto`，否则整批会停下来等人点选。
+    pub fn set_task_episodes(&self, id: &str, episodes: &[u32]) -> Result<()> {
+        let id_num = parse_id(id).ok_or_else(|| anyhow::anyhow!("任务 {id} 不存在"))?;
+        let conn = self.conn();
+        let req_json: String = conn
+            .query_row(
+                "SELECT req_json FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                [id_num],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("读取任务请求失败")?
+            .ok_or_else(|| anyhow::anyhow!("任务 {id} 不存在"))?;
+        let mut request: TaskRequest =
+            serde_json::from_str(&req_json).context("任务反序列化失败")?;
+        request.episodes = episodes.to_vec();
+        request.episode = if episodes.len() == 1 {
+            episodes.first().copied()
+        } else {
+            None
+        };
+        if request
+            .decision_strategy
+            .as_deref()
+            .is_none_or(|strategy| strategy.trim().is_empty())
+        {
+            request.decision_strategy = Some("decider-auto".to_string());
+        }
+        let req_json = serde_json::to_string(&request).context("任务序列化失败")?;
+        let items_json =
+            serde_json::to_string(&pending_items(episodes)).context("分集状态序列化失败")?;
+        conn.execute(
+            "UPDATE tasks SET req_json = ?2, items_json = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id_num, req_json, items_json, now_ms()],
+        )
+        .context("写回补全集数失败")?;
         Ok(())
     }
 
@@ -584,10 +1372,10 @@ impl State {
             }
         };
 
-        match record.stage {
-            TaskStage::Queued | TaskStage::Failed => {}
-            TaskStage::Done | TaskStage::Cancelled => return Err(TaskError::Finished),
-            _ => return Err(TaskError::Running),
+        match record.schedule {
+            ScheduleStatus::Queued | ScheduleStatus::Failed => {}
+            ScheduleStatus::Done | ScheduleStatus::Cancelled => return Err(TaskError::Finished),
+            ScheduleStatus::Running | ScheduleStatus::Parked => return Err(TaskError::Running),
         }
 
         if let Some(title) = title {
@@ -595,6 +1383,7 @@ impl State {
         }
         if let Some(episode) = episode {
             record.req.episode = Some(episode);
+            record.req.episodes = vec![episode];
         }
         let req_json = serde_json::to_string(&record.req).context("任务序列化失败")?;
         let now = now_ms();
@@ -621,9 +1410,9 @@ impl State {
         Ok(changed == 1)
     }
 
-    fn stage_of(conn: &Connection, id_num: i64) -> rusqlite::Result<Option<String>> {
+    fn schedule_of(conn: &Connection, id_num: i64) -> rusqlite::Result<Option<String>> {
         conn.query_row(
-            "SELECT stage FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT schedule FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
             [id_num],
             |r| r.get(0),
         )

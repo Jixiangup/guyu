@@ -1,54 +1,16 @@
 //! WIT（guyu:abi）宿主绑定与本地类型转换。
 //!
-//! 每个扩展 kind 对应一个 world（见 `../../wit/worlds.wit`），由
+//! 所有扩展共用一个 world（见 `../../wit/worlds.wit`），由
 //! `wasmtime::component::bindgen!` 从共享 WIT 生成宿主绑定；
 //! 扩展端（extensions/*）用 wit-bindgen 生成 guest 绑定，
 //! 两端共享同一份 WIT，保证 ABI 一致。
 
-/// 搜索扩展 world
-pub mod search {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "search-extension" });
+/// 扩展 world。所有扩展都实现这一个入口。
+pub mod extension {
+    wasmtime::component::bindgen!({ path: "../../wit", world: "extension" });
 }
 
-/// 校验扩展 world
-pub mod validator {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "validator-extension" });
-}
-
-/// 决策策略扩展 world
-pub mod decider {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "decider-extension" });
-}
-
-/// 转存扩展 world
-pub mod transfer {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "transfer-extension" });
-}
-
-/// 下载扩展 world
-pub mod downloader {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "downloader-extension" });
-}
-
-/// 元数据扩展 world
-pub mod metadata {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "metadata-extension" });
-}
-
-/// 发布扩展 world
-pub mod publisher {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "publisher-extension" });
-}
-
-/// 媒体库通知扩展 world
-pub mod notifier {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "notifier-extension" });
-}
-
-/// 为每个 world 的生成类型与 guyu_core 本地类型建立双向转换。
-///
-/// bindgen! 为每个 world 重复生成 `guyu::abi::*` 类型（各模块互不相同），
-/// 因此用宏为 8 个 world 各展开一份 From 实现。
+/// 把生成类型与 guyu_core 本地类型对齐。
 macro_rules! define_conversions {
     ($m:ident) => {
         impl From<guyu_core::MediaKind> for $m::guyu::abi::types::MediaKind {
@@ -124,7 +86,7 @@ macro_rules! define_conversions {
             fn from(v: guyu_core::TaskRequest) -> Self {
                 Self {
                     title: v.title,
-                    episode: v.episode,
+                    episode: v.episode.or_else(|| v.episodes.first().copied()),
                     kind: v.kind.into(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
@@ -138,75 +100,12 @@ macro_rules! define_conversions {
                 Self {
                     title: v.title,
                     episode: v.episode,
+                    episodes: v.episode.into_iter().collect(),
                     kind: v.kind.into(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
                     decision_params: v.decision_params,
                     force: v.force,
-                }
-            }
-        }
-
-        impl From<guyu_core::TaskStage> for $m::guyu::abi::types::TaskStage {
-            fn from(v: guyu_core::TaskStage) -> Self {
-                match v {
-                    guyu_core::TaskStage::Queued => Self::Queued,
-                    guyu_core::TaskStage::Searching => Self::Searching,
-                    guyu_core::TaskStage::Validating => Self::Validating,
-                    guyu_core::TaskStage::Deciding => Self::Deciding,
-                    guyu_core::TaskStage::Transferring => Self::Transferring,
-                    guyu_core::TaskStage::Downloading => Self::Downloading,
-                    guyu_core::TaskStage::Organizing => Self::Organizing,
-                    guyu_core::TaskStage::Publishing => Self::Publishing,
-                    guyu_core::TaskStage::Notifying => Self::Notifying,
-                    guyu_core::TaskStage::Done => Self::Done,
-                    guyu_core::TaskStage::Failed => Self::Failed,
-                    guyu_core::TaskStage::Cancelled => Self::Cancelled,
-                }
-            }
-        }
-        impl From<$m::guyu::abi::types::TaskStage> for guyu_core::TaskStage {
-            fn from(v: $m::guyu::abi::types::TaskStage) -> Self {
-                match v {
-                    $m::guyu::abi::types::TaskStage::Queued => Self::Queued,
-                    $m::guyu::abi::types::TaskStage::Searching => Self::Searching,
-                    $m::guyu::abi::types::TaskStage::Validating => Self::Validating,
-                    $m::guyu::abi::types::TaskStage::Deciding => Self::Deciding,
-                    $m::guyu::abi::types::TaskStage::Transferring => Self::Transferring,
-                    $m::guyu::abi::types::TaskStage::Downloading => Self::Downloading,
-                    $m::guyu::abi::types::TaskStage::Organizing => Self::Organizing,
-                    $m::guyu::abi::types::TaskStage::Publishing => Self::Publishing,
-                    $m::guyu::abi::types::TaskStage::Notifying => Self::Notifying,
-                    $m::guyu::abi::types::TaskStage::Done => Self::Done,
-                    $m::guyu::abi::types::TaskStage::Failed => Self::Failed,
-                    $m::guyu::abi::types::TaskStage::Cancelled => Self::Cancelled,
-                }
-            }
-        }
-
-        impl From<guyu_core::TaskStatus> for $m::guyu::abi::types::TaskStatus {
-            fn from(v: guyu_core::TaskStatus) -> Self {
-                Self {
-                    id: v.id,
-                    stage: v.stage.into(),
-                    progress: v.progress,
-                    message: v.message,
-                    candidates: v.candidates.into_iter().map(Into::into).collect(),
-                    chosen: v.chosen,
-                    error: v.error,
-                }
-            }
-        }
-        impl From<$m::guyu::abi::types::TaskStatus> for guyu_core::TaskStatus {
-            fn from(v: $m::guyu::abi::types::TaskStatus) -> Self {
-                Self {
-                    id: v.id,
-                    stage: v.stage.into(),
-                    progress: v.progress,
-                    message: v.message,
-                    candidates: v.candidates.into_iter().map(Into::into).collect(),
-                    chosen: v.chosen,
-                    error: v.error,
                 }
             }
         }
@@ -342,12 +241,4 @@ macro_rules! define_conversions {
     };
 }
 
-// 顶层展开 8 份（模块名是 crate 根可见的 pub mod）
-define_conversions!(search);
-define_conversions!(validator);
-define_conversions!(decider);
-define_conversions!(transfer);
-define_conversions!(downloader);
-define_conversions!(publisher);
-define_conversions!(metadata);
-define_conversions!(notifier);
+define_conversions!(extension);

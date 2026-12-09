@@ -1,8 +1,21 @@
 name: publisher-openlist
+label: OpenList 发布
 kind: publisher
 abi: guyu:abi@0.1.0
-default: true
+input: local-files
+output: library-files
+needs: [staging-dir]
+capabilities:
+  - id: http.fetch
+  - id: fs.stage.read
+  - id: fs.stage.upload
 config:
-  description: "经 OpenList 把成品上传到媒体库所在的机器（宿主与媒体库不在同一台机器时使用）"
-  env_keys: [OPENLIST_URL, OPENLIST_TOKEN, PUBLISH_OPENLIST_ROOT]
-  http_allowlist: []
+  - key: OPENLIST_URL
+    label: OpenList 地址
+    type: url
+  - key: OPENLIST_TOKEN
+    label: OpenList 令牌
+    type: secret
+  - key: PUBLISH_OPENLIST_ROOT
+    label: 发布目录
+    type: string

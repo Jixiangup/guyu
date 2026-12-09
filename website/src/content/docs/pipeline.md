@@ -1,15 +1,15 @@
 ---
 title: 点播全流程
-description: 从一条点播命令到 Jellyfin 里能播放，每一步由哪个插件做、需要什么配置、哪里会出问题。
+description: 从一条点播命令到 Jellyfin 里能播放，每一步由哪个扩展做、需要什么配置、哪里会出问题。
 group: 使用
 groupOrder: 2
 order: 3
 updated: 2026.12.07
 ---
 
-一次点播就是一条固定的流水线：搜索 → 校验 → 决策 → 转存 → 下载 → 整理 → 发布 → 通知。每一步由一个插件（或宿主自己）完成，哪一步缺配置就停在哪一步。
+宿主按已保存方案的 `steps` 调度扩展。下文以包含搜索、校验、决策、转存、下载、发布和通知的点播方案为例。宿主负责整理路径，省略发布时可以直接整理到本地媒体库。
 
-> 本文记录的是 2026.12.07 在真实环境里把「凡人修仙传」第 203 集从搜索跑到 Jellyfin 索引的结果。所用版本：Jellyfin 12.4.0、OpenList 4.x（Quark 驱动）、PanSou 开启认证。下文标了「未实测」的部分没有对着真实服务跑过。
+> 涉及外部服务的操作来自本轮调度重构前 2026.12.07 在真实环境里把「凡人修仙传」第 203 集从搜索跑到 Jellyfin 索引的结果。所用版本：Jellyfin 12.4.0、OpenList 4.x（Quark 驱动）、PanSou 开启认证。下文标了「未实测」的部分没有对着真实服务跑过。
 
 ## 1. 思维导图
 
@@ -77,7 +77,7 @@ flowchart TD
 
 ## 3. 每一步需要什么
 
-| 步骤 | 插件 | 必需的配置 | 说明 |
+| 步骤 | 扩展 | 必需的配置 | 说明 |
 | --- | --- | --- | --- |
 | 补全元数据 | `metadata-tmdb` | `TMDB_API_KEY`（可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`、`GUYU_COMPLETE_LIMIT`） | 只有不带集号的 tv/anime 任务用到；详见 [流程逐步详解](/docs/steps) |
 | 搜索 | `search-pansou` | `PANSOU_BASE_URL`、`PANSOU_USER`、`PANSOU_PASSWORD` | PanSou 开启认证时必填账号密码 |
@@ -89,11 +89,11 @@ flowchart TD
 | 发布 | `publisher-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PUBLISH_OPENLIST_ROOT`（可选） | 不填 `PUBLISH_OPENLIST_ROOT` 就跳过，适用于宿主与 Jellyfin 在同一台机器 |
 | 通知 | `notifier-jellyfin` | `JELLYFIN_URL`、`JELLYFIN_API_KEY` | Jellyfin 12 起只接受 `Authorization: MediaBrowser Token="…"` |
 
-逐项说明见 [配置参考](/docs/configuration)。
+运行前还需逐扩展批准所需的网络、暂存和键值能力。[配置参考](/docs/configuration/)
 
 ## 4. 快速验证一集
 
-前置条件：已按 [快速开始](/docs/quickstart) 构建插件，`.env` 已填好上表的变量，server 已在另一个终端跑起来（`cargo run`）。
+前置条件：已按 [快速开始](/docs/quickstart) 构建扩展，上表的配置和所需能力已确认，server 已在另一个终端跑起来（`cargo run`）。
 
 ```sh
 cargo run -p guyu-cli -- on-demand "凡人修仙传" 202 --strategy auto --link "https://pan.quark.cn/s/xxxxxxxxxxxx"
@@ -113,10 +113,10 @@ CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径
 
 1. OpenList（与 Jellyfin 在同一台机器上的那个）里有一个**可写的 Local 存储**，根目录就是 Jellyfin 的媒体库根，例如挂载路径 `/nas-media`。OpenList 容器要把这个目录以可写方式挂进去。
 2. 该目录的属主要让 OpenList 容器的用户（默认 uid 1001）能写，例如 `chown -R 1001:1001 /data/media/jellyfin`。
-3. `.env` 里设置 `PUBLISH_OPENLIST_ROOT=/nas-media`，`OPENLIST_URL`、`OPENLIST_TOKEN` 与下载共用。
+3. 为 `publisher-openlist` 配置 `PUBLISH_OPENLIST_ROOT=/nas-media`，并设置它的 `OPENLIST_URL`、`OPENLIST_TOKEN`。
 4. `MEDIA_ROOT` 仍是宿主本机的整理目录，不需要与 Jellyfin 共享。
 
-不设置 `PUBLISH_OPENLIST_ROOT` 时发布插件什么都不做，适合宿主和 Jellyfin 在同一台机器的部署。已存在且大小一致的文件会被跳过，所以任务重试不会重复上传。
+宿主和 Jellyfin 在同一台机器时可从方案中省略发布扩展。发布扩展会跳过已存在且大小一致的文件。任务重试只处理失败集。
 
 > 发布步骤对真实环境的验证状态见 [第 6 节](#6-已验证与未验证)。
 
@@ -125,7 +125,7 @@ CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径
 - **集号要写出来才会按内容过滤**：命令里带集号时，`validator-pansou` 会查看分享内容并剔除不含该集的候选；不带集号（补缺集）时不做这一步。查看次数有上限（最多 15 个分享、命中 4 个就停），所以搜索结果特别多时只有靠前的候选会被检查。
 - **`decider-auto` 仍然只选排序第一的候选**，不会在转存失败后自动换下一个。
 - **集号编号方式**：分享里常见两种，`S01E203`（跨季累计）和按季编号。目前只按文件名里的数字匹配，不做换算。
-- **只处理夸克**：`search-pansou` 只保留夸克候选，因为现在唯一的转存插件是 `transfer-quark`。
+- **只处理夸克**：`search-pansou` 只保留夸克候选，因为现在唯一的转存扩展是 `transfer-quark`。
 - **Jellyfin 的元数据依赖出网**：Jellyfin 从 TMDb 取简介和海报，所在主机没有出网时条目只有文件名，扫描还会被超时拖慢。给容器配代理即可，代理进程若跑在别的机器上，那台机器关机就会让元数据刷新重新失败。
 - **浏览器播放 4K HEVC 会走转码**：浏览器通常只直通 H.264，Jellyfin 对这类文件返回「不能直接播放、可以转码」；没有硬件加速时转码走 CPU，较慢。
 - **Jellyfin 只配了电视节目库时**，电影会写到 `movies/` 下但不会被索引，需要自己添加电影库。
@@ -137,7 +137,7 @@ CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径
 
 - 已验证：转存、经 OpenList 下载（1.4 GB，约 50 秒）、整理、发布（经 OpenList 的 Local 存储上传到 NAS，约 56 秒，上传后大小核对一致）、Jellyfin 扫描并确认索引、媒体流和 TMDb 元数据都在。
 - 只有单元测试覆盖：「目标已存在且大小一致则跳过」与目标目录不可写时的报错路径，没有对真实服务触发过。
-- 未验证：带真实凭据、经 HTTP 提交的完整流水线（`guyu-cli` 重构后未重跑）；发布插件在 OpenList 令牌权限不足、磁盘写满时的表现；用 SMB/NFS 等其他方式共享目录的部署。
+- 未验证：带真实凭据、经 HTTP 提交的完整流水线（`guyu-cli` 重构后未重跑）；发布扩展在 OpenList 令牌权限不足、磁盘写满时的表现；用 SMB/NFS 等其他方式共享目录的部署。
 
 OpenList 容器以非 root 用户（uid 1001）运行，所以媒体目录的属主要改成 1001，否则 Local 存储写不进去。这一步的做法见 [4.1 节](#41-宿主与媒体库不在同一台机器)。
 
@@ -149,21 +149,21 @@ OpenList 容器以非 root 用户（uid 1001）运行，所以媒体目录的属
 | `.env 解析失败` 并回显一整行 Cookie | `.env` 里值含空格或分号但没加引号 | 写成 `QUARK_COOKIE='整串 Cookie'`。报错会回显这一行，注意别把日志外传 |
 | `未配置 PANSOU_BASE_URL` | 没有 `.env`，或变量为空 | 填写后重试；同名环境变量优先于 `.env` |
 | PanSou 登录返回 `用户名或密码错误` | 账号不对 | 账号密码以服务端 `PANSOU_AUTH_USERS` 为准 |
-| 搜索得到 0 个候选 | 服务器连不上 Telegram，只查频道源会为空 | 插件已用 `src=all`；若仍为 0，先 `curl` PanSou 确认有结果 |
-| `不是夸克分享链接` | 候选是其他网盘 | 插件已只保留夸克候选；`--link` 时需自己给夸克链接 |
+| 搜索得到 0 个候选 | 服务器连不上 Telegram，只查频道源会为空 | 扩展已用 `src=all`；若仍为 0，先 `curl` PanSou 确认有结果 |
+| `不是夸克分享链接` | 候选是其他网盘 | 扩展已只保留夸克候选；`--link` 时需自己给夸克链接 |
 | `夸克接口 HTTP 404` | 接口路径或缺少 `pr=ucpro&fr=pc` 参数 | 使用本仓库当前的 `transfer-quark` |
 | `分享内没有第 N 集，已放弃转存` | 选中的分享里没有目标集 | 换一个分享，或用 `--link` 指定 |
 | `OpenList 拒绝写入 …` | `PUBLISH_OPENLIST_ROOT` 对应的存储不可写（常见是目录属主不是容器用户），或路径不是 Local 存储 | 在 OpenList 里确认该存储可写、挂载路径一致，并检查目录属主 |
-| `OpenList 挂载目录下未找到文件` | 目录缓存未刷新、`OPENLIST_ROOT` 与挂载路径不一致 | 确认挂载路径，再重试；插件会逐层刷新并重试 |
+| `OpenList 挂载目录下未找到文件` | 目录缓存未刷新、`OPENLIST_ROOT` 与挂载路径不一致 | 确认挂载路径，再重试；扩展会逐层刷新并重试 |
 | `夸克接口拒绝（Cookie 可能已过期）` | Cookie 失效 | 同时更新 `.env` 和 OpenList 存储里的 Cookie |
 | `媒体库未索引到目标文件` | Jellyfin 看不到成品：没配置发布，或发布目标不是 Jellyfin 的媒体根；或 Jellyfin 里没有对应媒体库 | 配好 `PUBLISH_OPENLIST_ROOT`，或让 `MEDIA_ROOT` 就是 Jellyfin 的媒体根；确认 Jellyfin 里有 `tv/` 对应的库 |
 | Jellyfin 播放时报「无法找到有效的媒体源」 | 条目的媒体流为空：文件在 Jellyfin 探测时还没写完整，探测结果被缓存了 | 对该条目做一次完整刷新：`POST /Items/{id}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true`，或在 Jellyfin 界面里「刷新元数据 → 替换所有元数据」。之后 `MediaSources` 里应有 `Video`、`Audio` 流 |
 | Jellyfin 里没有简介、海报，`ProviderIds` 为空 | Jellyfin 所在主机访问不了 TMDb（`api.themoviedb.org` 超时），日志里是 `TmdbClientManager.EnsureClientConfigAsync` 的 HttpClient 异常。每次扫描还会因此拖到一两分钟 | 给 Jellyfin 容器配 `HTTP_PROXY` / `HTTPS_PROXY`（compose 的 `environment`，`NO_PROXY` 写 `localhost,127.0.0.1,::1`），重建容器后对条目做一次完整刷新，并把媒体库的元数据语言设为 `zh`、国家设为 `CN`。已在真实环境验证：TMDb 的简介、海报、集标题都能取到。也可以由 guyu 在整理阶段生成 NFO，**未实现** |
-| Jellyfin 返回 401 | Key 无效，或用了旧的 `X-Emby-Token` 头 | 重新生成 Key；插件已改用 `Authorization: MediaBrowser Token` |
+| Jellyfin 返回 401 | Key 无效，或用了旧的 `X-Emby-Token` 头 | 重新生成 Key；扩展已改用 `Authorization: MediaBrowser Token` |
 
 ## 8. 相关
 
 - [快速开始](/docs/quickstart)
 - [配置参考](/docs/configuration)
 - [运行与排障](/docs/operations)
-- [插件开发](/docs/plugins)
+- [扩展开发](/docs/extensions)

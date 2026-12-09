@@ -1,13 +1,13 @@
 ---
 title: 配置参考
-description: 每个 .env 变量的作用、默认值和由谁读取。
+description: 宿主与扩展的配置字段、默认值，以及怎样批准扩展能力。
 group: 使用
 groupOrder: 2
 order: 1
 updated: 2026.12.08
 ---
 
-配置有两个来源，键是同一套：仓库根的 `.env`（模板见 `.env.example`），以及宿主的设置页（见下文，保存进 SQLite）。优先级从高到低：**真实环境变量 > 设置页保存值 > `.env` > 内置默认值**——本机用设置页，容器部署用环境变量覆盖。默认情况下 `.env` 完全不需要。
+宿主配置可来自真实环境变量、设置页、仓库根的 `.env`（模板见 `.env.example`）和内置默认值，优先级依次降低。扩展配置由各自的 manifest 声明。官方扩展优先使用扩展配置 API 保存的值，再回退到原有的宿主设置与环境变量。
 
 ## 全部字段
 
@@ -16,15 +16,15 @@ updated: 2026.12.08
 | 变量 | 读取方 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `MEDIA_ROOT` | 宿主 | `media` | 媒体库根，整理后的文件落到这里 |
-| `EXTENSIONS_DIR` | 宿主 | `dist/extensions` | 插件安装目录，扫描其中的子目录 |
+| `EXTENSIONS_DIR` | 宿主 | `dist/extensions` | 扩展安装目录，扫描其中的子目录 |
 | `STATE_DIR` | 宿主 | `state` | SQLite 状态目录，`guyu.db` 在这里 |
-| `STAGING_DIR` | 宿主 | `staging` | 下载暂存目录，插件只能往这里写大文件 |
+| `STAGING_DIR` | 宿主 | `staging` | 下载暂存目录，扩展按批准的暂存能力访问 |
 | `PANSOU_BASE_URL` | `search-pansou`、`validator-pansou` | 空 | PanSou 实例地址 |
 | `PANSOU_USER` / `PANSOU_PASSWORD` | 同上 | 空 | 登录换 JWT 用 |
 | `QUARK_COOKIE` | `transfer-quark` | 空 | 夸克网盘网页 Cookie |
 | `QUARK_STAGE_FID` | `transfer-quark` | 空 | 中转目录 fid；留空时自动在根目录下建 `guyu-staging` |
-| `OPENLIST_URL` | `downloader-openlist` | 空 | OpenList 地址，如 `http://192.0.2.10:5244` |
-| `OPENLIST_TOKEN` | `downloader-openlist` | 空 | OpenList 的 API 令牌（网页「设置 → 其它」里）；未开启认证的实例留空即可 |
+| `OPENLIST_URL` | `downloader-openlist`、`publisher-openlist` | 空 | OpenList 地址，如 `http://192.0.2.10:5244` |
+| `OPENLIST_TOKEN` | `downloader-openlist`、`publisher-openlist` | 空 | OpenList 的 API 令牌（网页「设置 → 其它」里）；未开启认证的实例留空即可 |
 | `OPENLIST_ROOT` | `downloader-openlist` | 空（示例 `/quark-tv`） | OpenList 里夸克网盘挂载点的路径（左侧挂载名）。转存的文件在夸克网盘根下的 `guyu-staging` 里，宿主用它拼「挂载点 + 云内路径」去列目录和下载 |
 | `TMDB_API_KEY` | `metadata-tmdb` | 空 | TMDb 的 v3 API Key 或 v4 读取令牌；补全缺集（不带集号的 tv/anime 任务）必需 |
 | `TMDB_BASE_URL` | `metadata-tmdb` | `https://api.themoviedb.org` | 可改成镜像或代理地址 |
@@ -38,15 +38,14 @@ updated: 2026.12.08
 | `GUYU_API_KEY` | 宿主 | `guyu` | `/api/v1/*` 与设置页的 Bearer Key，可在设置页修改 |
 | `GUYU_WEBHOOK_URL` | 宿主 | 空 | 事件推送的目标地址，可选；必须和 `GUYU_WEBHOOK_SECRET` 同时配置 |
 | `GUYU_WEBHOOK_SECRET` | 宿主 | 空 | Webhook 签名密钥，可选；必须和 `GUYU_WEBHOOK_URL` 同时配置 |
-| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | `decider-ai` | 空 | OpenAI 兼容接口，可选；不填则该插件只注册不启用 |
+| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | `decider-ai` | 空 | OpenAI 兼容接口，可选；不填则该扩展只注册不启用 |
 | `ANIME_TITLES` | 宿主 | 空 | 逗号分隔的片名，建任务时自动归为 `anime` |
 | `TELEGRAM_BOT_TOKEN` | `telegram-bot` | 空 | Telegram bot 凭据，向 @BotFather 申请；bot **必填** |
 | `TELEGRAM_ADMIN_ID` | `telegram-bot` | 空 | 数字用户 ID，bot 只响应该用户；bot **必填** |
 | `GUYU_URL` | `telegram-bot` | `http://127.0.0.1:5266` | 连接宿主的地址；`guyu-cli` 不用它，跨机器时用 `--url` |
 | `TELEGRAM_PROXY_URL` | `telegram-bot` | 空 | 只用于访问 `api.telegram.org` 的代理；访问宿主始终直连 |
 
-除 `MEDIA_ROOT` / `EXTENSIONS_DIR` / `STATE_DIR` / `STAGING_DIR` / `GUYU_LISTEN_ADDR` 这几个
-路径与端口（只走环境变量）外，其余键都可以在设置页填写，环境变量与设置页共用同一套键名。
+路径与端口通过环境变量或 `.env` 配置。Telegram 的变量由 bot 进程读取。共用同一服务的扩展各自管理配置和批准，例如搜索和校验各自使用 PanSou。
 
 ## HTTP 服务与事件推送
 
@@ -75,36 +74,39 @@ updated: 2026.12.08
 
 ## 设置页（`/settings`）
 
-宿主的浏览器配置界面，业务凭据不需要手写 `.env`：
+启动宿主后访问 `http://127.0.0.1:5266/settings`，用 API Key 登录。可在这里填写官方扩展的兼容配置。宿主设置存入 SQLite，环境变量覆盖的字段只读。修改 API Key 后用新 Key 登录。扩展的配置和批准可通过下面的 API 管理。
 
-1. 启动 server 后访问 `http://127.0.0.1:5266/settings`；
-2. 输 API Key 登录（未改过就是 `guyu`），之后靠会话 Cookie 保持登录；
-3. 按 搜索 / 转存 / 下载 / 元数据 / 补全 / 发布 / 通知 / 决策 / 其它 分组填写约 23 项配置。
+## 配置并批准扩展
 
-每个分组**独立保存**，填完一块就点那块自己的「保存」按钮；有默认值的键（API Key、补全上限、
-TMDb 地址与语言）直接预填在输入框里。搜索 / 转存 / 下载 / 元数据 / 通知 五个分组还有
-「测试连通性」按钮：由宿主代发一次轻量请求（登录 PanSou、列 OpenList 根目录、查 TMDb
-配置、查 Jellyfin 系统信息、查夸克账户信息），直接告诉你配置对不对。Jellyfin 测试还会
-自动从 `/Library/VirtualFolders` 算出媒体根（如 `/media/tv` 与 `/media/movies` → `/media`）
-回填到「Jellyfin 媒体根」输入框（只在输入框为空时填入）。
+1. 读取 `GET /api/v1/extensions/{extension_id}` 查看声明和 `config` 中的字段。每个扩展只收到自己声明的配置值。`GET /api/v1/extensions/{extension_id}/config` 读取该扩展保存的配置，GET 与 PUT 响应均省略 `secret` 原文。
+2. 用 `PUT /api/v1/extensions/{extension_id}/config` 写入配置。请求体为字段名到值的 JSON 对象，整体替换已保存的配置。配置更新时一并提供仍需保存的 secret，若直接回写读取响应，其中省略的 secret 会从逐扩展保存值移除。
+3. 重新读取扩展声明，确认当前可批准的能力及主机。`type: url` 的配置可为 `http.fetch` 提供主机，`hosts` 可声明固定主机。
+4. 用 `GET /api/v1/extensions/{extension_id}/grants` 读取批准。用 `PUT` 整体替换该扩展的批准，提交要保留的全部条目。省略的条目会撤销。`http.fetch` 的批准主机必须在当前声明范围内。暂存操作和 `kv.self` 各自声明和批准。
 
-- 保存写入 `state/guyu.db` 的 config 表，经 `PATCH /api/v1/config` 提交；**保存即生效**——API Key、补全上限、动画片名下一次读取即新值，扩展凭据重新注入 kv（修改 API Key 后要用新 Key 重新登录）。
-- 被真实环境变量覆盖的键在页面上只读（环境变量优先级最高），并显示原因。
-- 校验在保存时进行：越界的补全上限、不成对的 Webhook 等会被拒绝，不会留到下次启动才报错。
-- 接口形状见 [API 参考](/api/) 的 `/api/v1/config` 与 `/api/v1/config/test`，浏览器场景用会话 Cookie 代替 `Authorization` 头。
+以下用一台无需认证的示例 PanSou 实例演示。先确保 `GUYU_API_KEY` 是当前启动的宿主使用的 Key，再在另一个终端执行。
 
-## 插件能看到哪些变量
+```sh
+GUYU_URL=http://127.0.0.1:5266
+EXTENSION_URL="$GUYU_URL/api/v1/extensions/search-pansou"
 
-宿主只把插件 `manifest.yaml` 里 `env_keys` 声明过的变量注入进去，没声明的变量插件读不到。这不是约定，是运行时行为：`kv.get("config")` 拿到的就是这份声明过的 JSON。
+curl --fail-with-body -sS -X PUT "$EXTENSION_URL/config" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"PANSOU_BASE_URL":"https://pansou.example.test"}'
 
-```yaml
-# extensions/transfer-quark/manifest.yaml
-config:
-  env_keys: [QUARK_COOKIE, QUARK_STAGE_FID]
-  http_allowlist: [pan.quark.cn, drive.quark.cn, drive-h.quark.cn]
+curl --fail-with-body -sS "$EXTENSION_URL" \
+  -H "Authorization: Bearer $GUYU_API_KEY"
+
+curl --fail-with-body -sS "$EXTENSION_URL/grants" \
+  -H "Authorization: Bearer $GUYU_API_KEY"
+
+curl --fail-with-body -sS -X PUT "$EXTENSION_URL/grants" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"http.fetch":{"granted":true,"hosts":["pansou.example.test"]}}'
 ```
 
-`http_allowlist` 同理：插件里的 HTTP 请求只允许打到白名单域名，`env_keys` 里出现的 URL 其域名由宿主自动放行。
+新安装的扩展初始没有批准。保存 URL 或更改其主机后，使用前须显式批准对应主机。对 `validator-pansou` 等其他扩展重复配置和批准时，按各自的声明检查并保留仍需使用的主机。
 
 ## 凭据从哪来
 

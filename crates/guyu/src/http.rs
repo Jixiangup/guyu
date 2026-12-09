@@ -191,6 +191,23 @@ pub fn router(app: AppState) -> Router {
             "/config",
             get(settings::get_config).patch(settings::patch_config),
         )
+        .route(
+            "/profile",
+            get(settings::get_profile).put(settings::put_profile),
+        )
+        .route(
+            "/extensions/{extension_id}/config",
+            get(settings::get_extension_config).put(settings::put_extension_config),
+        )
+        .route("/extensions/{extension_id}", get(settings::get_extension))
+        .route(
+            "/extensions/{extension_id}/actions/{action_id}",
+            post(settings::run_extension_action),
+        )
+        .route(
+            "/extensions/{extension_id}/grants",
+            get(settings::get_extension_grants).put(settings::put_extension_grants),
+        )
         .route("/config/test", post(settings::test_config))
         .route("/events", get(stream::events_ws))
         .route("/events/stream", get(stream::events_sse))

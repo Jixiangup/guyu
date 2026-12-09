@@ -70,44 +70,32 @@ impl ExtensionKind {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ExtensionConfig {
-    /// 允许注入扩展的环境变量名（未声明的 env 对扩展不可见）
-    #[serde(default)]
-    pub env_keys: Vec<String>,
-    /// http.fetch 域名白名单
-    #[serde(default)]
-    pub http_allowlist: Vec<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 安装包的调度声明，以及宿主调用现有 ABI 适配器所用的种类。
+#[derive(Debug, Clone)]
 pub struct ExtensionManifest {
-    pub name: String,
+    pub declaration: crate::ExtensionDeclaration,
     pub kind: ExtensionKind,
-    /// 如 guyu:abi@0.1.0；宿主加载时校验语义版本
-    pub abi: String,
-    /// 该 kind 下的默认扩展（未显式指定时使用）
-    #[serde(default)]
     pub default: bool,
-    #[serde(default)]
-    pub config: ExtensionConfig,
 }
 
 impl ExtensionManifest {
-    pub const ABI_REQUIRED: &'static str = "guyu:abi@0.1.0";
-
-    pub fn check_abi(&self) -> Result<(), String> {
-        if self.abi == Self::ABI_REQUIRED {
-            Ok(())
-        } else {
-            Err(format!(
-                "扩展 {} 声明 ABI {} 与宿主要求的 {} 不兼容",
-                self.name,
-                self.abi,
-                Self::ABI_REQUIRED
-            ))
-        }
+    /// 解析安装包的 manifest，并校验调度声明与 ABI 版本。
+    pub fn parse(yaml: &str) -> anyhow::Result<Self> {
+        let mut fields: serde_yaml::Mapping = serde_yaml::from_str(yaml)?;
+        let kind = fields
+            .remove("kind")
+            .ok_or_else(|| anyhow::anyhow!("manifest 缺少 kind"))?;
+        let default = fields
+            .remove("default")
+            .map(serde_yaml::from_value::<bool>)
+            .transpose()?
+            .unwrap_or(false);
+        let declaration: crate::ExtensionDeclaration = serde_yaml::from_value(fields.into())?;
+        declaration.check()?;
+        Ok(Self {
+            declaration,
+            kind: serde_yaml::from_value(kind)?,
+            default,
+        })
     }
 }

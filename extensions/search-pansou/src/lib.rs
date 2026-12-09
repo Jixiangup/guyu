@@ -11,7 +11,9 @@
 //!
 //! 本扩展为同步纯逻辑：网络一律走宿主注入的 `http.fetch`，环境配置经 `kv` 读取。
 
-wit_bindgen::generate!({ path: "../../wit", world: "search-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use guyu::abi::{http, kv, log};
 use serde_json::{Map, Value, json};
@@ -294,46 +296,69 @@ pub fn entry_candidate(
     })
 }
 
+fn connection() -> Result<(String, Option<String>), String> {
+    let base = env_get("PANSOU_BASE_URL").ok_or_else(|| "未配置 PANSOU_BASE_URL".to_string())?;
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err("PANSOU_BASE_URL 必须是 http(s) 地址".to_string());
+    }
+    let user = env_get("PANSOU_USER");
+    let password = env_get("PANSOU_PASSWORD");
+    // 认证可留空：用户名或密码缺失时跳过登录（与 legacy PANSOU_TOKEN 选填一致）
+    let token = match (user, password) {
+        (Some(user), Some(password)) => Some(pansou_login(&base, &user, &password)?),
+        _ => None,
+    };
+    Ok((base, token))
+}
+
+fn perform_search(query: SearchQuery) -> Result<Vec<Candidate>, String> {
+    let (base, token) = connection()?;
+    let title = query.title.trim();
+    if title.is_empty() {
+        return Err("搜索标题为空".to_string());
+    }
+    log::info(&format!("PanSou 搜索:{title}"));
+    let result = pansou_search(&base, token.as_deref(), title)?;
+    let mut candidates = Vec::new();
+    let mut idx = 0u32;
+    for (disk_type, entry) in entries_of(&result) {
+        if candidates.len() >= 30 {
+            break;
+        }
+        // 目前只有 transfer-quark 一个转存扩展，其它网盘的候选选中后必然转存失败，
+        // 所以在这里丢掉，也免得它们占满 30 条上限。
+        if disk_type != "quark" {
+            continue;
+        }
+        if let Some(c) = entry_candidate(&mut idx, &disk_type, &entry, title) {
+            candidates.push(c);
+        }
+    }
+    log::info(&format!(
+        "PanSou 搜索 {title} 得到 {} 个候选",
+        candidates.len()
+    ));
+    Ok(candidates)
+}
+
 impl Guest for Component {
-    fn perform_search(q: SearchQuery) -> Result<Vec<Candidate>, String> {
-        let base =
-            env_get("PANSOU_BASE_URL").ok_or_else(|| "未配置 PANSOU_BASE_URL".to_string())?;
-        if !base.starts_with("http://") && !base.starts_with("https://") {
-            return Err("PANSOU_BASE_URL 必须是 http(s) 地址".to_string());
-        }
-        let user = env_get("PANSOU_USER");
-        let password = env_get("PANSOU_PASSWORD");
-        // 认证可留空：用户名或密码缺失时跳过登录（与 legacy PANSOU_TOKEN 选填一致）
-        let token = match (user, password) {
-            (Some(user), Some(password)) => Some(pansou_login(&base, &user, &password)?),
-            _ => None,
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Query(query) = input else {
+            return Ok(StepResult::Failed("search-pansou 只接受 query".into()));
         };
-        let title = q.title.trim();
-        if title.is_empty() {
-            return Err("搜索标题为空".to_string());
+        match perform_search(query) {
+            Ok(items) => Ok(StepResult::Done(StepOutput::Candidates(items))),
+            Err(message) => Ok(StepResult::Failed(message)),
         }
-        log::info(&format!("PanSou 搜索:{title}"));
-        let result = pansou_search(&base, token.as_deref(), title)?;
-        let mut candidates = Vec::new();
-        let mut idx = 0u32;
-        for (disk_type, entry) in entries_of(&result) {
-            if candidates.len() >= 30 {
-                break;
-            }
-            // 目前只有 transfer-quark 一个转存扩展，其它网盘的候选选中后必然转存失败，
-            // 所以在这里丢掉，也免得它们占满 30 条上限。
-            if disk_type != "quark" {
-                continue;
-            }
-            if let Some(c) = entry_candidate(&mut idx, &disk_type, &entry, title) {
-                candidates.push(c);
-            }
+    }
+
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        if name != "test-connection" {
+            return Err(format!("search-pansou 没有动作 {name}"));
         }
-        log::info(&format!(
-            "PanSou 搜索 {title} 得到 {} 个候选",
-            candidates.len()
-        ));
-        Ok(candidates)
+        let (base, token) = connection()?;
+        pansou_search(&base, token.as_deref(), "guyu")?;
+        Ok("PanSou 连接成功".to_string())
     }
 }
 

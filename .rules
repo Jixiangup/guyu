@@ -42,17 +42,17 @@
   推荐：
 
   ```rust
-  use guyu_core::{PluginManifest, TaskStage};
-  use guyu_host::{Config, plugin::PluginRegistry};
+  use guyu_core::{ExtensionManifest, TaskStage};
+  use guyu_host::{Config, extension::ExtensionRegistry};
   ```
 
   避免：
 
   ```rust
-  use guyu_core::PluginManifest;
+  use guyu_core::ExtensionManifest;
   use guyu_core::TaskStage;
   use guyu_host::Config;
-  use guyu_host::plugin::PluginRegistry;
+  use guyu_host::extension::ExtensionRegistry;
   ```
 - 谨慎使用完整限定路径。函数签名中应优先使用已导入的类型，避免冗长的完整限定名称。
 
@@ -71,6 +71,12 @@
 - 因业务变更而失去意义或不再适用的测试用例，应及时删除。
 - 对于预期行为仍然有效、原本应成功却因改动失败的测试用例，应排查并修正实现或测试中的问题，使其重新通过；不得通过删除、忽略测试或削弱断言来掩盖问题。
 - 每个 crate 的根目录都必须包含独立的 `README.md`。
+
+## 类型建模
+
+- 取值集合由代码定义且封闭的字段一律用 enum（wire 名由 `#[serde(rename_all = "snake_case")]` 决定），不用 `String` 或 `&'static str`；外部输入、标识符、透传 JSON 载荷才用 `String`。判据是：新增一个取值必须改本仓库代码，它就是枚举。
+- 一个概念一个类型：同一概念不允许 enum 与 `String` 并存，派生状态只保留一个计算入口；入站解析失败要带原值报错，不用 `unwrap_or(默认值)` 兜底。
+- 判定表、边界、例外与自检见 [`.agents/rules/type-modeling.md`](.agents/rules/type-modeling.md)。该文件是类型建模约定的唯一来源，技能、文档和代码注释只引用它，不复制条款。
 
 ## 日志
 
@@ -96,7 +102,7 @@
 - 示例必须能编译：代码块标 `rust`，不用 `ignore` 掩盖编译失败，`cargo test --doc -p <crate>` 能跑过；确实无法运行时要写明原因。
 - 跨 crate 引用用 intra-doc link（如 `guyu_core::Task`），外部规范用完整 HTTPS 链接，不写相对路径。
 - wit-bindgen 生成的 `bindings.rs` 不是公开契约：生成的类型标 `#[doc(hidden)]`，或在 `//!` 里注明“不要直接依赖生成代码”。
-- WIT 是宿主与插件的 ABI：`wit/*.wit`、`crates/wasm-abi`、`crates/core` 的文档要同步写清 `abi` 版本、破坏性变化和迁移方式；能靠 `doctor` 验证的，写清怎么验证。
+- WIT 是宿主与扩展的 ABI：`wit/*.wit`、`crates/wasm-abi`、`crates/core` 的文档要同步写清 `abi` 版本、破坏性变化和迁移方式；能靠 `doctor` 验证的，写清怎么验证。
 - 新增库 crate 在 crate 根开启 `#![deny(missing_docs)]`；已有 crate 补齐文档后再开，不在无关提交里顺手加。
 - 有 feature 的 crate 在 `Cargo.toml` 写 `[package.metadata.docs.rs] all-features = true`，否则 docs.rs 只有默认特性的文档。
 - 提交前跑 `cargo doc --workspace --no-deps`，坏链接和缺失条目在这里暴露；发布前跑 `cargo package --list` 与 `cargo publish --dry-run`，确认打包内容不含 `.env`、`target/`、`extensions/**/*.wasm`。
@@ -104,8 +110,8 @@
 
 ### 用户文档（Astro + Tailwind CSS + Bun）
 
-- 读者是“克隆仓库、想跑起来或想加插件的人”。技术栈固定为 Astro 静态站 + Tailwind CSS + Bun（`bun install`、`bun run dev`、`bun run check`、`bun run build`），站点放 `website/`，与 `crates/`、`extensions/` 同级；不引入第二套文档框架，同一篇内容只写一处。
-- 按任务组织，不按代码结构：快速开始（装工具链 → 构建插件 → `doctor` → 跑一次点播）、配置参考（逐个 `.env` 变量：作用、默认值、必填与否、去哪拿）、部署（xuwe-250 三件套与 HTTP 接入）、插件开发（WIT + `manifest.yaml` + 最小插件）、运维排障、FAQ。
+- 读者是“克隆仓库、想跑起来或想加扩展的人”。技术栈固定为 Astro 静态站 + Tailwind CSS + Bun（`bun install`、`bun run dev`、`bun run check`、`bun run build`），站点放 `website/`，与 `crates/`、`extensions/` 同级；不引入第二套文档框架，同一篇内容只写一处。
+- 按任务组织，不按代码结构：快速开始（装工具链 → 构建扩展 → `doctor` → 跑一次点播）、配置参考（逐个 `.env` 变量：作用、默认值、必填与否、去哪拿）、部署（xuwe-250 三件套与 HTTP 接入）、扩展开发（WIT + `manifest.yaml` + 最小扩展）、运维排障、FAQ。
 - 命令要能照着敲：写清工作目录和前置条件（在仓库根执行、`rustup target add wasm32-unknown-unknown`、`cargo install wasm-tools`），不写“视情况调整”；命令、路径、配置键改了，`README.md` 与站点在同一次提交里一起改。
 - 示例用虚构数据：公网 IP 用 `203.0.113.x`、IPv6 用 `2001:db8::/32`，不出现真实凭据、Cookie、Token、内网地址和设备序列号；引用终端输出先脱敏。
 - 版本敏感内容标注适用版本（`abi`、`wasmtime`、`wasm-tools`），升级后回查。

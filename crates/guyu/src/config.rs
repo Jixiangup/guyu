@@ -9,7 +9,7 @@
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use guyu_core::{ExtensionManifest, MediaKind};
+use guyu_core::MediaKind;
 
 /// 一次补全任务最多处理的缺集数的默认值。
 pub const DEFAULT_COMPLETE_LIMIT: usize = 10;
@@ -78,8 +78,9 @@ pub struct Config {
     /// 默认 [`DEFAULT_COMPLETE_LIMIT`]；可选；取值 1 到 [`MAX_COMPLETE_LIMIT`]。每一集约 1 到 2 GB，
     /// 缺得多就多跑几次任务，而不是一次全拉。
     pub complete_limit: usize,
-    /// 全部有效环境变量（按 manifest env_keys 注入扩展），已按优先级合并设置页保存值。
+    /// 当前生效的环境变量与设置页兼容配置。
     pub envs: HashMap<String, String>,
+    base_envs: HashMap<String, String>,
     /// 加载 `.env` 之前就存在的环境变量：优先级最高，合并时不被设置页保存值覆盖。
     env_overrides: HashMap<String, String>,
 }
@@ -156,6 +157,7 @@ impl Config {
             webhook_url: opt("GUYU_WEBHOOK_URL"),
             webhook_secret: opt("GUYU_WEBHOOK_SECRET"),
             complete_limit,
+            base_envs: envs.clone(),
             envs,
             env_overrides: HashMap::new(),
         })
@@ -171,18 +173,22 @@ impl Config {
     ///
     /// 合并后的配置无法通过校验时返回错误（错误信息指向对应的环境变量名）。
     pub fn apply_stored(&mut self, stored: &HashMap<String, String>) -> Result<()> {
-        let mut merged = self.envs.clone();
+        let mut merged = self.base_envs.clone();
         for key in SETTABLE_KEYS {
-            let Some(value) = stored.get(*key) else {
-                continue;
-            };
-            if value.is_empty() {
-                merged.remove(*key);
-            } else if !self.env_overrides.contains_key(*key) {
-                merged.insert((*key).to_string(), value.clone());
+            if let Some(value) = stored.get(*key)
+                && !self.env_overrides.contains_key(*key)
+            {
+                if value.is_empty() {
+                    merged.remove(*key);
+                } else {
+                    merged.insert((*key).to_string(), value.clone());
+                }
             }
         }
-        *self = Self::from_envs(merged)?;
+        let mut next = Self::from_envs(merged)?;
+        next.base_envs = self.base_envs.clone();
+        next.env_overrides = self.env_overrides.clone();
+        *self = next;
         Ok(())
     }
 
@@ -243,16 +249,5 @@ impl Config {
         } else {
             MediaKind::Tv
         }
-    }
-
-    /// manifest 声明的 env_keys 注入的配置 JSON（扩展 init/config 用）
-    pub fn extension_config(&self, manifest: &ExtensionManifest) -> String {
-        let map: HashMap<&str, &str> = manifest
-            .config
-            .env_keys
-            .iter()
-            .filter_map(|k| self.envs.get(k).map(|v| (k.as_str(), v.as_str())))
-            .collect();
-        serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
     }
 }

@@ -1,8 +1,21 @@
 name: search-pansou
+label: PanSou 搜索
 kind: search
 abi: guyu:abi@0.1.0
-default: true
+input: query
+output: candidates
+capabilities:
+  - id: http.fetch
+actions:
+  - id: test-connection
+    label: 测试连接
 config:
-  description: "PanSou 网盘搜索源"
-  env_keys: [PANSOU_BASE_URL, PANSOU_USER, PANSOU_PASSWORD]
-  http_allowlist: []
+  - key: PANSOU_BASE_URL
+    label: PanSou 地址
+    type: url
+  - key: PANSOU_USER
+    label: PanSou 用户名
+    type: string
+  - key: PANSOU_PASSWORD
+    label: PanSou 密码
+    type: secret

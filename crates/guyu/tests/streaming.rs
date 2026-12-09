@@ -5,7 +5,7 @@ mod support;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use guyu_core::TaskStage;
+use guyu_core::ScheduleStatus;
 use serde_json::{Value, json};
 use support::{Harness, TOKEN, harness, seed_deciding, seed_task};
 use tokio::net::TcpListener;
@@ -66,13 +66,14 @@ fn api(addr: &str, path: &str) -> String {
 #[tokio::test]
 async fn websocket_sends_snapshot_then_increments() {
     let h = harness();
-    let existing = seed_task(&h, "已有任务", TaskStage::Searching);
+    let existing = seed_task(&h, "已有任务", ScheduleStatus::Running);
     let addr = serve(&h).await;
     let mut socket = connect(&addr, "").await;
 
     let snapshot = next_event(&mut socket).await;
     assert_eq!(snapshot["task_id"], existing.as_str());
-    assert_eq!(snapshot["stage"], "searching");
+    assert_eq!(snapshot["status"], "running");
+    assert!(snapshot.get("stage").is_none());
     assert!(snapshot["at"].as_i64().unwrap_or(0) > 0);
 
     let client = reqwest::Client::new();
@@ -90,7 +91,7 @@ async fn websocket_sends_snapshot_then_increments() {
 
     let queued = next_event(&mut socket).await;
     assert_eq!(queued["task_id"], new_id.as_str());
-    assert_eq!(queued["stage"], "queued");
+    assert_eq!(queued["status"], "queued");
 
     client
         .post(api(&addr, &format!("/api/v1/tasks/{new_id}/cancel")))
@@ -100,14 +101,14 @@ async fn websocket_sends_snapshot_then_increments() {
         .expect("取消请求");
     let cancelled = next_event(&mut socket).await;
     assert_eq!(cancelled["task_id"], new_id.as_str());
-    assert_eq!(cancelled["stage"], "cancelled");
+    assert_eq!(cancelled["status"], "cancelled");
     assert!(cancelled.get("candidates").is_none());
 }
 
 #[tokio::test]
-async fn websocket_filters_by_task_id_and_stage() {
+async fn websocket_filters_by_task_id_and_status() {
     let h = harness();
-    let first = seed_task(&h, "一", TaskStage::Queued);
+    let first = seed_task(&h, "一", ScheduleStatus::Queued);
     let second = seed_deciding(&h, "二", &["a", "b"]);
     let addr = serve(&h).await;
 
@@ -119,15 +120,15 @@ async fn websocket_filters_by_task_id_and_stage() {
         "别的任务的快照不应推送"
     );
 
-    let mut by_stage = connect(&addr, "?stage=deciding").await;
-    let deciding = next_event(&mut by_stage).await;
-    assert_eq!(deciding["task_id"], second.as_str());
+    let mut by_status = connect(&addr, "?status=parked").await;
+    let parked = next_event(&mut by_status).await;
+    assert_eq!(parked["task_id"], second.as_str());
     assert_eq!(
-        deciding["candidates"].as_array().map(Vec::len),
+        parked["candidates"].as_array().map(Vec::len),
         Some(2),
-        "deciding 事件携带候选"
+        "等待选择的事件携带候选"
     );
-    assert!(no_event_within(&mut by_stage, Duration::from_millis(200)).await);
+    assert!(no_event_within(&mut by_status, Duration::from_millis(200)).await);
 }
 
 #[tokio::test]
@@ -179,8 +180,8 @@ async fn websocket_answers_ping_frames_and_text_ping() {
 #[tokio::test]
 async fn sse_streams_snapshot_with_sequence_ids() {
     let h = harness();
-    let first = seed_task(&h, "一", TaskStage::Queued);
-    let second = seed_task(&h, "二", TaskStage::Done);
+    let first = seed_task(&h, "一", ScheduleStatus::Queued);
+    let second = seed_task(&h, "二", ScheduleStatus::Done);
     let addr = serve(&h).await;
 
     let mut response = reqwest::Client::new()
@@ -232,8 +233,8 @@ async fn sse_streams_snapshot_with_sequence_ids() {
 #[tokio::test]
 async fn sse_requires_auth_and_supports_filters() {
     let h = harness();
-    let wanted = seed_task(&h, "要的", TaskStage::Done);
-    seed_task(&h, "不要的", TaskStage::Queued);
+    let wanted = seed_task(&h, "要的", ScheduleStatus::Done);
+    seed_task(&h, "不要的", ScheduleStatus::Queued);
     let addr = serve(&h).await;
     let client = reqwest::Client::new();
 
@@ -245,7 +246,7 @@ async fn sse_requires_auth_and_supports_filters() {
     assert_eq!(denied.status(), 401);
 
     let mut response = client
-        .get(api(&addr, "/api/v1/events/stream?stage=done"))
+        .get(api(&addr, "/api/v1/events/stream?status=done"))
         .bearer_auth(TOKEN)
         .send()
         .await

@@ -9,14 +9,14 @@ use anyhow::{Context, Result};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tracing::{debug, info, warn};
 
-use guyu_core::TaskStage;
+use guyu_core::ScheduleStatus;
 
 use crate::{
     config::{Config, DEFAULT_API_KEY},
     engine::Engine,
     events::{BusOptions, EventBus},
     http::{AppState, router},
-    state::TaskError,
+    state::{TaskError, now_ms},
     webhook::{WebhookOptions, WebhookTarget, spawn_dispatcher},
 };
 
@@ -53,7 +53,6 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
         Arc::new(move |event| bus.publish(event))
     });
 
-    spawn_worker(engine.clone());
     spawn_dispatcher(
         &bus,
         engine.state.clone(),
@@ -70,6 +69,7 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
             )
         })?;
     info!("HTTP 服务监听 http://{}", config.listen_addr);
+    spawn_worker(engine.clone())?;
 
     let app = router(AppState::new(engine, bus.clone(), global_webhook));
     axum::serve(listener, app)
@@ -113,30 +113,52 @@ async fn wait_for_ctrl_c() {
     }
 }
 
-/// 启动任务 worker：`EngineHandle::wake` 送来的任务 id 在这里串行执行。
-/// 扩展调用是阻塞的 WASM 调用，所以放进 `spawn_blocking`。
-pub fn spawn_worker(engine: Arc<Engine>) -> JoinHandle<()> {
+/// 启动串行任务 worker，先恢复状态库中未结束的任务，再处理新的唤醒。
+///
+/// # Errors
+/// 状态库无法读取时返回错误，此时 worker 尚未启动。
+pub fn spawn_worker(engine: Arc<Engine>) -> Result<JoinHandle<()>> {
+    let unfinished = engine
+        .state
+        .unfinished_tasks()
+        .context("无法读取待恢复任务")?;
     let (sender, mut receiver) = mpsc::unbounded_channel::<String>();
     engine.handle.set_wake(Arc::new(move |id| {
         if sender.send(id.to_string()).is_err() {
-            warn!("worker 已退出，任务 {id} 不会被执行");
+            warn!(task_id = %id, "worker 已退出，任务等待服务重启后恢复");
         }
     }));
+    let mut recovered = Vec::new();
+    for (id, schedule) in unfinished {
+        if schedule == ScheduleStatus::Parked {
+            schedule_decision_fallback(&engine, &id);
+        } else {
+            recovered.push(id);
+        }
+    }
 
-    tokio::spawn(async move {
-        while let Some(id) = receiver.recv().await {
+    Ok(tokio::spawn(async move {
+        let mut recovered = recovered.into_iter();
+        loop {
+            let id = match recovered.next() {
+                Some(id) => id,
+                None => match receiver.recv().await {
+                    Some(id) => id,
+                    None => break,
+                },
+            };
             let run = {
                 let engine = engine.clone();
                 let id = id.clone();
                 tokio::task::spawn_blocking(move || run_and_report(&engine, &id)).await
             };
             if let Err(error) = run {
-                warn!("任务 {id} 的执行线程异常退出：{error}");
+                warn!(task_id = %id, %error, "执行线程异常退出");
                 continue;
             }
             schedule_decision_fallback(&engine, &id);
         }
-    })
+    }))
 }
 
 /// 执行任务；出错时把任务落成 failed，但已被用户取消或删除的任务不再覆盖状态。
@@ -155,7 +177,7 @@ fn run_and_report(engine: &Engine, id: &str) {
     warn!("任务 {id} 执行失败:{error:#}");
     // 管线内部已经 mark_failed 过的任务不要再发一遍终态事件。
     match engine.state.get_task(id) {
-        Ok(Some(record)) if record.stage.is_terminal() => {}
+        Ok(Some(record)) if record.schedule.is_terminal() => {}
         _ => {
             if let Err(mark_error) = engine.mark_failed(id, &short_error(&error)) {
                 debug!("任务 {id} 无法标记为失败:{mark_error:#}");
@@ -177,7 +199,7 @@ fn short_error(error: &anyhow::Error) -> String {
     }
 }
 
-/// 任务停在 deciding 且还没有人选时，按 `decision_timeout` 安排兜底。
+/// 任务停在等待选择且还没有人选时，按 `decision_timeout` 安排兜底。
 /// 到期时若 HTTP 确认或取消已经发生，`decide_fallback` 会让位。
 fn schedule_decision_fallback(engine: &Arc<Engine>, id: &str) {
     let record = match engine.state.get_task(id) {
@@ -188,11 +210,13 @@ fn schedule_decision_fallback(engine: &Arc<Engine>, id: &str) {
             return;
         }
     };
-    if record.stage != TaskStage::Deciding || record.chosen.is_some() {
+    if record.schedule != ScheduleStatus::Parked || record.chosen.is_some() {
         return;
     }
 
-    let timeout = Duration::from_secs(engine.decision_timeout(&record));
+    let elapsed = now_ms().saturating_sub(record.updated_at).max(0) as u64;
+    let timeout = Duration::from_secs(engine.decision_timeout(&record))
+        .saturating_sub(Duration::from_millis(elapsed));
     let engine = engine.clone();
     let id = id.to_string();
     tokio::spawn(async move {

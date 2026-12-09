@@ -5,7 +5,7 @@ const groups = await getDocGroups();
 const entries = groups.flatMap((group) => group.entries);
 
 // 首页要的是「先读哪几篇」，不是把侧边栏再抄一遍。
-const featured = ['introduction', 'quickstart', 'plugins', 'deployment'];
+const featured = ['introduction', 'quickstart', 'extensions', 'deployment'];
 const startHere = featured
   .map((id) => entries.find((entry) => entry.id === id))
   .filter((entry) => entry !== undefined);
@@ -13,7 +13,7 @@ const startHere = featured
 
 <section class="max-w-[46rem]">
   <p class="font-mono text-xs text-offgray-500">
-    Rust 全自动点播引擎 · 媒体流水线 + wasm 插件 ABI
+    Rust 全自动点播引擎 · 媒体流水线 + wasm 扩展 ABI
   </p>
   <h1
     class="mt-4 font-serif text-4xl leading-tight text-balance text-offgray-950 sm:text-5xl dark:text-offgray-50"
@@ -22,7 +22,7 @@ const startHere = featured
   </h1>
   <p class="mt-5 text-pretty leading-relaxed text-offgray-700 dark:text-offgray-400">
     给一个剧名，自动走完搜索、校验、决策、转存、下载、整理到 Jellyfin 入库。宿主只做编排，业务能力全部是
-    WASM 插件。这里写它怎么搭起来、插件 ABI 怎么定义、部署要注意什么。
+    WASM 扩展。这里写它怎么搭起来、扩展 ABI 怎么定义、部署要注意什么。
   </p>
   <div class="mt-8 flex flex-wrap gap-2">
     <a

@@ -12,7 +12,9 @@
 //! - prefer=default（或未指定）：按候选列表顺序选第一条；
 //! - 无候选返回 RejectAll("没有候选")，否则返回 Pick(第一条候选的 id)。
 
-wit_bindgen::generate!({ path: "../../wit", world: "decider-extension" });
+wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+
+use guyu::abi::types::*;
 
 use guyu::abi::log;
 use guyu::abi::types::Candidate;
@@ -82,39 +84,59 @@ pub fn is_4k(c: &Candidate) -> bool {
     c.files.is_empty() && hit(&c.title)
 }
 
+fn decide(candidates: &[Candidate], raw_params: &str) -> Result<String, String> {
+    if candidates.is_empty() {
+        return Err("没有候选".to_string());
+    }
+    let params: Params = serde_json::from_str(raw_params).unwrap_or_default();
+
+    // 1. owner_allowlist：优先分享者在白名单的候选（无命中则保持全部原顺序）
+    let mut pool: Vec<&Candidate> = candidates.iter().collect();
+    if !params.owner_allowlist.is_empty() {
+        let matched: Vec<&Candidate> = pool
+            .iter()
+            .copied()
+            .filter(|c| owner_in(c, &params.owner_allowlist))
+            .collect();
+        if !matched.is_empty() {
+            pool = matched;
+        }
+    }
+
+    // 2. prefer 偏好：命中子集非空则在其内按原顺序取第一条，否则回退整个池
+    let preferred: Vec<&Candidate> = match params.prefer.as_deref() {
+        Some("full-season") => pool.iter().copied().filter(|c| is_full(c)).collect(),
+        Some("4k") => pool.iter().copied().filter(|c| is_4k(c)).collect(),
+        _ => Vec::new(), // default：按候选列表顺序（validator 已排序）选第一条
+    };
+    if !preferred.is_empty() {
+        pool = preferred;
+    }
+
+    let chosen = pool.first().ok_or_else(|| "没有候选".to_string())?;
+    log::info(&format!("自动选择候选 {}:{}", chosen.id, chosen.title));
+    Ok(chosen.id.clone())
+}
+
 impl Guest for Component {
-    fn decide(ctx: DecisionContext) -> Result<Decision, String> {
-        if ctx.candidates.is_empty() {
-            return Ok(Decision::RejectAll("没有候选".to_string()));
-        }
-        let params: Params = serde_json::from_str(&ctx.params).unwrap_or_default();
-
-        // 1. owner_allowlist：优先分享者在白名单的候选（无命中则保持全部原顺序）
-        let mut pool: Vec<&Candidate> = ctx.candidates.iter().collect();
-        if !params.owner_allowlist.is_empty() {
-            let matched: Vec<&Candidate> = pool
-                .iter()
-                .copied()
-                .filter(|c| owner_in(c, &params.owner_allowlist))
-                .collect();
-            if !matched.is_empty() {
-                pool = matched;
-            }
-        }
-
-        // 2. prefer 偏好：命中子集非空则在其内按原顺序取第一条，否则回退整个池
-        let preferred: Vec<&Candidate> = match params.prefer.as_deref() {
-            Some("full-season") => pool.iter().copied().filter(|c| is_full(c)).collect(),
-            Some("4k") => pool.iter().copied().filter(|c| is_4k(c)).collect(),
-            _ => Vec::new(), // default：按候选列表顺序（validator 已排序）选第一条
+    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+        let StepInput::Candidates(batch) = input else {
+            return Ok(StepResult::Failed("decider-auto 只接受 candidates".into()));
         };
-        if !preferred.is_empty() {
-            pool = preferred;
+        let candidates = batch.items.clone();
+        match decide(&batch.items, &batch.query.params) {
+            Ok(id) => {
+                let Some(candidate) = candidates.into_iter().find(|item| item.id == id) else {
+                    return Ok(StepResult::Failed(format!("选中的候选 {id} 不存在")));
+                };
+                Ok(StepResult::Done(StepOutput::Choice(candidate)))
+            }
+            Err(message) => Ok(StepResult::Failed(message)),
         }
+    }
 
-        let chosen = pool.first().ok_or_else(|| "没有候选".to_string())?;
-        log::info(&format!("自动选择候选 {}:{}", chosen.id, chosen.title));
-        Ok(Decision::Pick(chosen.id.clone()))
+    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+        Err(format!("decider-auto 没有动作 {name}"))
     }
 }
 

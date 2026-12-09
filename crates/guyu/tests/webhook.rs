@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use guyu_core::{TaskEvent, TaskStage};
+use guyu_core::{RunStatus, ScheduleStatus, TaskEvent};
 use guyu_host::webhook::{WebhookOptions, WebhookTarget, sign, spawn_dispatcher};
 use support::{harness_with, seed_task};
 use tokio::net::TcpListener;
@@ -72,8 +72,10 @@ fn fast_options() -> WebhookOptions {
     }
 }
 
-fn event(stage: TaskStage, progress: u8) -> TaskEvent {
-    TaskEvent::new("42", stage, progress, 1_796_630_700_000)
+fn event(status: guyu_core::RunStatus, step: Option<&str>, progress: u8) -> TaskEvent {
+    let mut event = TaskEvent::new("42", status, progress, 1_796_630_700_000);
+    event.step = step.map(str::to_string);
+    event
 }
 
 #[test]
@@ -101,26 +103,35 @@ async fn pushes_stage_changes_and_terminal_but_not_progress() {
     )
     .expect("启动分发器");
 
-    h.bus.publish(event(TaskStage::Searching, 0));
-    h.bus.publish(event(TaskStage::Searching, 10));
-    h.bus.publish(event(TaskStage::Searching, 20));
-    h.bus.publish(event(TaskStage::Validating, 20));
-    h.bus.publish(event(TaskStage::Validating, 25));
-    h.bus.publish(event(TaskStage::Done, 100));
+    h.bus
+        .publish(event(RunStatus::Running, Some("search-pansou"), 0));
+    h.bus
+        .publish(event(RunStatus::Running, Some("search-pansou"), 10));
+    h.bus
+        .publish(event(RunStatus::Running, Some("search-pansou"), 20));
+    h.bus
+        .publish(event(RunStatus::Running, Some("validator-pansou"), 20));
+    h.bus
+        .publish(event(RunStatus::Running, Some("validator-pansou"), 25));
+    h.bus.publish(event(RunStatus::Done, None, 100));
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let requests = received.requests.lock().expect("锁").clone();
-    let stages: Vec<String> = requests
+    let steps: Vec<String> = requests
         .iter()
         .map(|(_, body)| {
-            serde_json::from_slice::<TaskEvent>(body)
-                .expect("事件 JSON")
-                .stage
-                .as_str()
-                .to_string()
+            let event: TaskEvent = serde_json::from_slice(body).expect("事件 JSON");
+            event
+                .step
+                .clone()
+                .unwrap_or_else(|| event.status.as_str().to_string())
         })
         .collect();
-    assert_eq!(stages, ["searching", "validating", "done"], "进度事件不推");
+    assert_eq!(
+        steps,
+        ["search-pansou", "validator-pansou", "done"],
+        "进度事件不推"
+    );
 
     let (headers, body) = &requests[0];
     assert_eq!(headers["content-type"], "application/json");
@@ -146,7 +157,7 @@ async fn retries_with_backoff_then_succeeds() {
     )
     .expect("启动分发器");
 
-    h.bus.publish(event(TaskStage::Failed, 100));
+    h.bus.publish(event(RunStatus::Failed, None, 100));
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     assert_eq!(
@@ -171,7 +182,7 @@ async fn gives_up_after_three_retries_without_affecting_others() {
     )
     .expect("启动分发器");
 
-    h.bus.publish(event(TaskStage::Done, 100));
+    h.bus.publish(event(RunStatus::Done, None, 100));
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     assert_eq!(
@@ -193,9 +204,9 @@ async fn registered_webhooks_receive_events_with_their_own_secret() {
         fast_options(),
     )
     .expect("启动分发器");
-    seed_task(&h, "占位", TaskStage::Queued);
+    seed_task(&h, "占位", ScheduleStatus::Queued);
 
-    h.bus.publish(event(TaskStage::Done, 100));
+    h.bus.publish(event(RunStatus::Done, None, 100));
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let requests = received.requests.lock().expect("锁").clone();

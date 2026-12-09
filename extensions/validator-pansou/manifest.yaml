@@ -1,8 +1,19 @@
 name: validator-pansou
+label: PanSou 校验
 kind: validator
 abi: guyu:abi@0.1.0
-default: true
+input: candidates
+output: candidates
+capabilities:
+  - id: http.fetch
+    hosts: [drive-h.quark.cn]
 config:
-  description: "候选校验：PanSou 链接有效性检测 + 查看分享内容确认含目标集 + 规则过滤 + 排序"
-  env_keys: [PANSOU_BASE_URL, PANSOU_USER, PANSOU_PASSWORD]
-  http_allowlist: [drive-h.quark.cn]
+  - key: PANSOU_BASE_URL
+    label: PanSou 地址
+    type: url
+  - key: PANSOU_USER
+    label: PanSou 用户名
+    type: string
+  - key: PANSOU_PASSWORD
+    label: PanSou 密码
+    type: secret

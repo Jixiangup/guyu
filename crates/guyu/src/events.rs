@@ -17,7 +17,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-use guyu_core::{TaskEvent, TaskStage};
+use guyu_core::{RunStatus, TaskEvent, run_status};
 
 use crate::state::{State, TaskRecord};
 
@@ -54,40 +54,51 @@ impl Default for BusOptions {
 #[derive(Debug, Clone)]
 pub struct PublishedEvent {
     pub event: TaskEvent,
-    /// 与该任务上一条事件相比阶段不同，或已是终态。总线重启后的首条事件按「变化」处理。
-    pub stage_changed: bool,
+    /// 与该任务上一条事件相比，状态或步骤不同，或已是终态。总线重启后的首条事件按「变化」处理。
+    pub notable: bool,
+}
+
+/// 用来判断一条事件是不是纯进度。状态和步骤都没变才算进度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EventCursor {
+    status: RunStatus,
+    step: Option<String>,
 }
 
 /// 订阅过滤条件。两个字段都为空表示全部事件。
 #[derive(Debug, Clone, Default)]
 pub struct EventFilter {
     pub task_id: Option<String>,
-    /// 按事件自身的阶段匹配：任务离开该阶段之后不会再收到它的事件
-    pub stage: Option<TaskStage>,
+    /// 按对外状态匹配。`partial` 表示分集有成功也有失败。
+    pub status: Option<RunStatus>,
 }
 
 impl EventFilter {
     pub fn matches(&self, event: &TaskEvent) -> bool {
         self.task_id.as_deref().is_none_or(|id| id == event.task_id)
-            && self.stage.is_none_or(|stage| stage == event.stage)
+            && self.status.is_none_or(|status| status == event.status)
     }
 }
 
 /// 把任务记录转成事件。候选列表只在 deciding 阶段携带：那是接入方需要它做选择的时刻，
 /// 其余阶段每条事件都带一份候选只会放大流量。
 pub fn event_of(record: &TaskRecord, at: i64) -> TaskEvent {
+    let status = run_status(record.schedule, &record.items);
     TaskEvent {
         task_id: record.id.clone(),
-        stage: record.stage,
+        status,
         progress: record.progress,
         message: record.message.clone(),
-        candidates: if record.stage == TaskStage::Deciding {
+        candidates: if status == RunStatus::Parked {
             record.candidates.clone()
         } else {
             Vec::new()
         },
         chosen: record.chosen.clone(),
         error: record.error.clone(),
+        step: record.step.clone(),
+        step_label: record.step_label.clone(),
+        items: record.items.clone(),
         at,
     }
 }
@@ -95,7 +106,7 @@ pub fn event_of(record: &TaskRecord, at: i64) -> TaskEvent {
 pub struct EventBus {
     sender: broadcast::Sender<Arc<PublishedEvent>>,
     state: Arc<State>,
-    last_stage: Mutex<HashMap<String, TaskStage>>,
+    last_cursor: Mutex<HashMap<String, EventCursor>>,
     closed: watch::Sender<bool>,
     options: BusOptions,
 }
@@ -107,7 +118,7 @@ impl EventBus {
         Self {
             sender,
             state,
-            last_stage: Mutex::new(HashMap::new()),
+            last_cursor: Mutex::new(HashMap::new()),
             closed,
             options,
         }
@@ -115,25 +126,26 @@ impl EventBus {
 
     /// 发布一条事件。没有订阅者时静默丢弃，这是正常情况。
     pub fn publish(&self, event: TaskEvent) {
-        let stage_changed = {
-            let mut last_stage = self
-                .last_stage
+        let notable = {
+            let mut last_cursor = self
+                .last_cursor
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let previous = if event.stage.is_terminal() {
-                last_stage.remove(&event.task_id)
-            } else {
-                last_stage.insert(event.task_id.clone(), event.stage)
+            let cursor = EventCursor {
+                status: event.status,
+                step: event.step.clone(),
             };
-            event.stage.is_terminal() || previous != Some(event.stage)
+            if event.status.is_terminal() {
+                last_cursor.remove(&event.task_id);
+                true
+            } else {
+                last_cursor.insert(event.task_id.clone(), cursor.clone()) != Some(cursor)
+            }
         };
 
         if self
             .sender
-            .send(Arc::new(PublishedEvent {
-                event,
-                stage_changed,
-            }))
+            .send(Arc::new(PublishedEvent { event, notable }))
             .is_err()
         {
             debug!("事件无订阅者，已丢弃");
@@ -270,7 +282,7 @@ impl Shared {
 async fn load_snapshot(state: Arc<State>, filter: EventFilter) -> Result<Vec<TaskEvent>> {
     tokio::task::spawn_blocking(move || {
         let records =
-            state.recent_tasks(filter.stage, filter.task_id.as_deref(), SNAPSHOT_LIMIT)?;
+            state.recent_tasks(filter.status, filter.task_id.as_deref(), SNAPSHOT_LIMIT)?;
         Ok::<_, anyhow::Error>(
             records
                 .iter()
@@ -308,7 +320,7 @@ async fn pump(
                     if !filter.matches(&published.event) {
                         continue;
                     }
-                    let droppable = !published.stage_changed && published.event.candidates.is_empty();
+                    let droppable = !published.notable && published.event.candidates.is_empty();
                     let task_id = published.event.task_id.clone();
                     let throttled = droppable
                         && last_push
@@ -319,7 +331,7 @@ async fn pump(
                         deferred.insert(task_id, published.event.clone());
                     } else {
                         deferred.remove(&task_id);
-                        if published.event.stage.is_terminal() {
+                        if published.event.status.is_terminal() {
                             last_push.remove(&task_id);
                         } else {
                             last_push.insert(task_id, Instant::now());
