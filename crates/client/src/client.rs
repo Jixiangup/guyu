@@ -214,6 +214,15 @@ impl Client {
         request_json(self.request(Method::POST, url)).await
     }
 
+    /// 删除任务记录。未结束的任务会先被取消；已经下载或发布的文件不会被删除。
+    ///
+    /// # Errors
+    /// ID 不合法、任务不存在或请求失败时返回错误。
+    pub async fn delete_task(&self, id: &str) -> Result<(), ClientError> {
+        let url = self.task_url(id, &[])?;
+        request_empty(self.request(Method::DELETE, url)).await
+    }
+
     /// 重新排队失败的任务或分集，并返回更新后的任务资源。
     ///
     /// # Errors
@@ -813,6 +822,22 @@ async fn request_json<T: DeserializeOwned + Send + 'static>(
     request: RequestBuilder,
 ) -> Result<T, ClientError> {
     request_json_with_timeout(request, REQUEST_TIMEOUT).await
+}
+
+async fn request_empty(request: RequestBuilder) -> Result<(), ClientError> {
+    let work = async move {
+        send(request.timeout(REQUEST_TIMEOUT)).await?;
+        Ok(())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut worker = Worker(runtime()?.spawn(work));
+        (&mut worker.0).await.map_err(worker_error)?
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        work.await
+    }
 }
 
 async fn request_json_with_timeout<T: DeserializeOwned + Send + 'static>(

@@ -1,20 +1,20 @@
 use std::collections::BTreeMap;
 
-#[cfg(not(target_arch = "wasm32"))]
-use gpui_kit::div;
+use crate::workbench::theme::{FONT_META, WorkbenchTheme};
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Task, Window,
     component::{
-        Disableable as _,
+        Disableable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         form::{Field, Form},
         input::{Input, InputContentType, InputState, Textarea, TextareaState},
         v_flex,
     },
+    div, px,
 };
 use guyu_api::Profile;
-use guyu_ui::{Feedback, Heading};
+use guyu_ui::Feedback;
 
 use guyu_client::{Client, ConfigView};
 
@@ -83,6 +83,12 @@ impl Settings {
         };
         settings.load(window, cx);
         settings
+    }
+
+    /// 按当前连接重新读取配置与默认方案，供工作台标签刷新使用。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(window, cx);
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -260,6 +266,7 @@ impl Settings {
     }
 
     fn update_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = WorkbenchTheme::get(cx);
         let status = match &self.update {
             UpdateCheck::Idle | UpdateCheck::Checking => None,
             UpdateCheck::Current => {
@@ -276,7 +283,13 @@ impl Settings {
         };
         v_flex()
             .gap_2()
-            .child(Heading::section("settings-desktop-heading", "桌面版本"))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_semibold()
+                    .text_color(theme.fg)
+                    .child("桌面版本"),
+            )
             .child(div().child(env!("CARGO_PKG_VERSION")))
             .child(
                 Button::new("check-update")
@@ -322,16 +335,38 @@ impl Render for Settings {
                     .child(input),
             )
         });
+        let theme = WorkbenchTheme::get(cx);
         #[cfg(not(target_arch = "wasm32"))]
         let desktop = Some(self.update_section(cx));
         #[cfg(target_arch = "wasm32")]
         let desktop = None::<gpui_kit::Div>;
-
         v_flex()
-            .gap_5()
-            .max_w_96()
+            .w_full()
+            .min_w_0()
+            .gap(px(14.))
+            .max_w(px(760.))
             .children(desktop)
-            .child(Heading::page("settings-heading", "设置"))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .pb(px(13.))
+                    .border_b_1()
+                    .border_color(theme.border_soft)
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .font_semibold()
+                            .text_color(theme.fg)
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .text_size(FONT_META)
+                            .text_color(theme.muted)
+                            .child("这里的配置会写入当前连接的宿主，凭据只显示留空状态。"),
+                    ),
+            )
             .children(
                 self.error
                     .as_ref()

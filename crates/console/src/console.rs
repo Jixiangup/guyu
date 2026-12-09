@@ -4,33 +4,34 @@
 
 #![deny(missing_docs)]
 
+#[cfg(target_arch = "wasm32")]
 mod app;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
 mod extensions;
 mod settings;
 mod store;
+#[cfg(target_arch = "wasm32")]
 mod task;
+#[cfg(not(target_arch = "wasm32"))]
+mod task_detail;
 #[cfg(target_arch = "wasm32")]
 mod web;
+pub mod workbench;
 
-#[cfg(not(target_arch = "wasm32"))]
-use gpui_kit::TaskExt as _;
+#[cfg(target_arch = "wasm32")]
 use gpui_kit::{App, AppContext as _, WindowOptions};
 
+#[cfg(target_arch = "wasm32")]
 use app::ConsoleApp;
 
 #[cfg(not(target_arch = "wasm32"))]
 /// 启动原生窗口。连接信息由当前窗口持有，关闭窗口会结束客户端的订阅。
 pub fn run_desktop() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
-            gpui_kit::init(cx);
-            open_console(cx, None);
-        });
+    workbench::app::run_desktop();
 }
 
+#[cfg(target_arch = "wasm32")]
 fn open_console(cx: &mut App, origin: Option<String>) {
     let opening = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
         cx.new(|cx| ConsoleApp::new(window, cx, origin))

@@ -7,7 +7,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
     Render, SharedString, Styled as _, Subscription, Task, Window,
     component::{
-        Disableable as _, IndexPath, Sizable as _,
+        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         form::{Field, Form},
@@ -18,6 +18,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
+    px,
 };
 use guyu_api::{
     CAP_HTTP_FETCH, CapabilityRequest, ConfigField, ConfigValueType, ExtensionDeclaration, Grant,
@@ -25,6 +26,7 @@ use guyu_api::{
 };
 use serde_json::{Map, Number, Value};
 
+use crate::workbench::theme::{FONT_META, FONT_SMALL, WorkbenchTheme, section_heading};
 use guyu_client::{
     CatalogVersion, Client, ClientError, ExtensionCatalogSnapshot, ExtensionConfigStatus,
     ExtensionGrants, ExtensionSummary,
@@ -141,6 +143,7 @@ pub(crate) struct Extensions {
     refreshing: bool,
     reloading: bool,
     reload_feedback: OperationFeedback,
+    document_mode: bool,
     selection: Option<Selection>,
     operation: Option<Operation>,
     request: Option<Task<()>>,
@@ -164,6 +167,7 @@ impl Extensions {
             refreshing: false,
             reloading: false,
             reload_feedback: OperationFeedback::default(),
+            document_mode: false,
             selection: None,
             operation: None,
             request: None,
@@ -199,6 +203,7 @@ impl Extensions {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn pages(&self) -> impl Iterator<Item = (&str, &str)> {
         let list = match &self.list {
             Load::Ready(list) => list.as_slice(),
@@ -499,6 +504,90 @@ impl Extensions {
             }
         }));
         cx.notify();
+    }
+
+    /// 当前目录快照里的扩展摘要，供工作台左侧列表使用。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn items(&self) -> &[ExtensionSummary] {
+        match &self.list {
+            Load::Ready(list) => list,
+            _ => &[],
+        }
+    }
+
+    /// 当前目录快照的版本；订阅建立前为 `None`。
+    #[allow(dead_code)]
+    pub(crate) fn catalog_version(&self) -> Option<&CatalogVersion> {
+        self.version.as_ref()
+    }
+
+    /// 目录订阅失败或正在重连时的提示。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn catalog_error(&self) -> Option<&str> {
+        self.catalog_error.as_deref()
+    }
+
+    /// 是否正在接收宿主推送的完整目录快照。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_live(&self) -> bool {
+        self.mode == CatalogMode::Live
+    }
+
+    /// 列表是否正在刷新。
+    #[allow(dead_code)]
+    pub(crate) fn refreshing(&self) -> bool {
+        self.refreshing
+    }
+
+    /// 是否正在请求宿主重新加载扩展。
+    #[allow(dead_code)]
+    pub(crate) fn reloading(&self) -> bool {
+        self.reloading
+    }
+
+    /// 重新加载操作的成功/错误反馈。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reload_outcome(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.reload_feedback.message.as_deref(),
+            self.reload_feedback.error.as_deref(),
+        )
+    }
+
+    /// 当前选中的扩展是否存在未保存的配置草稿。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_unsaved_changes(&self, cx: &App) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| match &selection.detail {
+                Load::Ready(detail) => detail.has_changes(cx),
+                _ => false,
+            })
+    }
+
+    /// 工作台嵌入时只显示详情；没有选中项时显示空态而不是整页列表。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_document_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.document_mode != enabled {
+            self.document_mode = enabled;
+            cx.notify();
+        }
+    }
+
+    /// 只渲染详情文档，供工作台标签页嵌入；列表由工作台左侧面板负责。
+    #[allow(dead_code)]
+    pub(crate) fn render_document(&self, cx: &Context<Self>) -> AnyElement {
+        match &self.selection {
+            Some(selection) => self.render_detail(selection, cx),
+            None => v_flex()
+                .gap_2()
+                .p_5()
+                .child(MutedText::new(
+                    "workbench-extension-empty",
+                    "在左侧扩展列表里选择一个扩展。",
+                ))
+                .into_any_element(),
+        }
     }
 
     /// 让宿主重新扫描安装目录并激活磁盘版本。成功后按新版本刷新列表；失败或目录已
@@ -923,12 +1012,16 @@ impl Extensions {
     fn render_detail(&self, selection: &Selection, cx: &Context<Self>) -> AnyElement {
         let busy = self.operation.is_some();
         let edited = matches!(&selection.detail, Load::Ready(detail) if detail.has_changes(cx));
+        let theme = WorkbenchTheme::get(cx);
         v_flex()
-            .gap_4()
+            .w_full()
+            .min_w_0()
+            .gap(px(12.))
             .child(
                 h_flex().child(
                     Button::new("extensions-back")
                         .ghost()
+                        .xsmall()
                         .label(if edited {
                             "放弃更改并返回"
                         } else {
@@ -943,15 +1036,20 @@ impl Extensions {
             .when(selection.stale, |content| {
                 content.child(
                     v_flex()
-                        .gap_2()
-                        .child(Feedback::error(
-                            "extension-detail-stale",
-                            "扩展目录已更新，当前内容可能已过期。保存已暂停；重新载入会丢弃未保存的修改。",
+                        .w_full()
+                        .gap(px(8.))
+                        .child(crate::workbench::theme::notice_block(
+                            &theme,
+                            crate::workbench::theme::NoticeKind::Warning,
+                            "扩展目录已更新",
+                            "当前内容可能已过期；保存已暂停，重新载入会丢弃未保存的修改。"
+                                .to_owned(),
                         ))
                         .child(
                             h_flex().child(
                                 Button::new("extension-detail-reload")
                                     .outline()
+                                    .xsmall()
                                     .label("重新载入（丢弃草稿）")
                                     .disabled(busy)
                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -981,24 +1079,46 @@ impl Extensions {
                         .into_any_element()
                 }
                 Load::Ready(detail) => v_flex()
-                    .gap_6()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(14.))
                     .child(
                         v_flex()
-                            .gap_1()
-                            .child(Heading::page(
-                                "extension-detail-heading",
-                                detail.declaration.label.clone(),
-                            ))
-                            .child(MutedText::new(
-                                "extension-detail-meta",
-                                format!(
-                                    "{} · ABI {} · {} → {}",
-                                    detail.declaration.name,
-                                    detail.declaration.abi,
-                                    detail.declaration.input.as_str(),
-                                    detail.declaration.output.as_str()
-                                ),
-                            )),
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(7.))
+                            .pb(px(13.))
+                            .border_b_1()
+                            .border_color(theme.border_soft)
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .font_semibold()
+                                    .text_color(theme.fg)
+                                    .child(detail.declaration.label.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(FONT_META)
+                                    .text_color(theme.muted)
+                                    .child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(FONT_SMALL)
+                                            .child(detail.declaration.name.clone()),
+                                    )
+                                    .child(div().text_color(theme.muted_2).child("·"))
+                                    .child(format!("ABI {}", detail.declaration.abi))
+                                    .child(div().text_color(theme.muted_2).child("·"))
+                                    .child(format!(
+                                        "{} → {}",
+                                        detail.declaration.input.as_str(),
+                                        detail.declaration.output.as_str()
+                                    )),
+                            ),
                     )
                     .child(self.render_config(detail, cx))
                     .when(!detail.declaration.capabilities.is_empty(), |content| {
@@ -1017,9 +1137,11 @@ impl Extensions {
         let saving = self.operation == Some(Operation::SaveConfig);
         let mut previous_group = None;
 
+        let theme = WorkbenchTheme::get(cx);
         v_flex()
-            .gap_3()
-            .child(Heading::section("extension-config-heading", "配置"))
+            .w_full()
+            .gap(px(10.))
+            .child(section_heading(&theme, "配置", None))
             .when(detail.fields.is_empty(), |content| {
                 content.child(MutedText::new(
                     "extension-config-empty",
@@ -1048,6 +1170,7 @@ impl Extensions {
                     h_flex().child(
                         Button::new("extension-save-config")
                             .primary()
+                            .xsmall()
                             .label("保存配置")
                             .loading(saving)
                             .disabled(busy || !detail.config_has_changes(cx))
@@ -1167,9 +1290,11 @@ impl Extensions {
     fn render_grants(&self, detail: &ExtensionDetail, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.edits_blocked();
         let saving = self.operation == Some(Operation::SaveGrants);
+        let theme = WorkbenchTheme::get(cx);
         v_flex()
-            .gap_3()
-            .child(Heading::section("extension-grant-heading", "授权"))
+            .w_full()
+            .gap(px(10.))
+            .child(section_heading(&theme, "授权", None))
             .child(match &detail.grants {
                 Load::Loading => {
                     MutedText::new("extension-grants-loading", "正在读取授权").into_any_element()
@@ -1178,7 +1303,8 @@ impl Extensions {
                     Feedback::error("extension-grants-error", error.clone()).into_any_element()
                 }
                 Load::Ready(grants) => v_flex()
-                    .gap_3()
+                    .w_full()
+                    .gap(px(8.))
                     .children(
                         detail
                             .declaration
@@ -1189,6 +1315,7 @@ impl Extensions {
                     .child(
                         h_flex().child(
                             Button::new("extension-save-grants")
+                                .xsmall()
                                 .label("保存授权")
                                 .loading(saving)
                                 .disabled(busy || grants.saved == grants.edited)
@@ -1271,13 +1398,15 @@ impl Extensions {
 
     fn render_actions(&self, detail: &ExtensionDetail, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.edits_blocked();
+        let theme = WorkbenchTheme::get(cx);
         v_flex()
-            .gap_3()
-            .child(Heading::section("extension-actions-heading", "操作"))
-            .child(h_flex().flex_wrap().gap_2().children(detail.declaration.actions.iter().map(|action| {
+            .w_full()
+            .gap(px(10.))
+            .child(section_heading(&theme, "操作", None))
+            .child(h_flex().flex_wrap().gap(px(6.)).children(detail.declaration.actions.iter().map(|action| {
                 let id = action.id.clone();
                 let label = action.label.clone();
-                Button::new(SharedString::from(format!("extension-action-{id}"))).outline().label(label.clone())
+                Button::new(SharedString::from(format!("extension-action-{id}"))).outline().xsmall().label(label.clone())
                     .loading(matches!(&self.operation, Some(Operation::RunAction(running)) if running == &id))
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1290,8 +1419,18 @@ impl Extensions {
 
 impl Render for Extensions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.document_mode && self.selection.is_none() {
+            return v_flex()
+                .gap_2()
+                .p_5()
+                .child(MutedText::new(
+                    "workbench-extension-missing",
+                    "扩展已不在当前目录，或还没有选择扩展。",
+                ))
+                .into_any_element();
+        }
         match &self.selection {
-            Some(selection) => self.render_detail(selection, cx).into_any_element(),
+            Some(selection) => self.render_detail(selection, cx),
             None => {
                 let busy = self.reloading || self.is_refreshing();
                 v_flex()
