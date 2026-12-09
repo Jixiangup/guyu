@@ -163,13 +163,15 @@ server 会在启动时校验配置，下面几种情况会直接拒绝启动，�
 
 ## 日志
 
-宿主统一用 `tracing`，级别由 `RUST_LOG` 控制，默认 `guyu=info`。默认级别下每个请求一行访问日志，任务每次阶段变更一行：
+宿主统一用 `tracing`，级别由 `RUST_LOG` 控制，默认 `guyu=info`。默认级别下每个请求一行访问日志，任务每次阶段变更一行。每行开头是服务器本地时间（三位毫秒）、级别和打日志的模块：
 
 ```text
-INFO guyu_host::http: 请求完成 trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks status=201 elapsed_ms=10
-INFO request{trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks}: guyu_host::http::tasks: 任务已创建 task_id=1
-INFO guyu_host::engine: 任务阶段变更 task_id=1 stage=searching progress=10 message=正在搜索
+2026-12-08 20:12:03.123  INFO guyu_host::http: 请求完成 trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks status=201 elapsed_ms=10
+2026-12-08 20:12:03.124  INFO request{trace_id=b00bfbe11216eb11 method=POST path=/api/v1/tasks}: guyu_host::http::tasks: 任务已创建 task_id=1
+2026-12-08 20:12:05.480  INFO guyu_host::engine: 任务阶段变更 task_id=1 stage=searching progress=10 message=正在搜索
 ```
+
+时间取进程所在机器的时区，不做 UTC 换算；容器里跑就设 `TZ=Asia/Shanghai`（没有可用时区时会退回 UTC）。日志写 stderr，stdout 只留给 `doctor`、任务视图这类命令结果，所以 `RUST_LOG=guyu=debug guyu-cli doctor 2>/dev/null` 仍然只有干净的结果输出。`RUST_LOG` 写错时会在第一行提示并按 `guyu=info` 启动。
 
 两套定位方式：
 

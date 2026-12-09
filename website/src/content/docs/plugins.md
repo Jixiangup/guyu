@@ -85,10 +85,10 @@ config:
 
 ## 调试
 
-宿主日志跟着 `RUST_LOG` 走，插件里的 `log.info` / `log.error` 会带着插件名出现在同一路日志里：
+宿主日志跟着 `RUST_LOG` 走，插件里的 `log.info` / `log.error` 会以 `extension=<插件名>` 字段混在同一路日志里：
 
 ```sh
 RUST_LOG=guyu=debug cargo run -p guyu-cli -- doctor
 ```
 
-插件出错时宿主会记下失败的阶段和原因；先看日志里最后一条 `[插件名]` 的输出，再看宿主的状态机走到哪一阶段。
+插件出错时宿主会记下失败的阶段和原因；先看日志里最后一条 `extension=<插件名>` 的输出，再看宿主的状态机走到哪一阶段。

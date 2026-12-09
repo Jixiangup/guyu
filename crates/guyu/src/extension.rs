@@ -169,19 +169,19 @@ macro_rules! impl_host_traits {
 
         impl abi::$m::guyu::abi::log::Host for HostState {
             fn trace(&mut self, msg: String) {
-                tracing::trace!("[{}] {}", self.extension_name, msg);
+                tracing::trace!(extension = %self.extension_name, "{msg}");
             }
             fn debug(&mut self, msg: String) {
-                tracing::debug!("[{}] {}", self.extension_name, msg);
+                tracing::debug!(extension = %self.extension_name, "{msg}");
             }
             fn info(&mut self, msg: String) {
-                tracing::info!("[{}] {}", self.extension_name, msg);
+                tracing::info!(extension = %self.extension_name, "{msg}");
             }
             fn warn(&mut self, msg: String) {
-                tracing::warn!("[{}] {}", self.extension_name, msg);
+                tracing::warn!(extension = %self.extension_name, "{msg}");
             }
             fn error(&mut self, msg: String) {
-                tracing::error!("[{}] {}", self.extension_name, msg);
+                tracing::error!(extension = %self.extension_name, "{msg}");
             }
         }
 

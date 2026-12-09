@@ -260,7 +260,7 @@ async fn authenticate(
 /// 响应头回写同一个值，错误体里再带一份，每个请求完成时留一行访问日志。
 ///
 /// 请求本身跑在带 `trace_id` 的 span 里，所以 handler 里打的日志都会自动带上它；
-/// 默认级别下 `4xx` 记 `warn`、`5xx` 记 `error`，健康检查只记 `debug`。
+/// 默认级别下每个请求记一行 `info` 访问日志（状态码在 `status` 字段里），健康检查只记 `debug`。
 async fn with_trace_id(request: Request, next: Next) -> Response {
     let trace_id = request
         .headers()

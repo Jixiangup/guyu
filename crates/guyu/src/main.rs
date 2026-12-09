@@ -5,12 +5,6 @@
 //! 命令行工具是独立 crate `guyu-cli`，不参与本进程。
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "guyu=info".into()),
-        )
-        .init();
-
+    guyu_host::logging::init();
     guyu_host::serve()
 }
