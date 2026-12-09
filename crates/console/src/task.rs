@@ -4,7 +4,7 @@ use gpui_kit::{
     AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Disableable as _,
+        Disableable as _,
         button::{Button, ButtonVariants as _},
         form::{Field, Form},
         h_flex,
@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use guyu_api::{MediaKind, RunStatus, TaskRow};
 use guyu_client::Client;
+use guyu_ui::{Feedback, Heading, ListRow, MutedText};
 use uuid::Uuid;
 
 const TASK_LIMIT: usize = 20;
@@ -318,11 +319,7 @@ impl Tasks {
                 .as_ref()
                 .or(row.message.as_ref())
                 .or(row.step_label.as_ref());
-            v_flex()
-                .py_3()
-                .gap_1()
-                .border_t_1()
-                .border_color(cx.theme().border)
+            ListRow::new(SharedString::from(format!("task/{}", row.id)))
                 .child(
                     h_flex()
                         .justify_between()
@@ -330,22 +327,25 @@ impl Tasks {
                         .child(div().min_w_0().child(row.title.clone()))
                         .child(div().flex_shrink_0().text_sm().child(status)),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(episode),
-                )
-                .children(detail.map(|text| div().text_sm().child(text.clone())))
+                .child(MutedText::new(
+                    SharedString::from(format!("task-meta/{}", row.id)),
+                    episode,
+                ))
+                .children(detail.map(|text| {
+                    MutedText::new(
+                        SharedString::from(format!("task-detail/{}", row.id)),
+                        text.clone(),
+                    )
+                }))
                 .children(
                     self.task_error
                         .as_ref()
                         .filter(|(id, _)| id == &row.id)
                         .map(|(_, error)| {
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child(error.clone())
+                            Feedback::error(
+                                SharedString::from(format!("task-error/{}", row.id)),
+                                error.clone(),
+                            )
                         }),
                 )
                 .when(!row.status.is_terminal(), |item| {
@@ -383,14 +383,14 @@ impl Tasks {
                         h_flex()
                             .gap_3()
                             .justify_between()
-                            .child(
-                                v_flex().min_w_0().child(candidate.title.clone()).child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(candidate.source.clone()),
+                            .child(v_flex().min_w_0().child(candidate.title.clone()).child(
+                                MutedText::new(
+                                    SharedString::from(format!(
+                                        "confirm-source/{id}/{candidate_id}"
+                                    )),
+                                    candidate.source.clone(),
                                 ),
-                            )
+                            ))
                             .child(
                                 Button::new(scope)
                                     .label("使用此资源")
@@ -411,20 +411,12 @@ impl Tasks {
         v_flex()
             .gap_5()
             .w_full()
-            .child(
-                h_flex().justify_between().gap_3().child(
-                    div()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(feed_text),
-                ),
-            )
+            .child(Feedback::new("task-feed-status", feed_text))
             .child(
                 v_flex()
                     .gap_3()
                     .max_w_96()
-                    .child(div().text_lg().child("创建任务"))
+                    .child(Heading::section("task-create-heading", "创建任务"))
                     .child(
                         Form::new()
                             .child(
@@ -454,24 +446,22 @@ impl Tasks {
                                     })),
                             ),
                     )
-                    .children(self.create_error.as_ref().map(|error| {
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(error.clone())
-                    })),
+                    .children(
+                        self.create_error
+                            .as_ref()
+                            .map(|error| Feedback::error("task-create-error", error.clone())),
+                    ),
             )
             .child(
                 v_flex()
                     .gap_2()
                     .w_full()
-                    .child(div().text_lg().child("最近任务"))
-                    .children(self.rows.is_empty().then(|| {
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("暂无任务。填写片名即可创建任务。")
-                    }))
+                    .child(Heading::section("task-recent-heading", "最近任务"))
+                    .children(
+                        self.rows.is_empty().then(|| {
+                            MutedText::new("tasks-empty", "暂无任务。填写片名即可创建任务。")
+                        }),
+                    )
                     .child(rows),
             )
     }

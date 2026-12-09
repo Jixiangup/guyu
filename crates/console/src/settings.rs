@@ -1,19 +1,20 @@
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui_kit::div;
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Task, Window,
     component::{
-        ActiveTheme as _, Disableable as _,
+        Disableable as _,
         button::{Button, ButtonVariants as _},
         form::{Field, Form},
         input::{Input, InputContentType, InputState, Textarea, TextareaState},
-        live_region::LiveRegion,
         v_flex,
     },
-    div,
 };
 use guyu_api::Profile;
+use guyu_ui::{Feedback, Heading};
 
 use guyu_client::{Client, ConfigView};
 
@@ -259,15 +260,23 @@ impl Settings {
     }
 
     fn update_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let message = match &self.update {
+        let status = match &self.update {
             UpdateCheck::Idle | UpdateCheck::Checking => None,
-            UpdateCheck::Current => Some("当前已是最新版。".to_owned()),
-            UpdateCheck::Available(version) => Some(format!("新版 {version} 已发布。")),
-            UpdateCheck::Failed(error) => Some(format!("无法检查新版。{error}")),
+            UpdateCheck::Current => {
+                Some(Feedback::new("settings-update-status", "当前已是最新版。"))
+            }
+            UpdateCheck::Available(version) => Some(Feedback::new(
+                "settings-update-status",
+                format!("新版 {version} 已发布。"),
+            )),
+            UpdateCheck::Failed(error) => Some(Feedback::error(
+                "settings-update-status",
+                format!("无法检查新版。{error}"),
+            )),
         };
         v_flex()
             .gap_2()
-            .child(div().text_lg().child("桌面版本"))
+            .child(Heading::section("settings-desktop-heading", "桌面版本"))
             .child(div().child(env!("CARGO_PKG_VERSION")))
             .child(
                 Button::new("check-update")
@@ -276,7 +285,7 @@ impl Settings {
                     .loading(matches!(self.update, UpdateCheck::Checking))
                     .on_click(cx.listener(|view, _, _, cx| view.check_update(cx))),
             )
-            .children(message.map(|message| div().child(message)))
+            .children(status)
             .child(
                 gpui_kit::component::link::Link::new("desktop-releases")
                     .child("打开发布页")
@@ -322,13 +331,15 @@ impl Render for Settings {
             .gap_5()
             .max_w_96()
             .children(desktop)
-            .child(div().text_lg().child("设置"))
-            .children(self.error.as_ref().map(|error| {
-                LiveRegion::new("settings-error", error.clone()).text_color(cx.theme().danger)
-            }))
+            .child(Heading::page("settings-heading", "设置"))
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| Feedback::error("settings-error", error.clone())),
+            )
             .children(
                 self.message
-                    .map(|message| LiveRegion::new("settings-status", message)),
+                    .map(|message| Feedback::success("settings-status", message)),
             )
             .child(
                 form.footer(

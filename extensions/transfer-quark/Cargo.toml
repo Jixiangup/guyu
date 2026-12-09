@@ -3,6 +3,7 @@ name = "guyu-transfer-quark"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [lib]
 # cdylib 产出 WASM 组件；rlib 让 tests/ 能直接引用扩展里的纯逻辑
@@ -12,14 +13,7 @@ crate-type = ["cdylib", "rlib"]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 url.workspace = true
-wit-bindgen.workspace = true
-
-[package.metadata.component]
-package = "guyu:abi"
-
-[package.metadata.component.target]
-path = "../../wit"
-world = "transfer-extension"
+guyu-extension-api.workspace = true
 
 [lints]
 workspace = true

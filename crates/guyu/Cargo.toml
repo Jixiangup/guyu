@@ -3,6 +3,7 @@ name = "guyu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [lib]
 name = "guyu_host"
@@ -18,7 +19,7 @@ axum.workspace = true
 dotenvy.workspace = true
 fastrand.workspace = true
 futures-util.workspace = true
-guyu-api = { version = "0.1.0", path = "../api" }
+guyu-api.workspace = true
 guyu-core = { path = "../core" }
 guyu-wasm-abi = { path = "../wasm-abi" }
 hex.workspace = true

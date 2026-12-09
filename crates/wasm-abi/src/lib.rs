@@ -1,13 +1,13 @@
 //! WIT（guyu:abi）宿主绑定与本地类型转换。
 //!
-//! 所有扩展共用一个 world（见 `../../wit/worlds.wit`），由
+//! 所有扩展共用一个 world（见 `guyu-extension-api` 的 `wit/worlds.wit`），由
 //! `wasmtime::component::bindgen!` 从共享 WIT 生成宿主绑定；
 //! 扩展端（extensions/*）用 wit-bindgen 生成 guest 绑定，
 //! 两端共享同一份 WIT，保证 ABI 一致。
 
 /// 扩展 world。所有扩展都实现这一个入口。
 pub mod extension {
-    wasmtime::component::bindgen!({ path: "../../wit", world: "extension" });
+    wasmtime::component::bindgen!({ path: "../extension-api/wit", world: "extension" });
 }
 
 /// 把生成类型与 guyu_core 本地类型对齐。

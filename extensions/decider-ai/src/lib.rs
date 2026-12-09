@@ -6,11 +6,11 @@
 //!   "api_key_env":"AI_API_KEY","fallback":"decider-auto"}
 //! 缺任一配置返回错误;LLM 只应输出候选 id,扩展会从回复中提取第一个匹配的候选 id。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+use guyu_extension_api as guyu;
 
 use guyu::abi::types::{Candidate, StepOutput};
-
 use guyu::abi::{http, kv, log};
+use guyu::{CallContext, StepInput, StepResult};
 use serde_json::{Value, json};
 
 struct Component;
@@ -167,8 +167,12 @@ fn decide(candidates: &[Candidate], raw_params: &str) -> Result<String, String> 
     Ok(cid)
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Candidates(batch) = input else {
             return Ok(StepResult::Failed("decider-ai 只接受 candidates".into()));
         };
@@ -183,10 +187,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("decider-ai 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

@@ -14,10 +14,9 @@ use gpui_kit::{
 };
 
 use guyu_client::Client;
+use guyu_ui::{Feedback, Heading, Workspace};
 
-use crate::{
-    extensions::Extensions, settings::Settings, store::Store, task::Tasks, workspace::Workspace,
-};
+use crate::{extensions::Extensions, settings::Settings, store::Store, task::Tasks};
 
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:5266";
 const CONSOLE_TITLE: &str = "Guyu 控制台";
@@ -243,7 +242,7 @@ impl ConsoleApp {
         v_flex()
             .gap_3()
             .max_w_96()
-            .child(div().text_lg().child("连接 Guyu"))
+            .child(Heading::page("console-connect-heading", "连接 Guyu"))
             .child(
                 Form::new()
                     .child(
@@ -272,12 +271,11 @@ impl ConsoleApp {
                             .on_click(cx.listener(|view, _, window, cx| view.connect(window, cx))),
                     ),
             )
-            .children(self.connection_error.as_ref().map(|error| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone())
-            }))
+            .children(
+                self.connection_error
+                    .as_ref()
+                    .map(|error| Feedback::error("console-connection-error", error.clone())),
+            )
     }
 
     fn connection_screen(&self, pending: bool, cx: &Context<Self>) -> AnyElement {
@@ -287,9 +285,10 @@ impl ConsoleApp {
             .py_3()
             .border_b_1()
             .border_color(cx.theme().border)
-            .text_lg()
-            .child(CONSOLE_TITLE);
-        Workspace::new(title, self.connection_form(pending, cx)).into_any_element()
+            .child(Heading::page("console-title", CONSOLE_TITLE));
+        Workspace::new("console-connection", self.connection_form(pending, cx))
+            .header(title)
+            .into_any_element()
     }
 }
 
@@ -309,7 +308,7 @@ impl Render for ConsoleApp {
                     .items_stretch()
                     .size_full()
                     .child(session.sidebar(cx))
-                    .child(Workspace::new(toolbar, session.content()))
+                    .child(Workspace::new("console-workspace", session.content()).header(toolbar))
                     .into_any_element()
             }
         };

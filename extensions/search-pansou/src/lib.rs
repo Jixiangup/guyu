@@ -11,11 +11,12 @@
 //!
 //! 本扩展为同步纯逻辑：网络一律走宿主注入的 `http.fetch`，环境配置经 `kv` 读取。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+use guyu_extension_api as guyu;
 
 use guyu::abi::types::{Candidate, SearchQuery, StepOutput};
 
 use guyu::abi::{http, kv, log};
+use guyu::{CallContext, StepInput, StepResult};
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -341,8 +342,12 @@ fn perform_search(query: SearchQuery) -> Result<Vec<Candidate>, String> {
     Ok(candidates)
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Query(query) = input else {
             return Ok(StepResult::Failed("search-pansou 只接受 query".into()));
         };
@@ -352,7 +357,7 @@ impl Guest for Component {
         }
     }
 
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
+    fn act(&mut self, name: String, _ctx: CallContext) -> Result<String, String> {
         if name != "test-connection" {
             return Err(format!("search-pansou 没有动作 {name}"));
         }
@@ -362,4 +367,4 @@ impl Guest for Component {
     }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

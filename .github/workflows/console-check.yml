@@ -28,13 +28,15 @@ jobs:
       - name: 检查依赖边界并测试公开契约
         run: |
           python3 scripts/check-crate-boundaries.py
-          cargo test --locked -p guyu-api -p guyu-client
+          cargo test --locked -p guyu-api -p guyu-client -p guyu-extension-api
   desktop:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
       - name: 验证从仓库根选择原生应用包
-        run: cargo build --locked -p console --bin guyu-console
+        run: |
+          cargo build --locked -p console --bin guyu-console
+          cargo test --locked -p guyu-ui
   browser:
     runs-on: ubuntu-24.04
     steps:

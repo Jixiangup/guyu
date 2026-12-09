@@ -1,6 +1,8 @@
 //! decider-auto 的偏好判定测试：分享者白名单、全集识别、4K 识别。
 
-use guyu_decider_auto::guyu::abi::types::Candidate;
+use guyu_extension_api as guyu;
+
+use guyu::abi::types::Candidate;
 use guyu_decider_auto::{is_4k, is_full, is_full_keyword, owner_in};
 
 fn candidate(title: &str, files: &[&str], meta: &str) -> Candidate {

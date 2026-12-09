@@ -34,3 +34,5 @@ cargo run -p guyu-cli -- doctor
 ## 参与贡献
 
 欢迎提交 PR。修改前可查阅相应的开发指南，报告问题时请附上脱敏后的复现步骤。 [扩展开发](website/src/content/docs/extensions.md) · [开发约定](AGENTS.md) · [问题反馈](https://github.com/Jixiangup/guyu/issues)
+
+社区成员可以直接引用已发布的公共库：`guyu-extension-api` 用于编写 WASM 扩展，`guyu-ui` 提供与控制台一致风格的 GPUI 界面组件，`guyu-client` 和 `guyu-api` 用于接入 Guyu 宿主。控制台本身和宿主不发布到 crates.io。

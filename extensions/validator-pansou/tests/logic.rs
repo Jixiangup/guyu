@@ -2,7 +2,9 @@
 
 use std::cmp::Reverse;
 
-use guyu_validator_pansou::guyu::abi::types::Candidate;
+use guyu_extension_api as guyu;
+
+use guyu::abi::types::Candidate;
 use guyu_validator_pansou::{
     ShareItem, candidate_episodes, contains_full_keyword, dedup, episode_files, episode_number,
     is_full, is_noise, parse_quark_share, rank,

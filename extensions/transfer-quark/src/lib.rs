@@ -7,11 +7,11 @@
 //! 凭证：kv env/QUARK_COOKIE（Chrome 登录 pan.quark.cn 后 F12 复制完整 Cookie）。
 //! 接口域名 drive-h.quark.cn 已在 manifest http_allowlist 内。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+use guyu_extension_api as guyu;
 
 use guyu::abi::types::{Candidate, CloudFile, StepOutput};
-
 use guyu::abi::{http, kv, log};
+use guyu::{CallContext, StepInput, StepResult};
 use serde_json::{Value, json};
 
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -591,8 +591,12 @@ fn transfer(c: Candidate, dest: String, params: String) -> Result<Vec<String>, S
     Ok(paths)
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Choice(chosen) = input else {
             return Ok(StepResult::Failed("transfer-quark 只接受 choice".into()));
         };
@@ -618,10 +622,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("transfer-quark 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

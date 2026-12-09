@@ -3,6 +3,7 @@ name = "guyu-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = true
 description = "Guyu 的公共 HTTP 与事件消息类型"
 repository = "https://github.com/Jixiangup/guyu"
 readme = "README.md"

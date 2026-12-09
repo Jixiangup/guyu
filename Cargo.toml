@@ -5,6 +5,8 @@ members = [
     "crates/client",
     "crates/core",
     "crates/wasm-abi",
+    "crates/extension-api",
+    "crates/ui",
     "crates/guyu",
     "crates/cli",
     "crates/console",
@@ -35,6 +37,8 @@ default-members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+# 默认不发布。需要发布到 crates.io 的库在各自清单里写 publish = true。
+publish = false
 
 [workspace.dependencies]
 anyhow = "1"
@@ -43,6 +47,11 @@ clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
 fastrand = "2"
 futures-util = "0.3"
+gpui-kit = { version = "0.13.0", default-features = false }
+guyu-api = { version = "0.1.0", path = "crates/api" }
+guyu-client = { version = "0.1.0", path = "crates/client" }
+guyu-extension-api = { version = "0.1.0", path = "crates/extension-api" }
+guyu-ui = { version = "0.1.0", path = "crates/ui" }
 hex = "0.4"
 hmac = "0.12"
 regex = "1"

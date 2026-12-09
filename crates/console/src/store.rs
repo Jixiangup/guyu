@@ -1,10 +1,11 @@
 use gpui_kit::{
     AsyncApp, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task,
     Window,
-    component::{ActiveTheme as _, Disableable as _, button::Button, h_flex, v_flex},
+    component::{Disableable as _, button::Button, h_flex, v_flex},
     div,
 };
 use guyu_api::StoreExtension;
+use guyu_ui::{Feedback, ListRow, MutedText, PageHeader};
 
 use guyu_client::{Client, ClientError};
 
@@ -121,24 +122,25 @@ async fn load_catalog(client: &Client) -> Result<Vec<StoreExtension>, ClientErro
 
 impl Render for Store {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match &self.catalog {
-            Catalog::Loading => div().child("正在读取官方扩展目录…").into_any_element(),
-            Catalog::Failed(error) => div()
-                .text_color(cx.theme().danger)
-                .child(error.clone())
-                .into_any_element(),
-            Catalog::Loaded(entries) if entries.is_empty() => {
-                div().child("目录暂时没有可用扩展。").into_any_element()
-            }
-            Catalog::Loaded(entries) => v_flex()
-                .gap_3()
-                .children(entries.iter().map(|entry| {
-                    let installed = entry.installed;
-                    v_flex()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .py_3()
-                        .gap_2()
+        let content =
+            match &self.catalog {
+                Catalog::Loading => {
+                    MutedText::new("store-loading", "正在读取官方扩展目录…").into_any_element()
+                }
+                Catalog::Failed(error) => {
+                    Feedback::error("store-catalog-error", error.clone()).into_any_element()
+                }
+                Catalog::Loaded(entries) if entries.is_empty() => {
+                    MutedText::new("store-empty", "目录暂时没有可用扩展。").into_any_element()
+                }
+                Catalog::Loaded(entries) => v_flex()
+                    .gap_3()
+                    .children(entries.iter().map(|entry| {
+                        let installed = entry.installed;
+                        ListRow::new(SharedString::from(format!(
+                            "store-extension/{}",
+                            entry.name
+                        )))
                         .child(div().child(format!("{} ({})", entry.label, entry.name)))
                         .children(entry.versions.iter().map(|release| {
                             let name = entry.name.clone();
@@ -150,12 +152,10 @@ impl Render for Store {
                             h_flex()
                                 .justify_between()
                                 .gap_3()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("{} · {}", version, release.abi)),
-                                )
+                                .child(MutedText::new(
+                                    SharedString::from(format!("store-release/{name}/{version}")),
+                                    format!("{} · {}", version, release.abi),
+                                ))
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "install/{name}/{version}"
@@ -176,36 +176,32 @@ impl Render for Store {
                                     })),
                                 )
                         }))
-                }))
-                .into_any_element(),
-        };
+                    }))
+                    .into_any_element(),
+            };
+        let feedback = self.feedback.as_ref().map(|(message, failed)| {
+            if *failed {
+                Feedback::error("store-feedback", message.clone())
+            } else {
+                Feedback::success("store-feedback", message.clone())
+            }
+        });
+
         v_flex()
             .gap_4()
             .w_full()
             .child(
-                h_flex()
-                    .justify_between()
-                    .gap_3()
-                    .child(div().text_lg().child("扩展商店"))
-                    .child(
-                        Button::new("refresh-store")
-                            .label("刷新目录")
-                            .outline()
-                            .disabled(
-                                self.pending.is_some() || matches!(self.catalog, Catalog::Loading),
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
-                    ),
+                PageHeader::new("store-header", "扩展商店").action(
+                    Button::new("refresh-store")
+                        .label("刷新目录")
+                        .outline()
+                        .disabled(
+                            self.pending.is_some() || matches!(self.catalog, Catalog::Loading),
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                ),
             )
-            .children(self.feedback.as_ref().map(|(message, failed)| {
-                div()
-                    .text_color(if *failed {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().foreground
-                    })
-                    .child(message.clone())
-            }))
+            .children(feedback)
             .child(content)
     }
 }

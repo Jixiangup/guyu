@@ -13,7 +13,6 @@ mod store;
 mod task;
 #[cfg(target_arch = "wasm32")]
 mod web;
-mod workspace;
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui_kit::TaskExt as _;

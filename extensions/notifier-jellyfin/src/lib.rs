@@ -6,15 +6,15 @@
 //! 2. verify_indexed:GET /Items(取最近入库的条目),按「媒体根 + 相对路径」比对 Path,
 //!    验证目标文件已出现在 Jellyfin 条目里。扫描是异步的，调用方负责重试等待。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
-
-use guyu::abi::types::StepOutput;
+use guyu_extension_api as guyu;
 
 use std::fmt::Write as _;
 
 use guyu::abi::http;
 use guyu::abi::kv;
 use guyu::abi::log;
+use guyu::abi::types::StepOutput;
+use guyu::{CallContext, StepInput, StepResult};
 
 struct Component;
 
@@ -180,8 +180,12 @@ fn verify_indexed(path: String) -> Result<bool, String> {
     Ok(is_indexed(&media_root, &path, &indexed))
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Notify(request) = input else {
             return Ok(StepResult::Failed("notifier-jellyfin 只接受 notify".into()));
         };
@@ -196,10 +200,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("notifier-jellyfin 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

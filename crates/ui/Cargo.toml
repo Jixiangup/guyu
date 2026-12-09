@@ -1,0 +1,18 @@
+[package]
+name = "guyu-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = true
+description = "Guyu 控制台共享界面组件：页面外壳、标题栏、反馈行与列表行"
+repository = "https://github.com/Jixiangup/guyu"
+readme = "README.md"
+rust-version = "1.100"
+
+[lib]
+path = "src/ui.rs"
+
+[dependencies]
+gpui-kit = { workspace = true, features = ["gpui-pre", "component", "assets"] }
+[lints]
+workspace = true

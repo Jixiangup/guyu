@@ -12,12 +12,11 @@
 //! - prefer=default（或未指定）：按候选列表顺序选第一条；
 //! - 无候选返回 RejectAll("没有候选")，否则返回 Pick(第一条候选的 id)。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
-
-use guyu::abi::types::StepOutput;
+use guyu_extension_api as guyu;
 
 use guyu::abi::log;
-use guyu::abi::types::Candidate;
+use guyu::abi::types::{Candidate, StepOutput};
+use guyu::{CallContext, StepInput, StepResult};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -118,8 +117,12 @@ fn decide(candidates: &[Candidate], raw_params: &str) -> Result<String, String> 
     Ok(chosen.id.clone())
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Candidates(batch) = input else {
             return Ok(StepResult::Failed("decider-auto 只接受 candidates".into()));
         };
@@ -134,10 +137,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("decider-auto 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

@@ -56,9 +56,50 @@ config:
 - `config` 逐项声明 `key`、`label`、`type` 以及所需的校验和展示字段。`secret` 不能设 `default`。
 - `capabilities` 逐项列出能力 ID。申请 `http.fetch` 时可以通过 `hosts` 列出固定主机，也可以使用本扩展 `url` 类型配置的主机。每项权限仍由使用者显式批准。暂存目录的能力按操作分别声明，例如 `fs.stage.download`、`fs.stage.upload`。扩展自身的键值状态使用 `kv.self`。
 
+## 用 guyu-extension-api 写扩展
+
+扩展作者依赖已发布的 `guyu-extension-api`，在代码里把它别名为 `guyu`，不需要直接接触 WIT 或 `wit-bindgen`。实现 `Extension` 后调用 `register_extension!` 注册入口：
+
+```toml
+[dependencies]
+guyu-extension-api = "0.1.0"
+serde_json = "1"
+```
+
+```rust
+use guyu_extension_api as guyu;
+use guyu::abi::log;
+use guyu::abi::types::{StepInput, StepOutput, StepResult};
+
+struct MySearch;
+
+impl guyu::Extension for MySearch {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(
+        &mut self,
+        input: StepInput,
+        _context: guyu::CallContext,
+    ) -> Result<StepResult, String> {
+        let StepInput::Query(query) = input else {
+            return Ok(StepResult::Failed("MySearch 只接受 query".into()));
+        };
+        log::info(&format!("搜索 {}", query.title));
+        // 宿主能力通过 guyu::abi::{http, kv, filesystem} 调用
+        Ok(StepResult::Done(StepOutput::Candidates(Vec::new())))
+    }
+}
+
+guyu::register_extension!(MySearch);
+```
+
+`register_extension!` 生成组件的 `run` 和 `act` 导出，SDK 同时把 WIT 类型和宿主能力导入包成稳定的 Rust 接口。需要在多次调用间保留的数据用宿主的 `kv` 能力保存；每次调用都会创建一个新的扩展实例。
+
 ## 共同的 WIT 入口
 
-`wit/worlds.wit` 的 `extension` world 导出两个函数。宿主通过 `wasmtime::component::bindgen!` 生成绑定，扩展通过 `wit-bindgen` 生成绑定。两端使用同一份 WIT。
+`crates/extension-api/wit/worlds.wit` 的 `extension` world 导出两个函数。宿主通过 `wasmtime::component::bindgen!` 生成绑定，扩展通过 `guyu-extension-api` 生成 guest 绑定。两端使用同一份 WIT。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -69,8 +110,8 @@ config:
 
 ## 加一个新扩展
 
-1. 在 `extensions/<name>/` 建 crate。在 `Cargo.toml` 设置 `crate-type = ["cdylib", "rlib"]`，并将组件目标指向 `../../wit` 和 `extension` world。
-2. 在 `src/lib.rs` 实现该 world 的导出，通过 `wit-bindgen` 生成的绑定访问宿主能力。
+1. 在 `extensions/<name>/` 建 crate。在 `Cargo.toml` 设置 `crate-type = ["cdylib", "rlib"]`，依赖 `guyu-extension-api`。仓库内用 `guyu-extension-api.workspace = true`，仓库外写版本。
+2. 在 `src/lib.rs` 实现 `guyu::Extension`，并用 `guyu::register_extension!` 注册类型。不要自己写 `wit_bindgen::generate!`，也不要复制 `wit/`。
 3. 写 `manifest.yaml`，声明产物、配置和需要的能力，`kind` 使用已有的宿主适配。
 4. 把 crate 加进仓库根 `Cargo.toml` 的 `members`。
 5. 在仓库根执行 `./scripts/build-extensions.sh`，将产物装到 `dist/extensions/<name>/`。
@@ -78,7 +119,7 @@ config:
 
 ## 改 WIT 的代价
 
-当前 `abi` 为 `guyu:abi@0.1.0`。项目尚未发布，本轮 WIT 破坏性修改沿用该标识。更新 WIT 后，重新生成宿主和扩展绑定，重建并替换安装目录里的组件，再用 `doctor` 验证加载。
+WIT 的唯一来源是 `crates/extension-api/wit/`，宿主绑定（`guyu-wasm-abi`）和扩展 SDK 都从它生成，不在别处复制。当前 `abi` 为 `guyu:abi@0.1.0`，项目尚未发布，本轮破坏性修改沿用该标识。SDK 发布后，破坏性变更要同时提升 `abi` 标识和 `guyu-extension-api` 的 SemVer。更新 WIT 后，重新生成宿主和扩展绑定，重建并替换安装目录里的组件，再用 `doctor` 验证加载。
 
 ## 调试
 

@@ -12,14 +12,13 @@
 //!
 //! 未配置 `PUBLISH_OPENLIST_ROOT` 时本扩展什么都不做，视为宿主本机就是媒体库。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
-
-use guyu::abi::types::{PublishedFile, StepOutput};
+use guyu_extension_api as guyu;
 
 use std::fmt::Write as _;
 
+use guyu::abi::types::{PublishedFile, StepOutput};
 use guyu::abi::{filesystem, http, kv, log};
-// PublishedFile 由 generate! 宏在 crate 根导出。
+use guyu::{CallContext, StepInput, StepResult};
 
 struct Component;
 
@@ -211,8 +210,12 @@ fn publish(files: &[PublishedFile]) -> Result<bool, String> {
     Ok(true)
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::LibraryFiles(files) = input else {
             return Ok(StepResult::Failed(
                 "publisher-openlist 只接受 library-files".into(),
@@ -224,10 +227,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("publisher-openlist 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

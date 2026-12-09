@@ -1,0 +1,19 @@
+[package]
+name = "guyu-extension-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.100"
+description = "Guyu 扩展作者使用的 Rust SDK：实现 Extension trait 并注册为 WIT 组件"
+repository = "https://github.com/Jixiangup/guyu"
+readme = "README.md"
+publish = true
+
+[lib]
+path = "src/extension_api.rs"
+
+[dependencies]
+wit-bindgen.workspace = true
+
+[lints]
+workspace = true

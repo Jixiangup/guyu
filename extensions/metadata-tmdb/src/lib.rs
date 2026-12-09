@@ -8,14 +8,13 @@
 //!
 //! 搜不到明确匹配的剧时返回错误，而不是退而求其次选第一条：选错剧会把别的剧的集号当缺集去补。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
+use guyu_extension_api as guyu;
 
 use guyu::abi::types::{MediaKind, SeriesInfo, StepOutput};
-
 use guyu::abi::{http, kv, log};
+use guyu::{CallContext, StepInput, StepResult};
 use serde_json::Value;
 use url::Url;
-// MediaKind、SeriesInfo 由 generate! 宏在 crate 根导出。
 
 struct Component;
 
@@ -239,8 +238,12 @@ fn lookup(title: String, kind: MediaKind, params: String) -> Result<SeriesInfo, 
     })
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Query(query) = input else {
             return Ok(StepResult::Failed("metadata-tmdb 只接受 query".into()));
         };
@@ -249,10 +252,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("metadata-tmdb 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

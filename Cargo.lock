@@ -1210,6 +1210,7 @@ dependencies = [
  "gpui-kit",
  "guyu-api",
  "guyu-client",
+ "guyu-ui",
  "reqwest",
  "serde",
  "serde_json",
@@ -3664,35 +3665,39 @@ dependencies = [
 name = "guyu-decider-ai"
 version = "0.1.0"
 dependencies = [
- "serde",
+ "guyu-extension-api",
  "serde_json",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]
 name = "guyu-decider-auto"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]
 name = "guyu-decider-user-choice"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
- "wit-bindgen 0.64.0",
+ "guyu-extension-api",
 ]
 
 [[package]]
 name = "guyu-downloader-openlist"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "guyu-extension-api"
+version = "0.1.0"
+dependencies = [
  "wit-bindgen 0.64.0",
 ]
 
@@ -3700,59 +3705,65 @@ dependencies = [
 name = "guyu-metadata-tmdb"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
  "url",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]
 name = "guyu-notifier-jellyfin"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]
 name = "guyu-publisher-openlist"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]
 name = "guyu-search-pansou"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
  "url",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]
 name = "guyu-transfer-quark"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "serde",
  "serde_json",
  "url",
- "wit-bindgen 0.64.0",
+]
+
+[[package]]
+name = "guyu-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
 ]
 
 [[package]]
 name = "guyu-validator-pansou"
 version = "0.1.0"
 dependencies = [
+ "guyu-extension-api",
  "regex",
- "serde",
  "serde_json",
  "url",
- "wit-bindgen 0.64.0",
 ]
 
 [[package]]

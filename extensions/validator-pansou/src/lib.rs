@@ -16,13 +16,13 @@
 //! 支持 S01E201、EP201、第201集、201.mkv 四种形式。
 //! 本扩展为同步纯逻辑：网络一律走宿主注入的 `http.fetch`。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
-
-use guyu::abi::types::{Candidate, SearchQuery, StepOutput};
+use guyu_extension_api as guyu;
 
 use std::{cmp::Reverse, collections::HashSet, path::Path, sync::LazyLock};
 
+use guyu::abi::types::{Candidate, SearchQuery, StepOutput};
 use guyu::abi::{http, kv, log};
+use guyu::{CallContext, StepInput, StepResult};
 use regex::Regex;
 use serde_json::{Value, json};
 use url::Url;
@@ -586,8 +586,12 @@ fn validate(q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>
     Ok(dedup(candidates))
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Candidates(batch) = input else {
             return Ok(StepResult::Failed(
                 "validator-pansou 只接受 candidates".into(),
@@ -598,10 +602,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("validator-pansou 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

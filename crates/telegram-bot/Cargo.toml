@@ -3,6 +3,7 @@ name = "telegram-bot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [lib]
 name = "telegram_bot"

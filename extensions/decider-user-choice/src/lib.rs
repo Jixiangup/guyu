@@ -8,11 +8,11 @@
 //! 按 params 处理，本扩展不参与。
 //! 候选为空时返回 `RejectAll("没有候选")`，避免前端出现空选择列表。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
-
-use guyu::abi::types::Candidate;
+use guyu_extension_api as guyu;
 
 use guyu::abi::log;
+use guyu::abi::types::Candidate;
+use guyu::{CallContext, StepInput, StepResult};
 
 struct Component;
 
@@ -27,8 +27,12 @@ fn decide(candidates: &[Candidate], params: &str) -> Result<(), String> {
     Ok(())
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::Candidates(batch) = input else {
             return Ok(StepResult::Failed(
                 "decider-user-choice 只接受 candidates".into(),
@@ -39,10 +43,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("decider-user-choice 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

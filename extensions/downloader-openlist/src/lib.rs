@@ -7,9 +7,7 @@
 //! 3. 下载 URL = {OPENLIST_URL}/p{挂载路径}(sign 非空时带 ?sign=),由宿主流式搬运;
 //! 4. 云上 size 与实际字节数不符时报错跳过;清单 size 不符仅告警。
 
-wit_bindgen::generate!({ path: "../../wit", world: "extension" });
-
-use guyu::abi::types::{CloudFile, DownloadedFile, StepOutput};
+use guyu_extension_api as guyu;
 
 use std::fmt::Write as _;
 
@@ -17,7 +15,8 @@ use guyu::abi::filesystem;
 use guyu::abi::http;
 use guyu::abi::kv;
 use guyu::abi::log;
-// CloudFile / DownloadedFile 由 generate! 宏在 crate 根直接导出,无需再 use。
+use guyu::abi::types::{CloudFile, DownloadedFile, StepOutput};
+use guyu::{CallContext, StepInput, StepResult};
 
 struct Component;
 
@@ -310,8 +309,12 @@ fn download(files: Vec<CloudFile>) -> Result<Vec<DownloadedFile>, String> {
     Ok(downloaded)
 }
 
-impl Guest for Component {
-    fn run(input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
+impl guyu::Extension for Component {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
         let StepInput::RemoteFiles(files) = input else {
             return Ok(StepResult::Failed(
                 "downloader-openlist 只接受 remote-files".into(),
@@ -322,10 +325,6 @@ impl Guest for Component {
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }
-
-    fn act(name: String, _ctx: CallContext) -> Result<String, String> {
-        Err(format!("downloader-openlist 没有动作 {name}"))
-    }
 }
 
-export!(Component);
+guyu::register_extension!(Component);

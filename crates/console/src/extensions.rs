@@ -1,16 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Task, Window,
     component::{
-        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
+        Disableable as _, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         form::{Field, Form},
         h_flex,
         input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState},
-        scroll::ScrollableElement as _,
         select::{Select, SelectItem, SelectState},
         v_flex,
     },
@@ -24,6 +23,7 @@ use guyu_api::{
 use serde_json::{Map, Number, Value};
 
 use guyu_client::{Client, ClientError, ExtensionConfigStatus, ExtensionGrants};
+use guyu_ui::{Feedback, Heading, MutedText, PageHeader};
 
 const PAGE_SIZE: usize = 20;
 
@@ -52,7 +52,7 @@ enum Operation {
 }
 
 #[derive(Default)]
-struct Feedback {
+struct OperationFeedback {
     message: Option<String>,
     error: Option<String>,
 }
@@ -62,9 +62,9 @@ struct ExtensionDetail {
     config: ExtensionConfigStatus,
     fields: Vec<Setting>,
     grants: Load<GrantDraft>,
-    config_feedback: Feedback,
-    grant_feedback: Feedback,
-    action_feedback: Feedback,
+    config_feedback: OperationFeedback,
+    grant_feedback: OperationFeedback,
+    action_feedback: OperationFeedback,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -242,7 +242,7 @@ impl Extensions {
         let Some(detail) = self.detail_mut() else {
             return;
         };
-        detail.config_feedback = Feedback::default();
+        detail.config_feedback = OperationFeedback::default();
         let Some(patch) = detail.config_patch(cx) else {
             cx.notify();
             return;
@@ -308,7 +308,7 @@ impl Extensions {
         }
         let extension_id = detail.declaration.name.clone();
         let grants = grants.edited.clone();
-        detail.grant_feedback = Feedback::default();
+        detail.grant_feedback = OperationFeedback::default();
         let client = self.client.clone();
         self.operation = Some(Operation::SaveGrants);
         self.request = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
@@ -341,7 +341,7 @@ impl Extensions {
         let Some(detail) = self.detail_mut() else {
             return;
         };
-        detail.action_feedback = Feedback::default();
+        detail.action_feedback = OperationFeedback::default();
         let extension_id = detail.declaration.name.clone();
         let client = self.client.clone();
         self.operation = Some(Operation::RunAction(action_id.clone()));
@@ -424,7 +424,7 @@ impl Extensions {
                 grants.edited.remove(capability_id);
             }
         }
-        detail.grant_feedback = Feedback::default();
+        detail.grant_feedback = OperationFeedback::default();
         cx.notify();
     }
 
@@ -437,17 +437,22 @@ impl Extensions {
         {
             setting.reset = !setting.reset;
             setting.error = None;
-            detail.config_feedback = Feedback::default();
+            detail.config_feedback = OperationFeedback::default();
             cx.notify();
         }
     }
 
     fn render_list(&self, cx: &Context<Self>) -> AnyElement {
         match &self.list {
-            Load::Loading => secondary("正在读取已加载的扩展", cx).into_any_element(),
-            Load::Failed(error) => problem(error.clone(), cx).into_any_element(),
+            Load::Loading => {
+                MutedText::new("extensions-loading", "正在读取已加载的扩展").into_any_element()
+            }
+            Load::Failed(error) => {
+                Feedback::error("extensions-list-error", error.clone()).into_any_element()
+            }
             Load::Ready(list) if list.is_empty() => {
-                secondary("这台服务器没有已加载的扩展。", cx).into_any_element()
+                MutedText::new("extensions-empty", "这台服务器没有已加载的扩展。")
+                    .into_any_element()
             }
             Load::Ready(list) => {
                 let start = self.list_page * PAGE_SIZE;
@@ -477,9 +482,9 @@ impl Extensions {
                                             cx.notify();
                                         })),
                                 )
-                                .child(secondary(
+                                .child(MutedText::new(
+                                    "extensions-page-range",
                                     format!("第 {}–{} 项，共 {} 项", start + 1, end, list.len()),
-                                    cx,
                                 ))
                                 .child(
                                     Button::new("extensions-next-page")
@@ -519,12 +524,13 @@ impl Extensions {
                 ),
             )
             .child(match &selection.detail {
-                Load::Loading => secondary("正在读取扩展详情", cx).into_any_element(),
+                Load::Loading => MutedText::new("extension-detail-loading", "正在读取扩展详情")
+                    .into_any_element(),
                 Load::Failed(error) => {
                     let id = selection.extension_id.clone();
                     v_flex()
                         .gap_2()
-                        .child(problem(error.clone(), cx))
+                        .child(Feedback::error("extension-detail-error", error.clone()))
                         .child(
                             h_flex().child(
                                 Button::new("extension-retry").label("重新读取").on_click(
@@ -541,8 +547,12 @@ impl Extensions {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(heading(detail.declaration.label.clone()))
-                            .child(secondary(
+                            .child(Heading::page(
+                                "extension-detail-heading",
+                                detail.declaration.label.clone(),
+                            ))
+                            .child(MutedText::new(
+                                "extension-detail-meta",
                                 format!(
                                     "{} · ABI {} · {} → {}",
                                     detail.declaration.name,
@@ -550,7 +560,6 @@ impl Extensions {
                                     detail.declaration.input.as_str(),
                                     detail.declaration.output.as_str()
                                 ),
-                                cx,
                             )),
                     )
                     .child(self.render_config(detail, cx))
@@ -572,9 +581,12 @@ impl Extensions {
 
         v_flex()
             .gap_3()
-            .child(section("配置"))
+            .child(Heading::section("extension-config-heading", "配置"))
             .when(detail.fields.is_empty(), |content| {
-                content.child(secondary("这个扩展没有配置项。", cx))
+                content.child(MutedText::new(
+                    "extension-config-empty",
+                    "这个扩展没有配置项。",
+                ))
             })
             .children(detail.fields.iter().map(|field| {
                 let group = field.declaration.group.as_deref();
@@ -583,7 +595,13 @@ impl Extensions {
                 v_flex()
                     .gap_2()
                     .when_some(group.filter(|_| show_group), |row, group| {
-                        row.child(section(group.to_owned()))
+                        row.child(Heading::section(
+                            SharedString::from(format!(
+                                "extension-group-{}-{}",
+                                group, field.declaration.key
+                            )),
+                            group.to_owned(),
+                        ))
                     })
                     .child(Form::new().child(self.render_field(field, &detail.config, busy, cx)))
             }))
@@ -601,7 +619,7 @@ impl Extensions {
                     ),
                 )
             })
-            .child(detail.config_feedback.render(cx))
+            .child(detail.config_feedback.render("extension-config-feedback"))
     }
 
     fn render_field(
@@ -652,7 +670,10 @@ impl Extensions {
                     .gap_1()
                     .child(control)
                     .when_some(setting.error.clone(), |content, error| {
-                        content.child(problem(error, cx))
+                        content.child(Feedback::error(
+                            SharedString::from(format!("extension-field-error-{key}")),
+                            error,
+                        ))
                     })
                     .when(secret || has_value || setting.reset, |content| {
                         content.child(
@@ -660,13 +681,13 @@ impl Extensions {
                                 .flex_wrap()
                                 .gap_2()
                                 .when(secret, |row| {
-                                    row.child(secondary(
+                                    row.child(MutedText::new(
+                                        SharedString::from(format!("extension-secret-state-{key}")),
                                         if configured {
                                             "已设置，留空保留"
                                         } else {
                                             "未设置"
                                         },
-                                        cx,
                                     ))
                                 })
                                 .when(has_value || setting.reset, |row| {
@@ -697,9 +718,9 @@ impl Extensions {
                         )
                     })
                     .when(setting.reset, |content| {
-                        content.child(secondary(
+                        content.child(MutedText::new(
+                            SharedString::from(format!("extension-reset-hint-{key}")),
                             "保存时移除此处的覆盖值。服务器可能继续使用默认值或其他配置来源。",
-                            cx,
                         ))
                     }),
             )
@@ -710,10 +731,14 @@ impl Extensions {
         let saving = self.operation == Some(Operation::SaveGrants);
         v_flex()
             .gap_3()
-            .child(section("授权"))
+            .child(Heading::section("extension-grant-heading", "授权"))
             .child(match &detail.grants {
-                Load::Loading => secondary("正在读取授权", cx).into_any_element(),
-                Load::Failed(error) => problem(error.clone(), cx).into_any_element(),
+                Load::Loading => {
+                    MutedText::new("extension-grants-loading", "正在读取授权").into_any_element()
+                }
+                Load::Failed(error) => {
+                    Feedback::error("extension-grants-error", error.clone()).into_any_element()
+                }
                 Load::Ready(grants) => v_flex()
                     .gap_3()
                     .children(
@@ -732,7 +757,7 @@ impl Extensions {
                                 .on_click(cx.listener(|view, _, _, cx| view.save_grants(cx))),
                         ),
                     )
-                    .child(detail.grant_feedback.render(cx))
+                    .child(detail.grant_feedback.render("extension-grant-feedback"))
                     .into_any_element(),
             })
     }
@@ -766,9 +791,15 @@ impl Extensions {
         v_flex()
             .gap_2()
             .child(div().child(request.id.clone()))
-            .child(secondary("选中允许访问的主机及其子域名。", cx))
+            .child(MutedText::new(
+                SharedString::from(format!("extension-grant-hint-{id}")),
+                "选中允许访问的主机及其子域名。",
+            ))
             .when(hosts.is_empty(), |column| {
-                column.child(secondary("先配置服务地址，再选择允许访问的主机。", cx))
+                column.child(MutedText::new(
+                    SharedString::from(format!("extension-grant-empty-{id}")),
+                    "先配置服务地址，再选择允许访问的主机。",
+                ))
             })
             .children(hosts.into_iter().map(|host| {
                 let id = id.clone();
@@ -799,7 +830,9 @@ impl Extensions {
     }
 
     fn render_actions(&self, detail: &ExtensionDetail, cx: &Context<Self>) -> impl IntoElement {
-        v_flex().gap_3().child(section("操作"))
+        v_flex()
+            .gap_3()
+            .child(Heading::section("extension-actions-heading", "操作"))
             .child(h_flex().flex_wrap().gap_2().children(detail.declaration.actions.iter().map(|action| {
                 let id = action.id.clone();
                 let label = action.label.clone();
@@ -808,43 +841,28 @@ impl Extensions {
                     .disabled(self.operation.is_some())
                     .on_click(cx.listener(move |view, _, _, cx| view.run_action(id.clone(), label.clone(), cx)))
             })))
-            .child(detail.action_feedback.render(cx))
+            .child(detail.action_feedback.render("extension-action-feedback"))
     }
 }
 
 impl Render for Extensions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match &self.selection {
+        match &self.selection {
             Some(selection) => self.render_detail(selection, cx),
             None => v_flex()
                 .gap_4()
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .gap_2()
-                        .child(heading("扩展"))
-                        .child(
-                            Button::new("extensions-refresh")
-                                .ghost()
-                                .label("刷新")
-                                .disabled(matches!(self.list, Load::Loading))
-                                .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
-                        ),
+                    PageHeader::new("extensions-header", "扩展").action(
+                        Button::new("extensions-refresh")
+                            .ghost()
+                            .label("刷新")
+                            .disabled(matches!(self.list, Load::Loading))
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                    ),
                 )
                 .child(self.render_list(cx))
                 .into_any_element(),
-        };
-        v_flex().flex_1().min_h_0().min_w_0().child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .id(SharedString::from(self.selection.as_ref().map_or_else(
-                    || "extensions-list".into(),
-                    |selection| format!("extension-detail-{}", selection.extension_id),
-                )))
-                .child(div().p_6().child(body)),
-        )
+        }
     }
 }
 
@@ -864,9 +882,9 @@ impl ExtensionDetail {
             },
             fields: Vec::new(),
             grants,
-            config_feedback: Feedback::default(),
-            grant_feedback: Feedback::default(),
-            action_feedback: Feedback::default(),
+            config_feedback: OperationFeedback::default(),
+            grant_feedback: OperationFeedback::default(),
+            action_feedback: OperationFeedback::default(),
             _subscriptions: Vec::new(),
         };
         detail.replace_config(config, window, cx);
@@ -1088,16 +1106,18 @@ impl SettingControl {
     }
 }
 
-impl Feedback {
-    fn render(&self, cx: &App) -> impl IntoElement {
+impl OperationFeedback {
+    fn render(&self, id: &'static str) -> impl IntoElement {
         v_flex()
             .gap_1()
-            .when_some(self.error.clone(), |block, error| {
-                block.child(problem(error, cx))
-            })
-            .when_some(self.message.clone(), |block, message| {
-                block.child(secondary(message, cx))
-            })
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| Feedback::error(SharedString::from(format!("{id}-error")), error)),
+            )
+            .children(self.message.clone().map(|message| {
+                Feedback::success(SharedString::from(format!("{id}-message")), message)
+            }))
     }
 }
 
@@ -1151,29 +1171,4 @@ fn display_value(value: Option<&Value>) -> String {
         Some(Value::String(text)) => text.clone(),
         Some(value) => value.to_string(),
     }
-}
-
-fn heading(text: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .text_xl()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
-}
-
-fn section(text: impl Into<SharedString>) -> impl IntoElement {
-    div().font_weight(FontWeight::SEMIBOLD).child(text.into())
-}
-
-fn secondary(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
-}
-
-fn problem(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().danger)
-        .child(text.into())
 }
