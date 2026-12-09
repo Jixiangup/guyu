@@ -58,7 +58,7 @@ config:
 
 ## 共同的 WIT 入口
 
-`wit/worlds.wit` 的 `extension` world 导出两个函数。
+`wit/worlds.wit` 的 `extension` world 导出两个函数。宿主通过 `wasmtime::component::bindgen!` 生成绑定，扩展通过 `wit-bindgen` 生成绑定。两端使用同一份 WIT。
 
 | 入口 | 用途 |
 | --- | --- |

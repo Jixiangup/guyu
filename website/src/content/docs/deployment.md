@@ -1,139 +1,54 @@
 ---
-title: 部署
-description: 把引擎和三件套（Jellyfin / PanSou / OpenList）装到一台常开的机器上。
+title: 部署 Guyu
+description: 部署宿主、按方案接入外部服务，并让客户端安全访问 Guyu API。
 group: 部署
 groupOrder: 4
 order: 1
-updated: 2026.12.07
+updated: 2026.12.09
 ---
 
-部署目标是一台常开的 Linux 机器：媒体库在本地磁盘，Jellyfin 对外提供播放，PanSou 提供搜索，OpenList 负责把网盘文件拉下来，谷雨把整条链路串起来。
+## 部署宿主
 
-> **状态**：三件套的 Compose 已经在一台 Ubuntu 主机上跑起来了；引擎本体的容器镜像还没落地（M4）。下面第三节是草案，**未实测**，等 M4 做完会替换成实际在跑的配置。
-
-本文示例统一用文档保留地址和默认端口：主机 `192.0.2.10`，Jellyfin `8096`、PanSou `8888`、OpenList `5244`。换成你自己的地址即可。
-
-## 1. 三件套
-
-各自一份 `compose.yaml`，放在 `/opt/docker/<服务名>/`，数据和配置也放同一目录下，便于整体备份。
-
-```yaml
-# /opt/docker/jellyfin/compose.yaml
-services:
-  jellyfin:
-    image: jellyfin/jellyfin:latest
-    container_name: jellyfin
-    restart: unless-stopped
-    network_mode: host
-    volumes:
-      - ./config:/config
-      - ./cache:/cache
-      - /data/media/jellyfin:/media:ro
-```
-
-```yaml
-# /opt/docker/pansou/compose.yaml
-services:
-  pansou:
-    image: ghcr.io/fish2018/pansou:latest
-    container_name: pansou
-    restart: unless-stopped
-    network_mode: host
-    env_file: .env          # 认证信息放这里，权限 600
-```
-
-```yaml
-# /opt/docker/openlist/compose.yaml
-services:
-  openlist:
-    image: openlistteam/openlist:latest
-    container_name: openlist
-    restart: unless-stopped
-    network_mode: host
-    volumes:
-      - ./data:/opt/openlist/data
-```
-
-启动与排障：
+Guyu 可单独运行 HTTP API。CLI、Telegram 机器人和自建客户端都连接这个接口。从源码安装时，先准备 Rust 和扩展工具链。从仓库根目录执行以下命令。 [工具链与扩展安装](/docs/quickstart/)
 
 ```sh
-cd /opt/docker/<服务名> && docker compose up -d
-cd /opt/docker/<服务名> && docker compose logs -f
+./scripts/build-extensions.sh
+cargo run -p guyu-cli -- doctor
+cargo build --release --locked -p guyu
+./target/release/guyu
 ```
 
-## 2. 初始化
+宿主默认监听 `127.0.0.1:5266`。由进程管理器启动时，指定工作目录或通过环境变量设置绝对路径。为长期运行的实例设置随机的 `GUYU_API_KEY`，并为以下目录保留所需读写权限。 [配置参考](/docs/configuration/)
 
-1. **Jellyfin**：浏览器打开 `http://192.0.2.10:8096`，选中文、建管理员账号，添加两个媒体库——「电视节目」指向 `/media/tv`，「电影」指向 `/media/movies`，元数据语言选中文。
-2. **OpenList**：打开 `http://192.0.2.10:5244`，登录后「存储 → 添加」，挂载你的夸克网盘（`Quark` 填网页 Cookie，或 `QuarkTV` 扫码）；再到「设置 → 其他」复制 API Token，填进谷雨的 `.env`。
-3. **PanSou**：认证在服务端 `.env` 里，谷雨用同一组账号密码调 `/api/auth/login` 换 Token。
+| 变量 | 部署时注意 |
+| --- | --- |
+| `STATE_DIR` | 持久保存 SQLite 数据，包括任务、配置和能力批准。升级前备份。 |
+| `EXTENSIONS_DIR` | 每个扩展一个子目录，保留 `manifest.yaml` 与对应的 `.wasm` 组件。替换后用 `doctor` 自检并重启宿主。 |
+| `STAGING_DIR` | 下载暂存目录，需要写权限和足够的磁盘空间。 |
+| `MEDIA_ROOT` | 媒体库目录，需要写权限。与 Jellyfin 共享磁盘时，两端可使用不同的挂载路径。 |
 
-三件套都在跑之后，用 `curl` 各打一次健康检查，能返回 200 再往下。
+## 按所选扩展接入外部服务
 
-## 3. 引擎（草案，未实测）
+只部署方案用到的服务。已经有实例时，直接在 Guyu 里配置可达的服务地址和凭据，再按扩展分别批准能力。第三方宿主、容器和存储驱动的安装流程由各项目维护。 [配置与授权](/docs/configuration/#配置并批准扩展)
 
-宿主需要同时访问三个内网服务，还要能出网到夸克，并向接入方暴露 HTTP 接口。引擎镜像还没发布（M4 落地），下面按"自己构建镜像"来写，`image` 换成你实际构建出的 tag。
+| 服务 | 何时需要 | Guyu 侧配置 | 上游安装 |
+| --- | --- | --- | --- |
+| PanSou | 方案用 `search-pansou` 或 `validator-pansou` 搜索或校验候选。 | `PANSOU_BASE_URL`。开启认证时配置 `PANSOU_USER` 和 `PANSOU_PASSWORD`。 | [PanSou 官方仓库](https://github.com/fish2018/pansou) |
+| OpenList | 方案通过 `downloader-openlist` 下载，或通过 `publisher-openlist` 发布到另一台机器。 | `OPENLIST_URL`、`OPENLIST_TOKEN`。下载使用 `OPENLIST_ROOT`，远端发布使用 `PUBLISH_OPENLIST_ROOT`。 | [OpenList 官方安装文档](https://doc.oplist.org/guide/installation/docker) |
+| Jellyfin | 方案用 `notifier-jellyfin` 触发扫描并验证索引。 | `JELLYFIN_URL`、`JELLYFIN_API_KEY`、`JELLYFIN_MEDIA_ROOT`。最后一项是 Jellyfin 视角的目录。 | [Jellyfin 官方安装文档](https://jellyfin.org/docs/general/installation/container/) |
 
-```yaml
-# /opt/docker/guyu/compose.yaml
-services:
-  guyu:
-    image: guyu:0.1.0
-    container_name: guyu
-    restart: unless-stopped
-    env_file: .env          # 含 GUYU_API_KEY，权限 600
-    environment:
-      MEDIA_ROOT: /library
-      STATE_DIR: /state
-      STAGING_DIR: /staging
-      EXTENSIONS_DIR: /extensions
-      GUYU_LISTEN_ADDR: 0.0.0.0:5266
-    ports:
-      - "127.0.0.1:5266:5266"
-    volumes:
-      - /data/media/jellyfin:/library
-      - ./state:/state
-      - ./staging:/staging
-      - ./extensions:/extensions:ro
-```
+如果共享的是同一个媒体库，Guyu 可能通过 `/library` 写文件，Jellyfin 则通过 `/media` 读取。此时 `MEDIA_ROOT=/library`，`JELLYFIN_MEDIA_ROOT=/media`。媒体库位于另一台机器时，按方案配置发布步骤。 [点播全流程](/docs/pipeline/)
 
-注意四点：
+## 连接客户端
 
-- `GUYU_API_KEY` 有默认值 `guyu`，但容器监听的是 `0.0.0.0`，**必须换成随机长串**（放在 `.env` 里，或首次启动后进设置页修改再重启）。容器内要监听 `0.0.0.0` 才能被端口映射访问，所以把 `GUYU_LISTEN_ADDR` 设成 `0.0.0.0:5266`；对外的范围由 `ports` 左边的地址决定，上面只映射到宿主机本机；
-- `/library` 要**读写**（整理阶段写入）；Jellyfin 那边挂同一个目录但只读；
-- `EXTENSIONS_DIR` 里放构建好的扩展目录，每个扩展一个子目录，含 `.wasm` 和 `manifest.yaml`；
-- 容器内路径和 `JELLYFIN_MEDIA_ROOT` 必须对得上：Jellyfin 看到的是 `/media/tv/...`，而谷雨写的是 `/library/tv/...`，所以 `JELLYFIN_MEDIA_ROOT=/media`、`MEDIA_ROOT=/library`。
+同机客户端使用默认的回环地址。跨机器部署时，把 `GUYU_LISTEN_ADDR` 设为客户端可达的内网地址，或让反向代理转发到 Guyu。对外入口由反向代理终止 TLS 并限制访问。使用 WebSocket 或 SSE 时，按接入指南配置代理的升级请求和响应缓冲。Telegram 等接入方自行配置访问外部平台所需的网络和代理。 [HTTP 与事件接入](/docs/integration/)
 
-## 4. 出网与接入方
-
-宿主自己只需要三类网络：
-
-- 出网到夸克、PanSou 的插件源，都能直连；
-- 访问内网的 Jellyfin / PanSou / OpenList；
-- 对接入方暴露 `GUYU_LISTEN_ADDR` 指定的 HTTP 端口。
-
-**接入方自己负责出网。** Telegram bot、社区前端这类接入方是独立进程，宿主不内置任何聊天平台，也不替它们代理流量。如果接入方所在网络访问 `api.telegram.org` 这类外部服务需要代理，把代理配在接入方进程上，不要配给宿主。接入方怎么调用宿主，见[接入方开发指南](/docs/integration/)。
-
-**别把宿主直接暴露到公网。** HTTP 接口只靠 `GUYU_API_KEY` 一道认证，也没有 TLS，默认的 `127.0.0.1:5266` 只接受本机连接。接入方和宿主不在同一台机器时：
-
-- 优先放在内网或 WireGuard 隧道里，只让接入方所在的网段访问；
-- 必须经过公网时，前面放反向代理，由它终止 TLS、做额外的访问控制，再转发到宿主；
-- 浏览器页面（设置页 `/settings`）要访问宿主，也只能经过这样的反向代理：设置页用「输 API Key 登录 → 会话 Cookie」认证，不依赖 `Authorization` 头。
-
-如果注册了 Webhook，宿主会向调用方指定的地址发请求，容器的出站网络范围就是它的网络边界，按需限制。
-
-PanSou 的 Telegram 频道源是 PanSou 自己的出网，与谷雨宿主无关：需要给 PanSou 容器单独配代理才会返回 `tg.reachable: true`，否则只有插件源可用。
-
-## 5. 镜像
-
-直连 Docker Hub 不稳的环境用加速前缀：`m.daocloud.io/docker.io/...`、`m.daocloud.io/ghcr.io/...`。
-
-## 6. 升级与回退
+从客户端所在机器执行健康检查，再用实例的 `GUYU_API_KEY` 读取任务列表。把以下示例 URL 替换成实际访问地址。
 
 ```sh
-cd /opt/docker/<服务名>
-docker compose pull && docker compose up -d
+GUYU_URL=http://127.0.0.1:5266
+curl --fail "$GUYU_URL/healthz"
+curl --fail -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/tasks?limit=1"
 ```
 
-升级前备份 compose 目录和 `/data/media/jellyfin` 的目录结构（媒体文件本身不必复制）。回退就是把 `compose.yaml` 里的镜像 tag 改回上一个版本再 `up -d`——所以**不要用 `latest`**，固定版本号才能回退。
-
-对谷雨自己那两个卷也要留个心眼：`state/` 里有 SQLite 任务状态，`staging/` 是下载暂存，出问题先看大小和权限，再决定删不删。
+服务和鉴权验证通过后，按快速开始提交一次任务，确认方案所用的外部服务和扩展都能工作。 [运行第一次点播](/docs/quickstart/) · [运行与排障](/docs/operations/)

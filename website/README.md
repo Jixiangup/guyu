@@ -107,4 +107,4 @@ order: 7
 
 侧边栏按 `order` 升序排列，URL 是 `/docs/<文件名>/`。站内链接带尾斜杠：`[配置](/docs/configuration/)`。
 
-内容分工和写作约定见仓库根 `.rules` 的「文档指南」：这里写"怎么用它"，架构与里程碑留在仓库根 `DESIGN.md`，API 契约留 rustdoc。
+文档写作约定见仓库根 [AGENTS.md](../AGENTS.md) 的「文档指南」。站点维护使用指南与架构说明，API 契约由 rustdoc 维护。

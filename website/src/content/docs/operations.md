@@ -70,7 +70,7 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
 
 按顺序核对：
 
-1. 文件真的写进 `MEDIA_ROOT` 了吗（宿主机上看 `/data/media/jellyfin/tv/<剧名>/Season 01/`）；
+1. 检查文件是否写入 `MEDIA_ROOT` 对应的目录。电视节目默认位于 `MEDIA_ROOT/tv/<剧名>/Season 01/`。
 2. Jellyfin 容器里 `/media` 挂的是不是同一个目录；
 3. `JELLYFIN_MEDIA_ROOT` 写的是 **Jellyfin 视角**的路径，不是宿主机的路径；
 4. 手动在 Jellyfin 里触发一次「扫描媒体库」，如果手动能扫到，说明是通知环节的问题，不是文件问题。

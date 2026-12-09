@@ -122,7 +122,7 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" http://127.0.0.1:5266/api/v1/ta
 
 缺少 token 或 token 不对返回 401。任务能否一路走到 `done` 取决于第 4 节的凭据与能力批准，扩展调用被拒时可从任务查询失败原因。事件订阅、Webhook、幂等与错误处理见[接入方开发指南](/docs/integration/)，全部接口见 [API 参考](/api/)。
 
-**这一步依赖真实凭据。** 原调度实现于 2026-12-08 在 xuwe-250 的三件套上跑通了第 201、202 集：转存 → 下载 → 发布到 NAS → Jellyfin 索引完成。失败时先看[运行与排障](/docs/operations/)，不要先去改代码。
+**这一步依赖真实凭据与扩展授权。** 失败时先按任务状态确认发生问题的步骤。 [运行与排障](/docs/operations/)
 
 ## 完成标志
 
