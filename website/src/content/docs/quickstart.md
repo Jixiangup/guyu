@@ -33,6 +33,8 @@ cargo install wasm-tools
 ./scripts/build-extensions.sh
 ```
 
+Windows PowerShell 使用等价脚本 `.\scripts\build-extensions.ps1`，参数与 bash 版一致（不带参数构建全部，传扩展名只构建指定的）。
+
 脚本会为每个扩展打印构建过程，产物装到安装目录 `dist/extensions/<扩展名>/`，一个扩展目录里放两样东西：
 
 ```text

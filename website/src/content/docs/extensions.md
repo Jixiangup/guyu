@@ -114,7 +114,7 @@ guyu::register_extension!(MySearch);
 2. 在 `src/lib.rs` 实现 `guyu::Extension`，并用 `guyu::register_extension!` 注册类型。不要自己写 `wit_bindgen::generate!`，也不要复制 `wit/`。
 3. 写 `manifest.yaml`，声明产物、配置和需要的能力，`kind` 使用已有的宿主适配。
 4. 把 crate 加进仓库根 `Cargo.toml` 的 `members`。
-5. 在仓库根执行 `./scripts/build-extensions.sh`，将产物装到 `dist/extensions/<name>/`。
+5. 在仓库根执行 `./scripts/build-extensions.sh`（Windows PowerShell 用 `.\scripts\build-extensions.ps1`），将产物装到 `dist/extensions/<name>/`。
 6. 执行 `cargo run -p guyu-cli -- doctor`，确认有 `[ok] <name>`。选入方案后，还要保存配置并批准声明的能力。
 
 ## 本地开发热更新
