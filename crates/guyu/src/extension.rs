@@ -14,8 +14,8 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
 use guyu_api::{
-    ExtensionCatalogSnapshot, ExtensionSummary, InstallResult, PublishExtensionResult,
-    ReloadExtensionsResult,
+    CatalogVersion, ExtensionCatalogSnapshot, ExtensionSummary, InstallResult,
+    PublishExtensionResult, ReloadExtensionsResult,
 };
 use guyu_core::{
     ABI, AuthorizeError, Candidate, CapabilityRequest, CloudFile, ConfigValueType, Decision,
@@ -31,7 +31,7 @@ use guyu_wasm_abi as abi;
 use guyu_wasm_abi::extension::guyu::abi::types as wit;
 
 use crate::config::Config;
-use crate::installer::InstallerError;
+use crate::installer::{InstallerError, StagedPublish};
 use crate::manifests::{LoadedManifest, load_manifests};
 use crate::state::State;
 
@@ -549,18 +549,19 @@ pub struct ActivationReport {
     pub changed: bool,
 }
 
-/// 预检、发布或激活失败。`PublishedNotActive` 明确区分「磁盘已换、内存未激活」的中间状态。
+/// 预检、发布或激活失败。发布只有「磁盘与内存都成功」才算成功，不存在落盘后未激活的返回态。
 #[derive(Debug)]
 pub enum PublishError {
-    /// 预检失败：磁盘与内存都没有改变，调用方可修正后重试。
+    /// 预检或提交失败；磁盘与内存都已经回滚到调用前的版本。
     Rejected { code: &'static str, message: String },
-    /// 包已原子发布到安装目录，但内存快照没有提交；重启或重新加载可再次激活。
-    PublishedNotActive {
-        code: &'static str,
-        message: String,
-        path: PathBuf,
+    /// 调用方声明的目录版本已变化；HTTP 层返回 409 并带上当前实例号与修订号。
+    CatalogChanged {
+        /// 当前宿主进程实例号。
+        instance_id: String,
+        /// 当前目录修订号。
+        revision: u64,
     },
-    /// 本地存储、配置或状态读取失败。
+    /// 本地存储、配置、状态读取或磁盘回滚失败；需要人工核查安装目录。
     Storage(String),
 }
 
@@ -568,7 +569,8 @@ impl PublishError {
     /// 稳定的错误码，HTTP 层据此决定状态码。
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Rejected { code, .. } | Self::PublishedNotActive { code, .. } => code,
+            Self::Rejected { code, .. } => code,
+            Self::CatalogChanged { .. } => "extension_catalog_changed",
             Self::Storage(_) => "extension_storage_error",
         }
     }
@@ -576,9 +578,8 @@ impl PublishError {
     /// 给人看的错误说明。
     pub fn message(&self) -> &str {
         match self {
-            Self::Rejected { message, .. }
-            | Self::PublishedNotActive { message, .. }
-            | Self::Storage(message) => message,
+            Self::Rejected { message, .. } | Self::Storage(message) => message,
+            Self::CatalogChanged { .. } => "扩展目录已变化，请重新读取目录后重试",
         }
     }
 
@@ -976,6 +977,7 @@ impl LoadedExtension {
 pub struct ExtensionSnapshot {
     extensions: BTreeMap<String, Arc<LoadedExtension>>,
     defaults: HashMap<ExtensionKind, String>,
+    instance_id: String,
     revision: u64,
     catalog: Arc<ExtensionCatalogSnapshot>,
 }
@@ -984,9 +986,11 @@ impl ExtensionSnapshot {
     fn build(
         extensions: BTreeMap<String, Arc<LoadedExtension>>,
         defaults: HashMap<ExtensionKind, String>,
+        instance_id: String,
         revision: u64,
     ) -> Self {
         let catalog = Arc::new(ExtensionCatalogSnapshot {
+            instance_id: instance_id.clone(),
             revision,
             extensions: extensions
                 .values()
@@ -1001,14 +1005,28 @@ impl ExtensionSnapshot {
         Self {
             extensions,
             defaults,
+            instance_id,
             revision,
             catalog,
         }
     }
 
-    /// 本快照的目录修订号；内容相同的重复发布不会改变它。
+    /// 生成该目录的宿主进程实例号；宿主重启后会变化。
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// 本快照的目录修订号；内容相同的重复发布不会改变它，宿主重启后从 1 重新开始。
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// 本快照的完整目录版本，用于跨进程比较。
+    pub fn catalog_version(&self) -> CatalogVersion {
+        CatalogVersion {
+            instance_id: self.instance_id.clone(),
+            revision: self.revision,
+        }
     }
 
     /// 按扩展名取已激活的扩展；拿到的 `Arc` 在快照被替换后仍然可用。
@@ -1148,7 +1166,12 @@ impl ExtensionRegistry {
             tracing::info!(extension = %name, ?kind, "已加载扩展");
             extensions.insert(name, Arc::new(extension));
         }
-        let snapshot = Arc::new(ExtensionSnapshot::build(extensions, defaults, 1));
+        let snapshot = Arc::new(ExtensionSnapshot::build(
+            extensions,
+            defaults,
+            new_instance_id(),
+            1,
+        ));
         let catalog = watch::Sender::new(snapshot.catalog());
         Ok(Self {
             snapshot: RwLock::new(snapshot),
@@ -1164,7 +1187,12 @@ impl ExtensionRegistry {
 
     /// 不含任何扩展的注册表，用于只验证 HTTP 层的测试与示例；初始修订号为 1。
     pub fn empty() -> Self {
-        let snapshot = Arc::new(ExtensionSnapshot::build(BTreeMap::new(), HashMap::new(), 1));
+        let snapshot = Arc::new(ExtensionSnapshot::build(
+            BTreeMap::new(),
+            HashMap::new(),
+            new_instance_id(),
+            1,
+        ));
         let catalog = watch::Sender::new(snapshot.catalog());
         Self {
             snapshot: RwLock::new(snapshot),
@@ -1242,88 +1270,79 @@ impl ExtensionRegistry {
         self.activate_prepared(&prepared)
     }
 
-    /// 完整本地发布：预检 → 磁盘原子发布（同名替换，坏包不覆盖上一版）→ 内存提交。
+    /// 完整本地发布：预检 → 原子换位 → 内存提交 → 删除回滚日志。
+    ///
+    /// 只有磁盘与内存都提交成功时才返回成功；提交失败会恢复上一版，调用方不会看到
+    /// 「已落盘但未激活」的中间态。`expected` 是调用方读到的目录版本，在发布临界区内复核。
     ///
     /// # Errors
-    /// 预检失败返回 [`PublishError::Rejected`] 且不落盘；落盘成功后内存提交失败返回
-    /// [`PublishError::PublishedNotActive`]，此时重启或重载可重新激活。
+    /// 预检失败、目录版本已变化、同内容重复发布以外的冲突，或磁盘回滚失败时返回错误。
+    /// 预检与提交失败时磁盘和内存都保持调用前的版本；回滚也失败时返回存储错误并保留激活日志，
+    /// 下次启动按日志继续回滚。
     pub fn publish_local(
         &self,
         package: CandidatePackage,
+        expected: Option<&CatalogVersion>,
     ) -> Result<PublishExtensionResult, PublishError> {
         // 先按清单取出名字和内容摘要：相同内容重复发布直接返回，不重新编译组件。
         let manifest = parse_manifest_bytes(&package.manifest)?;
         let name = manifest.declaration.name;
         let content_hash = package.content_hash();
-        let current = self.snapshot();
-        if let Some(existing) = current.extensions.get(&name)
+        let snapshot = self.snapshot();
+        check_catalog_version(expected, &snapshot)?;
+        if let Some(existing) = snapshot.extensions.get(&name)
             && existing.content_hash == content_hash
         {
-            return Ok(no_op_result(existing, current.revision()));
+            return Ok(no_op_result(existing, &snapshot));
         }
 
         let prepared = self.prepare_candidate(&package)?;
         let _publish = self.lock_publish()?;
         let current = self.snapshot();
+        check_catalog_version(expected, &current)?;
         if let Some(existing) = current.extensions.get(&prepared.name)
             && existing.content_hash == prepared.content_hash
         {
             // 预检期间别的发布已经提交了同一内容：仍按幂等处理，不递增修订号。
-            return Ok(no_op_result(existing, current.revision()));
+            return Ok(no_op_result(existing, &current));
         }
 
         let config = self.config_snapshot()?;
         self.check_compatibility(&current, &prepared)?;
-        let path = publish_to_install_dir(&config, &prepared.name, &package, true)
-            .map_err(map_installer_error)?;
+        let staged =
+            stage_publish(&config, &prepared.name, &package, true).map_err(map_installer_error)?;
 
-        match self.commit(&current, &prepared) {
+        match self.commit_staged_publish(&current, &prepared, &staged) {
             Ok(revision) => Ok(PublishExtensionResult {
                 name: prepared.name,
                 version: prepared.version,
                 content_hash: prepared.content_hash,
+                instance_id: current.instance_id().to_string(),
                 revision,
-                activated: true,
                 changed: true,
-                error: None,
             }),
-            Err(error) => Err(PublishError::PublishedNotActive {
-                code: error.code(),
-                message: error.message().to_string(),
-                path,
-            }),
+            Err(error) => {
+                self.rollback_after_failed_commit(&staged, &error);
+                Err(error)
+            }
         }
     }
 
-    /// 商店安装：目标目录必须不存在（沿用拒绝覆盖规则）→ 磁盘发布 → 内存激活。
+    /// 商店安装：目标目录必须不存在（沿用拒绝覆盖规则）→ 磁盘换位 → 内存激活。
     ///
-    /// 已发布但激活失败时返回 `Ok(InstallResult { restart_required: true, activation_error })`，
-    /// 让调用方明确知道文件已写入、需要重试或重启。
+    /// 只有磁盘与内存都提交成功时才返回成功；失败会恢复原状（首次安装则保持未安装）。
     ///
     /// # Errors
-    /// 候选包无效或预检/落盘失败时返回错误；落盘前失败磁盘与内存都不变。
+    /// 候选包无效、目录版本已变化、扩展已安装或磁盘/激活失败时返回错误。
     pub fn install_store_package(
         &self,
         package: CandidatePackage,
+        expected: Option<&CatalogVersion>,
     ) -> Result<InstallResult, PublishError> {
-        let manifest = parse_manifest_bytes(&package.manifest)?;
-        if self
-            .snapshot()
-            .extensions
-            .contains_key(&manifest.declaration.name)
-        {
-            return Err(PublishError::rejected(
-                "duplicate_extension",
-                format!(
-                    "扩展 {} 已激活，商店安装不覆盖已有版本",
-                    manifest.declaration.name
-                ),
-            ));
-        }
-
         let prepared = self.prepare_candidate(&package)?;
         let _publish = self.lock_publish()?;
         let current = self.snapshot();
+        check_catalog_version(expected, &current)?;
         if current.extensions.contains_key(&prepared.name) {
             return Err(PublishError::rejected(
                 "duplicate_extension",
@@ -1333,30 +1352,38 @@ impl ExtensionRegistry {
 
         let config = self.config_snapshot()?;
         self.check_compatibility(&current, &prepared)?;
-        publish_to_install_dir(&config, &prepared.name, &package, false)
-            .map_err(map_installer_error)?;
+        let staged =
+            stage_publish(&config, &prepared.name, &package, false).map_err(map_installer_error)?;
 
-        let version = prepared.version.clone().unwrap_or_default();
-        let name = prepared.name.clone();
-        let activation_error = self
-            .commit(&current, &prepared)
-            .err()
-            .map(|error| format!("扩展已写入安装目录但未能激活：{error}"));
-        Ok(InstallResult {
-            name,
-            version,
-            restart_required: activation_error.is_some(),
-            activation_error,
-        })
+        match self.commit_staged_publish(&current, &prepared, &staged) {
+            Ok(revision) => Ok(InstallResult {
+                name: prepared.name,
+                version: prepared.version.unwrap_or_default(),
+                instance_id: current.instance_id().to_string(),
+                revision,
+            }),
+            Err(error) => {
+                self.rollback_after_failed_commit(&staged, &error);
+                Err(error)
+            }
+        }
     }
 
-    /// 重新扫描安装目录并激活磁盘上的版本；用于崩溃恢复与手动重试。
-    /// 返回每个实际发生变化的扩展；没有变化时 `extensions` 为空、修订号不变。
+    /// 重新扫描安装目录并激活磁盘上的版本；用于手动重载与开发监听。
+    ///
+    /// 整个扫描与激活在发布临界区内完成，前置的目录版本也在这里复核。无法激活的包不会
+    /// 进入内存快照，错误写入 `last_watch_error` 并跳过该扩展。
     ///
     /// # Errors
-    /// 无法读取配置或安装目录、或启动时恢复未完成发布失败时返回错误。
-    pub fn reload_from_disk(&self) -> Result<ReloadExtensionsResult, PublishError> {
+    /// 目录版本已变化、无法读取配置或安装目录时返回错误；单个扩展激活失败不影响其它扩展。
+    pub fn reload_from_disk(
+        &self,
+        expected: Option<&CatalogVersion>,
+    ) -> Result<ReloadExtensionsResult, PublishError> {
         let config = self.config_snapshot()?;
+        let _publish = self.lock_publish()?;
+        check_catalog_version(expected, &self.snapshot())?;
+
         if let Err(error) = recover_pending_publications(&config) {
             let message = format!("恢复未完成的扩展发布失败：{error}");
             self.note_watch_error(&message);
@@ -1382,8 +1409,8 @@ impl ExtensionRegistry {
                 self.note_watch_error(format!("安装目录中存在重复的扩展 {name}"));
                 continue;
             }
-            if self
-                .snapshot()
+            let current = self.snapshot();
+            if current
                 .extensions
                 .get(&name)
                 .is_some_and(|existing| existing.content_hash == package.content_hash())
@@ -1395,41 +1422,118 @@ impl ExtensionRegistry {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.note_watch_error(format!("扩展 {name} 无法激活：{error}"));
-                    results.push(failed_reload_result(
-                        &name,
-                        &package,
-                        &error,
-                        self.snapshot().revision(),
-                    ));
                     continue;
                 }
             };
-            match self.activate_prepared(&prepared) {
-                Ok(report) if report.changed => results.push(PublishExtensionResult {
+            match self.commit_snapshot(&current, &prepared) {
+                Ok(revision) => results.push(PublishExtensionResult {
                     name: prepared.name,
                     version: prepared.version,
                     content_hash: prepared.content_hash,
-                    revision: report.revision,
-                    activated: true,
+                    instance_id: current.instance_id().to_string(),
+                    revision,
                     changed: true,
-                    error: None,
                 }),
-                Ok(_) => {}
-                Err(error) => {
-                    self.note_watch_error(format!("扩展 {name} 无法激活：{error}"));
-                    results.push(failed_reload_result(
-                        &name,
-                        &package,
-                        &error,
-                        self.snapshot().revision(),
-                    ));
-                }
+                Err(error) => self.note_watch_error(format!("扩展 {name} 无法激活：{error}")),
             }
         }
         results.sort_by(|left, right| left.name.cmp(&right.name));
+        let snapshot = self.snapshot();
         Ok(ReloadExtensionsResult {
-            revision: self.snapshot().revision(),
+            instance_id: snapshot.instance_id().to_string(),
+            revision: snapshot.revision(),
             extensions: results,
+        })
+    }
+
+    /// 提交失败后回滚磁盘。激活日志已不在时说明磁盘已提交、只是内存未切换，保留新包即可，
+    /// 下次启动会加载这个已通过全部预检的版本。
+    fn rollback_after_failed_commit(&self, staged: &StagedPublish, error: &PublishError) {
+        if !staged.journal_exists() {
+            tracing::warn!(
+                extension = staged.name(),
+                "扩展发布回滚失败：激活日志已删除，保留新包等待下次启动加载（{error}）"
+            );
+            return;
+        }
+        if let Err(rollback_error) = rollback_staged(staged) {
+            tracing::error!(
+                extension = staged.name(),
+                "扩展发布失败且回滚未完成：{rollback_error}（原始错误：{error}）"
+            );
+        }
+    }
+
+    /// 在提交临界区里复核目录版本、复核兼容性、删除回滚日志并切换内存快照。
+    fn commit_staged_publish(
+        &self,
+        base: &ExtensionSnapshot,
+        prepared: &PreparedCandidate,
+        staged: &StagedPublish,
+    ) -> Result<u64, PublishError> {
+        let _commit = self.lock_commit()?;
+        let current = self.snapshot();
+        if !same_base(base, &current) {
+            return Err(catalog_changed_error(&current));
+        }
+        self.check_compatibility(&current, prepared)?;
+        let next = build_next_snapshot(&current, prepared);
+        commit_staged(staged).map_err(|error| {
+            PublishError::Storage(format!("扩展已通过预检，但无法提交安装目录：{error}"))
+        })?;
+        self.swap_snapshot(next)
+    }
+
+    /// 在 `commit_gate` 下复核最新快照、方案与配置后替换快照并广播新目录。
+    fn commit_snapshot(
+        &self,
+        base: &ExtensionSnapshot,
+        prepared: &PreparedCandidate,
+    ) -> Result<u64, PublishError> {
+        let _commit = self.lock_commit()?;
+        let current = self.snapshot();
+        if !same_base(base, &current) {
+            return Err(catalog_changed_error(&current));
+        }
+        self.check_compatibility(&current, prepared)?;
+        let next = build_next_snapshot(&current, prepared);
+        self.swap_snapshot(next)
+    }
+
+    fn swap_snapshot(&self, next: Arc<ExtensionSnapshot>) -> Result<u64, PublishError> {
+        let revision = next.revision();
+        {
+            let mut slot = self
+                .snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = next.clone();
+        }
+        self.catalog.send_replace(next.catalog());
+        Ok(revision)
+    }
+
+    fn activate_prepared(
+        &self,
+        prepared: &PreparedCandidate,
+    ) -> Result<ActivationReport, PublishError> {
+        let _publish = self.lock_publish()?;
+        let current = self.snapshot();
+        if current
+            .extensions
+            .get(&prepared.name)
+            .is_some_and(|existing| existing.content_hash == prepared.content_hash)
+        {
+            return Ok(ActivationReport {
+                revision: current.revision(),
+                changed: false,
+            });
+        }
+        self.check_compatibility(&current, prepared)?;
+        let revision = self.commit_snapshot(&current, prepared)?;
+        Ok(ActivationReport {
+            revision,
+            changed: true,
         })
     }
 
@@ -1468,72 +1572,6 @@ impl ExtensionRegistry {
             content_hash: package.content_hash(),
             loaded: Arc::new(loaded),
         })
-    }
-
-    fn activate_prepared(
-        &self,
-        prepared: &PreparedCandidate,
-    ) -> Result<ActivationReport, PublishError> {
-        let _publish = self.lock_publish()?;
-        let current = self.snapshot();
-        if current
-            .extensions
-            .get(&prepared.name)
-            .is_some_and(|existing| existing.content_hash == prepared.content_hash)
-        {
-            return Ok(ActivationReport {
-                revision: current.revision(),
-                changed: false,
-            });
-        }
-        self.check_compatibility(&current, prepared)?;
-        let revision = self.commit(&current, prepared)?;
-        Ok(ActivationReport {
-            revision,
-            changed: true,
-        })
-    }
-
-    /// 在 `commit_gate` 下复核最新快照、方案与配置后替换快照并广播新目录。
-    fn commit(
-        &self,
-        base: &ExtensionSnapshot,
-        prepared: &PreparedCandidate,
-    ) -> Result<u64, PublishError> {
-        let _commit = self.lock_commit()?;
-        let current = self.snapshot();
-        if current.revision() != base.revision() {
-            return Err(PublishError::rejected(
-                "extension_catalog_changed",
-                "扩展目录在发布过程中已变化，请重试",
-            ));
-        }
-        // 方案与配置可能在预检后、提交前被保存，提交前再核一次。
-        self.check_compatibility(&current, prepared)?;
-
-        let mut extensions = current.extensions.clone();
-        let previous = extensions.insert(prepared.name.clone(), prepared.loaded.clone());
-        let mut defaults = current.defaults.clone();
-        if let Some(previous) = &previous
-            && previous.manifest.default
-        {
-            defaults.remove(&previous.manifest.kind);
-        }
-        if prepared.loaded.manifest.default {
-            defaults.insert(prepared.loaded.manifest.kind, prepared.name.clone());
-        }
-
-        let revision = current.revision().saturating_add(1);
-        let next = Arc::new(ExtensionSnapshot::build(extensions, defaults, revision));
-        {
-            let mut slot = self
-                .snapshot
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            *slot = next.clone();
-        }
-        self.catalog.send_replace(next.catalog());
-        Ok(revision)
     }
 
     /// 兼容性预检：同名契约、默认冲突、已保存配置、既有授权与全部已保存方案。
@@ -1705,33 +1743,73 @@ struct PreparedCandidate {
     loaded: Arc<LoadedExtension>,
 }
 
-fn no_op_result(existing: &LoadedExtension, revision: u64) -> PublishExtensionResult {
+/// 宿主进程实例号：随机生成，重启后变化，与进程内 revision 一起构成目录版本。
+fn new_instance_id() -> String {
+    format!("{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..))
+}
+
+/// 同一进程内的快照只能按实例号 + 修订号比较；跨进程的 revision 数字没有可比性。
+fn same_base(base: &ExtensionSnapshot, current: &ExtensionSnapshot) -> bool {
+    base.instance_id() == current.instance_id() && base.revision() == current.revision()
+}
+
+fn catalog_changed_error(current: &ExtensionSnapshot) -> PublishError {
+    PublishError::CatalogChanged {
+        instance_id: current.instance_id().to_string(),
+        revision: current.revision(),
+    }
+}
+
+/// 调用方声明的目录版本与当前快照不一致时拒绝写操作。
+pub(crate) fn check_catalog_version(
+    expected: Option<&CatalogVersion>,
+    current: &ExtensionSnapshot,
+) -> Result<(), PublishError> {
+    if let Some(expected) = expected
+        && (expected.instance_id != current.instance_id()
+            || expected.revision != current.revision())
+    {
+        return Err(PublishError::CatalogChanged {
+            instance_id: current.instance_id().to_string(),
+            revision: current.revision(),
+        });
+    }
+    Ok(())
+}
+
+fn no_op_result(existing: &LoadedExtension, current: &ExtensionSnapshot) -> PublishExtensionResult {
     PublishExtensionResult {
         name: existing.manifest.declaration.name.clone(),
         version: existing.version.clone(),
         content_hash: existing.content_hash.clone(),
-        revision,
-        activated: true,
+        instance_id: current.instance_id().to_string(),
+        revision: current.revision(),
         changed: false,
-        error: None,
     }
 }
 
-fn failed_reload_result(
-    name: &str,
-    package: &CandidatePackage,
-    error: &PublishError,
-    revision: u64,
-) -> PublishExtensionResult {
-    PublishExtensionResult {
-        name: name.to_string(),
-        version: package.version.clone(),
-        content_hash: package.content_hash(),
-        revision,
-        activated: false,
-        changed: false,
-        error: Some(format!("{error}")),
+fn build_next_snapshot(
+    current: &ExtensionSnapshot,
+    prepared: &PreparedCandidate,
+) -> Arc<ExtensionSnapshot> {
+    let mut extensions = current.extensions.clone();
+    let previous = extensions.insert(prepared.name.clone(), prepared.loaded.clone());
+    let mut defaults = current.defaults.clone();
+    if let Some(previous) = &previous
+        && previous.manifest.default
+    {
+        defaults.remove(&previous.manifest.kind);
     }
+    if prepared.loaded.manifest.default {
+        defaults.insert(prepared.loaded.manifest.kind, prepared.name.clone());
+    }
+    let revision = current.revision().saturating_add(1);
+    Arc::new(ExtensionSnapshot::build(
+        extensions,
+        defaults,
+        current.instance_id().to_string(),
+        revision,
+    ))
 }
 
 /// 解析候选包的清单字节，并把 ABI 不匹配与其它清单错误区分开。
@@ -1859,13 +1937,21 @@ fn installed_package_dirs(root: &Path) -> Result<Vec<PathBuf>, PublishError> {
 // ---------- installer 磁盘发布接口的唯一边界 ----------
 // installer 的实现可能随集成调整签名；对不齐时只改这几个包装函数。
 
-fn publish_to_install_dir(
+fn stage_publish(
     config: &Config,
     name: &str,
     package: &CandidatePackage,
     replace: bool,
-) -> std::result::Result<PathBuf, InstallerError> {
-    crate::installer::publish_to_install_dir(config, name, package, replace)
+) -> std::result::Result<StagedPublish, InstallerError> {
+    crate::installer::stage_publish(config, name, package, replace)
+}
+
+fn commit_staged(staged: &StagedPublish) -> std::result::Result<(), InstallerError> {
+    crate::installer::commit_staged(staged)
+}
+
+fn rollback_staged(staged: &StagedPublish) -> std::result::Result<(), InstallerError> {
+    crate::installer::rollback_staged(staged)
 }
 
 fn read_package_dir(path: &Path) -> std::result::Result<CandidatePackage, InstallerError> {

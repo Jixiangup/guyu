@@ -1,6 +1,7 @@
 //! 官方扩展目录及仅新增的安装服务。控制台或 CLI 可查询固定目录，并请求安装其中的版本。
-//! 发布管线把完整包写入安装目录：先落暂存区，再按激活日志原子换位，崩溃后由
-//! `recover_pending_publications` 收尾。安装只验证组件及其 ABI，不执行组件或授予能力。
+//! 发布管线把完整包写入安装目录：先落暂存区，再按激活日志原子换位。激活日志存在代表发布
+//! 尚未提交，崩溃后由 `recover_pending_publications` 回滚到上一版；只有调用方确认激活并
+//! 删除日志后，新包才算发布成功。安装只验证组件及其 ABI，不执行组件或授予能力。
 //!
 //! # Examples
 //!
@@ -93,6 +94,16 @@ impl Error for InstallerError {}
 
 pub use guyu_core::{InstallResult, StoreArtifact, StoreExtension, StoreVersion};
 
+/// 写入安装目录的商店包。注册表会在同一临界区内完成激活；直接调用下载路径的调用方
+/// 需要再通过注册表发布/激活才能对客户端宣称安装成功。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenPackage {
+    /// 扩展清单里的 ID。
+    pub name: String,
+    /// 写入安装目录的版本号。
+    pub version: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoreIndex {
@@ -123,12 +134,13 @@ pub fn available(_config: &Config) -> Result<Vec<StoreExtension>> {
 }
 
 /// 将指定版本写入当前配置的扩展安装目录。应在阻塞线程中调用。
-/// 封装目录通过同一文件系统上的原子操作发布，宿主重启后才加载。
+/// 该函数只负责磁盘发布，不激活内存快照；需要立即可用的调用方应改用
+/// [`crate::extension::ExtensionRegistry::install_store_package`]，由它在同一临界区内完成激活与回滚。
 ///
 /// # Errors
 /// 请求必须命中官方目录并通过版本兼容性、完整性、清单、组件和本地冲突检查。
 /// 这些检查失败时不会发布。若发布成功后的目录同步报错，错误会说明已发布。
-pub fn install(config: &Config, name: &str, version: &str) -> Result<InstallResult> {
+pub fn install(config: &Config, name: &str, version: &str) -> Result<WrittenPackage> {
     let client = official_client()?;
     install_with_fetch(config, name, version, |url, limit| {
         fetch(&client, url, limit)
@@ -142,14 +154,12 @@ pub fn install_with_fetch(
     name: &str,
     version: &str,
     fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
-) -> Result<InstallResult> {
+) -> Result<WrittenPackage> {
     let package = fetch_store_package(config, name, version, fetch)?;
     publish_to_install_dir(config, name, &package, false)?;
-    Ok(InstallResult {
+    Ok(WrittenPackage {
         name: name.to_owned(),
         version: version.to_owned(),
-        restart_required: true,
-        activation_error: None,
     })
 }
 
@@ -221,20 +231,46 @@ pub(crate) fn fetch_store_package_official(
     })
 }
 
-/// 把完整包原子写入安装目录。暂存与换位过程写激活日志，进程崩溃后由
-/// [`recover_pending_publications`] 收尾；校验失败的包不会动到已有目录。
+/// 已换位但尚未确认激活的发布。持有期间磁盘上是新包、旧包在备份目录、激活日志仍在；
+/// 调用方确认内存激活成功后调用 [`commit_staged`]，否则调用 [`rollback_staged`] 恢复上一版。
+#[derive(Debug)]
+pub(crate) struct StagedPublish {
+    name: String,
+    destination: PathBuf,
+    previous: Option<PathBuf>,
+    journal: PathBuf,
+    staging_root: PathBuf,
+}
+
+impl StagedPublish {
+    /// 扩展名，用于日志与错误说明。
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// 激活日志是否仍在；不在说明磁盘提交已完成，不能再回滚。
+    pub(crate) fn journal_exists(&self) -> bool {
+        self.journal.exists()
+    }
+}
+
+/// 把完整包原子写入安装目录并保留回滚所需的备份，**不**提交激活。
+///
+/// 返回后新包已经在目标目录、旧包在暂存区、激活日志仍在。调用方必须在内存激活成功后调用
+/// [`commit_staged`]，激活失败时调用 [`rollback_staged`]；进程在期间崩溃时，下次启动的
+/// [`recover_pending_publications`] 会回滚到上一版。
 ///
 /// `replace == false` 时目标已存在返回 [`InstallerError::AlreadyInstalled`]；
-/// `replace == true` 允许同名替换，旧目录先移到暂存区，新目录 rename 到位后才删除备份。
+/// `replace == true` 允许同名替换，旧目录先移到暂存区，激活日志删除前不会丢弃。
 ///
 /// # Errors
-/// 包本身无效、路径冲突或文件操作失败时返回错误；成功时返回最终目录。
-pub(crate) fn publish_to_install_dir(
+/// 包本身无效、路径冲突或文件操作失败时返回错误；失败时磁盘保持上一版。
+pub(crate) fn stage_publish(
     config: &Config,
     name: &str,
     package: &CandidatePackage,
     replace: bool,
-) -> Result<PathBuf> {
+) -> Result<StagedPublish> {
     if !valid_name(name) {
         return Err(InstallerError::InvalidSelection(format!(
             "无效的扩展名：{name:?}"
@@ -252,7 +288,6 @@ pub(crate) fn publish_to_install_dir(
 
     let destination_exists = match fs::symlink_metadata(&destination) {
         Ok(_) if !replace => {
-            // 卸载前的安装只允许新增：任何已存在的路径（包括符号链接）都拒绝覆盖。
             return Err(InstallerError::AlreadyInstalled(format!(
                 "扩展安装路径已存在：{}",
                 destination.display()
@@ -333,48 +368,128 @@ pub(crate) fn publish_to_install_dir(
     }
 
     if let Err(error) = fs::rename(&staged, &destination) {
-        // 新目录没能到位：尽量把旧版本放回去，日志保留给下次启动兜底。
-        if let Some(previous) = &previous {
-            if let Err(rollback_error) = fs::rename(previous, &destination) {
-                tracing::warn!(
-                    extension = %name,
-                    "扩展发布失败且旧目录回滚失败：{rollback_error}"
-                );
-            } else if let Err(error) = remove_journal(&journal_path) {
-                tracing::warn!(extension = %name, "扩展回滚后清理激活日志失败：{error}");
-            }
-        } else if let Err(error) = remove_journal(&journal_path) {
-            tracing::warn!(extension = %name, "扩展发布失败后清理激活日志失败：{error}");
+        let staged_handle = StagedPublish {
+            name: name.to_owned(),
+            destination: destination.clone(),
+            previous: previous.clone(),
+            journal: journal_path.clone(),
+            staging_root: staging_root.clone(),
+        };
+        if let Err(rollback_error) = rollback_staged(&staged_handle) {
+            tracing::error!(
+                extension = %name,
+                "扩展发布失败且回滚未完成：{rollback_error}"
+            );
         }
         return Err(storage_error("原子发布扩展失败", &destination, error));
     }
 
     if let Err(error) = sync_directory(root) {
-        // 目录已换位但持久化到磁盘失败：保留日志，下次启动按日志提交。
+        let staged_handle = StagedPublish {
+            name: name.to_owned(),
+            destination: destination.clone(),
+            previous: previous.clone(),
+            journal: journal_path.clone(),
+            staging_root: staging_root.clone(),
+        };
+        if let Err(rollback_error) = rollback_staged(&staged_handle) {
+            tracing::error!(
+                extension = %name,
+                "扩展目录同步失败且回滚未完成：{rollback_error}"
+            );
+        }
         return Err(InstallerError::Storage(format!(
-            "扩展已发布到 {} 但无法同步安装目录，请重启宿主触发恢复或核查安装结果：{error}",
-            destination.display()
+            "扩展无法同步到安装目录，已尝试回滚上一版：{error}"
         )));
     }
 
-    if let Some(previous) = &previous {
-        remove_path(previous)?;
-    }
-    if let Err(error) = remove_journal(&journal_path) {
-        tracing::warn!(extension = %name, "扩展已发布但清理激活日志失败：{error}");
-    }
-    sync_directory(&staging_root)
-        .map_err(|error| storage_error("同步扩展暂存目录失败", &staging_root, error))?;
-
-    Ok(destination)
+    Ok(StagedPublish {
+        name: name.to_owned(),
+        destination,
+        previous,
+        journal: journal_path,
+        staging_root,
+    })
 }
 
-/// 启动时按激活日志恢复未完成的发布：目标目录完整就提交，否则回滚旧目录。
-/// 返回本次真正收尾过的扩展名，便于启动日志说明恢复结果。
+/// 把完整包原子写入安装目录并立即提交（不涉及内存激活）。
+///
+/// 只应在调用方随后一定会激活时使用；注册表的发布/安装路径改用
+/// [`stage_publish`] + [`commit_staged`]，以便激活失败时回滚。
+///
+/// # Errors
+/// 包本身无效、路径冲突或文件操作失败时返回错误；成功时返回最终目录。
+pub(crate) fn publish_to_install_dir(
+    config: &Config,
+    name: &str,
+    package: &CandidatePackage,
+    replace: bool,
+) -> Result<PathBuf> {
+    let staged = stage_publish(config, name, package, replace)?;
+    let destination = staged.destination.clone();
+    match commit_staged(&staged) {
+        Ok(()) => Ok(destination),
+        Err(error) => Err(error),
+    }
+}
+
+/// 确认激活成功：删除激活日志与旧版本备份。日志删除失败时保留日志与备份并返回错误，
+/// 调用方应回滚；旧版本备份删除失败只记录告警，日志已删，重启不会再回滚。
+///
+/// # Errors
+/// 无法删除激活日志时返回存储错误；此时新包与旧包都还在，可安全回滚。
+pub(crate) fn commit_staged(staged: &StagedPublish) -> Result<()> {
+    remove_journal(&staged.journal)?;
+    if let Some(previous) = &staged.previous
+        && previous.is_dir()
+        && let Err(error) = remove_path(previous)
+    {
+        tracing::warn!(
+            extension = %staged.name,
+            "扩展已激活，但清理旧版本备份失败：{error}"
+        );
+    }
+    sync_directory(&staged.staging_root)
+        .map_err(|error| storage_error("同步扩展暂存目录失败", &staged.staging_root, error))?;
+    Ok(())
+}
+
+/// 激活失败时恢复上一版：撤掉新包、把旧包换回目标目录，并删除激活日志。
+///
+/// # Errors
+/// 无法恢复旧目录或删除日志时返回存储错误；激活日志会保留，下次启动继续回滚。
+pub(crate) fn rollback_staged(staged: &StagedPublish) -> Result<()> {
+    match &staged.previous {
+        Some(previous) if previous.is_dir() => {
+            remove_any(&staged.destination)?;
+            fs::rename(previous, &staged.destination)
+                .map_err(|error| storage_error("回滚旧扩展目录失败", &staged.destination, error))?;
+        }
+        Some(_) => {
+            return Err(InstallerError::Storage(format!(
+                "扩展 {} 的上一版备份不存在，无法回滚；激活日志已保留，重启后会再次尝试",
+                staged.name
+            )));
+        }
+        None => {
+            remove_any(&staged.destination)?;
+        }
+    }
+    remove_journal(&staged.journal)?;
+    sync_directory(&staged.staging_root)
+        .map_err(|error| storage_error("同步扩展暂存目录失败", &staged.staging_root, error))?;
+    tracing::warn!(extension = %staged.name, "扩展发布未激活，已回滚到上一个可用版本");
+    Ok(())
+}
+
+/// 启动时按激活日志回滚未完成的发布。
+///
+/// 激活日志只在内存激活成功后删除，因此任何残留日志都表示上次发布未成功：有旧版本备份时
+/// 恢复旧目录，首次安装时撤掉新目录，避免重启加载未确认的包。返回本次真正收尾过的扩展名。
 ///
 /// # Errors
 /// 暂存区不是目录或文件操作失败时返回错误；单条日志内容损坏时只告警并跳过。
-pub(crate) fn recover_pending_publications(config: &Config) -> Result<Vec<String>> {
+pub fn recover_pending_publications(config: &Config) -> Result<Vec<String>> {
     let root = &config.extensions_dir;
     let staging_root = root.join(STAGING_NAME);
     let metadata = match fs::symlink_metadata(&staging_root) {
@@ -542,43 +657,34 @@ fn recover_one(staging_root: &Path, journal: &ActivationJournal) -> Result<bool>
         .as_ref()
         .map(|previous| staging_root.join(previous));
 
-    if read_package_dir(&destination).is_ok() {
-        // 新包已经 rename 到位（或旧包还在原处），目标可用：保留目标，清理暂存与备份。
+    let Some(previous) = previous else {
+        // 首次安装未确认激活：撤掉半成品，扩展保持未安装。
         if staged.is_dir() {
             remove_path(&staged)?;
         }
-        if let Some(previous) = &previous
-            && previous.is_dir()
-        {
-            remove_path(previous)?;
-        }
-        remove_journal(&staging_root.join(format!("{JOURNAL_PREFIX}{}.json", journal.name)))?;
-        tracing::info!(extension = %journal.name, "扩展发布日志已提交");
-        return Ok(true);
-    }
-
-    if let Some(previous) = &previous
-        && previous.is_dir()
-    {
-        // 旧目录已移走、新目录没到位：回滚旧版本，保证最后一个可用版本仍可加载。
         remove_any(&destination)?;
-        fs::rename(previous, &destination)
-            .map_err(|error| storage_error("回滚旧扩展目录失败", &destination, error))?;
-        if staged.is_dir() {
-            remove_path(&staged)?;
-        }
         remove_journal(&staging_root.join(format!("{JOURNAL_PREFIX}{}.json", journal.name)))?;
-        tracing::warn!(extension = %journal.name, "扩展发布未完成，已回滚到上一个可用版本");
+        tracing::warn!(extension = %journal.name, "扩展首次发布未确认激活，已回滚为未安装");
         return Ok(true);
+    };
+
+    if !previous.is_dir() {
+        // 日志存在但备份不见了，无法安全回滚；保留日志与现状，交给人工处理。
+        return Err(InstallerError::Storage(format!(
+            "扩展 {} 的激活日志存在，但上一版备份 {} 不存在；已保留现场，请人工核对安装目录",
+            journal.name,
+            previous.display()
+        )));
     }
 
-    // 首次安装：没有旧版本可回滚，清掉半成品即可。
+    remove_any(&destination)?;
+    fs::rename(&previous, &destination)
+        .map_err(|error| storage_error("回滚旧扩展目录失败", &destination, error))?;
     if staged.is_dir() {
         remove_path(&staged)?;
     }
-    remove_any(&destination)?;
     remove_journal(&staging_root.join(format!("{JOURNAL_PREFIX}{}.json", journal.name)))?;
-    tracing::warn!(extension = %journal.name, "扩展首次发布未完成，已清理暂存包");
+    tracing::warn!(extension = %journal.name, "扩展发布未确认激活，已回滚到上一个可用版本");
     Ok(true)
 }
 

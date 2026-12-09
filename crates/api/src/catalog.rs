@@ -1,9 +1,22 @@
-//! 扩展目录快照、变更通知与本地发布。控制台据此在不重启宿主的情况下同步扩展列表与详情。
+//! 扩展目录版本、完整快照与本地发布。控制台据此在不重启宿主的情况下同步扩展列表与详情。
 //!
-//! 目录修订号在每次成功激活新扩展集合后递增；同一修订号内的列表、详情与授权都属于同一份
-//! 宿主内存快照。通知只携带扩展标识和展示字段，不包含配置值、凭据或宿主文件路径。
+//! 目录版本由宿主进程实例号与进程内修订号共同组成：修订号每次成功激活新扩展集合后递增，
+//! 但宿主重启后会从 1 重新开始，因此任何跨请求、跨重启的比较都必须同时带上实例号。
+//! 目录通知始终是完整快照，只包含扩展标识和展示字段，不包含配置值、凭据或宿主文件路径。
 
 use serde::{Deserialize, Serialize};
+
+/// 目录版本：宿主进程实例号 + 进程内递增修订号。
+///
+/// `instance_id` 在每次宿主启动时重新生成；同一实例内 `revision` 严格递增。
+/// 客户端必须把两个字段作为一个整体比较，不能用旧实例的修订号拒绝新实例的快照。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CatalogVersion {
+    /// 生成该目录的宿主进程实例号；宿主重启后会变化。
+    pub instance_id: String,
+    /// 该实例内成功激活新目录后的修订号，从 1 开始。
+    pub revision: u64,
+}
 
 /// 扩展目录中的一项，只含列表与侧栏需要的公开字段。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -19,27 +32,28 @@ pub struct ExtensionSummary {
     pub version: Option<String>,
 }
 
-/// 建立订阅时下发的完整目录快照。
+/// 一份完整目录快照。SSE 首连、重连与每次目录变化都下发该结构。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ExtensionCatalogSnapshot {
-    /// 生成这份快照时的目录修订号。
+    /// 生成这份快照的宿主进程实例号。
+    pub instance_id: String,
+    /// 该实例内的目录修订号。
     pub revision: u64,
     /// 按扩展名升序排列的已激活扩展。
     pub extensions: Vec<ExtensionSummary>,
 }
 
-/// 一次目录变更。客户端应按修订号丢弃晚到的旧通知。
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ExtensionCatalogChange {
-    /// 变更后的目录修订号。
-    pub revision: u64,
-    /// 新增或内容发生变化的扩展名。
-    pub changed: Vec<String>,
-    /// 被移除的扩展名。
-    pub removed: Vec<String>,
+impl ExtensionCatalogSnapshot {
+    /// 本快照对应的目录版本。
+    pub fn version(&self) -> CatalogVersion {
+        CatalogVersion {
+            instance_id: self.instance_id.clone(),
+            revision: self.revision,
+        }
+    }
 }
 
-/// 带目录修订号的分页结果。翻页时携带首次拿到的修订号，宿主会拒绝跨越修订号的请求。
+/// 带目录版本的分页结果。翻页时携带首次拿到的版本，宿主会拒绝跨版本的请求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExtensionCatalogPage<T> {
     /// 本页资源。
@@ -50,8 +64,20 @@ pub struct ExtensionCatalogPage<T> {
     pub cursor: Option<String>,
     /// 下一页的游标，最后一页为 `None`。
     pub next_cursor: Option<String>,
+    /// 本页所属的宿主进程实例号。
+    pub instance_id: String,
     /// 本页所属的目录修订号。
     pub revision: u64,
+}
+
+impl<T> ExtensionCatalogPage<T> {
+    /// 本页对应的目录版本。
+    pub fn version(&self) -> CatalogVersion {
+        CatalogVersion {
+            instance_id: self.instance_id.clone(),
+            revision: self.revision,
+        }
+    }
 }
 
 /// 本地发布请求：调用方先在本机构建并校验完整包，再把清单与组件提交给宿主。
@@ -66,7 +92,7 @@ pub struct PublishExtensionRequest {
     pub version: Option<String>,
 }
 
-/// 本地发布或重载的结果。`activated == false` 表示包已通过预检并可能已落盘，但内存激活失败。
+/// 本地发布或重载的结果。成功返回时包已经落盘并激活。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PublishExtensionResult {
     /// 扩展清单里的 ID。
@@ -76,22 +102,41 @@ pub struct PublishExtensionResult {
     pub version: Option<String>,
     /// 完整包内容的 SHA-256（小写十六进制），用于判断重复发布。
     pub content_hash: String,
-    /// 目录修订号；重复发布相同内容时保持不变。
+    /// 发布/激活后的宿主进程实例号。
+    pub instance_id: String,
+    /// 发布/激活后的目录修订号；重复发布相同内容时保持不变。
     pub revision: u64,
-    /// 内存快照是否已经切换到这个包。
-    pub activated: bool,
     /// 本次调用是否真的改变了目录；相同内容重复发布为 `false`。
     pub changed: bool,
-    /// 已落盘但未激活时的原因；成功激活时省略。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+}
+
+impl PublishExtensionResult {
+    /// 本次结果对应的目录版本。
+    pub fn version(&self) -> CatalogVersion {
+        CatalogVersion {
+            instance_id: self.instance_id.clone(),
+            revision: self.revision,
+        }
+    }
 }
 
 /// 重新扫描安装目录并激活磁盘版本的结果。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReloadExtensionsResult {
+    /// 处理完成后的宿主进程实例号。
+    pub instance_id: String,
     /// 处理完成后的目录修订号。
     pub revision: u64,
-    /// 本次发生变化的扩展；没有变化时为空。
+    /// 本次成功激活并改变目录的扩展；没有变化时为空。
     pub extensions: Vec<PublishExtensionResult>,
+}
+
+impl ReloadExtensionsResult {
+    /// 处理完成后的目录版本。
+    pub fn version(&self) -> CatalogVersion {
+        CatalogVersion {
+            instance_id: self.instance_id.clone(),
+            revision: self.revision,
+        }
+    }
 }

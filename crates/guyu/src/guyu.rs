@@ -71,11 +71,11 @@ pub fn serve() -> Result<()> {
     config.apply_stored(&state.config_all()?)?;
     config.webhook_target()?;
 
-    // 上次发布可能在换位的任意一步中断；先按激活日志收尾，再加载扩展，
-    // 这样 registry 看到的一定是完整包目录。
+    // 上次发布可能在换位的任意一步中断；先按激活日志回滚未确认的发布，再加载扩展，
+    // 这样 registry 看到的一定是上一版完整包，不会加载未激活的新包。
     let recovered = installer::recover_pending_publications(&config)?;
     if !recovered.is_empty() {
-        info!("已恢复未完成的扩展发布：{}", recovered.join("、"));
+        info!("已回滚未确认的扩展发布：{}", recovered.join("、"));
     }
 
     let registry = Arc::new(ExtensionRegistry::load(&config, state.clone())?);

@@ -12,7 +12,7 @@ pub struct StoreExtension {
     pub label: String,
     /// 官方目录提供的版本，按目录顺序排列。
     pub versions: Vec<StoreVersion>,
-    /// 宿主已加载或已写入磁盘，尚待重启的扩展均视为已安装。
+    /// 只有已激活的扩展视为已安装；磁盘上未被激活的目录不算安装完成。
     #[serde(default)]
     pub installed: bool,
 }
@@ -44,18 +44,17 @@ pub struct StoreArtifact {
     pub sha256: String,
 }
 
-/// 扩展文件已写入宿主，运行时状态由 `restart_required` 指示。
+/// 商店安装结果。成功返回时包已经落盘并激活；失败不会出现在该结构里。
 #[derive(Debug, Deserialize, Serialize)]
 pub struct InstallResult {
     /// 已安装的扩展 ID。
     pub name: String,
-    /// 已安装的发布版本。
+    /// 已安装并激活的发布版本。
     pub version: String,
-    /// 宿主重启后才能加载此版本。已成功激活时为 `false`。
-    pub restart_required: bool,
-    /// 文件已写入安装目录但内存激活失败时的原因。宿主重启或重新加载可再次尝试。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activation_error: Option<String>,
+    /// 安装激活后的宿主进程实例号。
+    pub instance_id: String,
+    /// 安装激活后的目录修订号。
+    pub revision: u64,
 }
 
 /// 从官方目录安装指定扩展版本的请求。

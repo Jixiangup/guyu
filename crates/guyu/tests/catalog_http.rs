@@ -1,4 +1,4 @@
-//! 扩展目录 HTTP 契约：修订号、目录 SSE、本地发布与重载。
+//! 扩展目录 HTTP 契约：实例号 + 修订号、完整快照 SSE、本地发布与重载。
 
 mod support;
 
@@ -9,8 +9,8 @@ use axum::{
     http::{Method, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use guyu_api::PublishExtensionResult;
-use guyu_client::{CatalogEvent, Client};
+use guyu_api::CatalogVersion;
+use guyu_client::Client;
 use guyu_host::{
     Config, Engine, ExtensionRegistry, State,
     events::EventBus,
@@ -22,6 +22,8 @@ use tempfile::TempDir;
 
 const FAST_B: &str = include_str!("fixtures/extension-fast-b.wat");
 const SLOW_A: &str = include_str!("fixtures/extension-slow-a.wat");
+const INSTANCE_HEADER: &str = "x-guyu-catalog-instance";
+const REVISION_HEADER: &str = "x-guyu-catalog-revision";
 
 fn manifest(name: &str) -> String {
     format!(
@@ -71,6 +73,43 @@ fn publish_body(name: &str, wasm: &str) -> Value {
     })
 }
 
+fn version_of(reply: &support::Reply) -> CatalogVersion {
+    CatalogVersion {
+        instance_id: reply.header(INSTANCE_HEADER).to_owned(),
+        revision: reply
+            .header(REVISION_HEADER)
+            .parse()
+            .expect("响应头里应有目录修订号"),
+    }
+}
+
+fn version_query(version: &CatalogVersion) -> String {
+    format!(
+        "?instance={}&revision={}",
+        version.instance_id, version.revision
+    )
+}
+
+fn with_version_headers(
+    request: axum::http::Request<axum::body::Body>,
+    version: &CatalogVersion,
+) -> axum::http::Request<axum::body::Body> {
+    let (mut parts, body) = request.into_parts();
+    parts.headers.insert(
+        INSTANCE_HEADER,
+        version.instance_id.parse().expect("实例号应是合法头值"),
+    );
+    parts.headers.insert(
+        REVISION_HEADER,
+        version
+            .revision
+            .to_string()
+            .parse()
+            .expect("修订号应是合法头值"),
+    );
+    axum::http::Request::from_parts(parts, body)
+}
+
 async fn publish(app: &Router, name: &str, wasm: &str) -> support::Reply {
     send(
         app,
@@ -84,43 +123,101 @@ async fn publish(app: &Router, name: &str, wasm: &str) -> support::Reply {
     .await
 }
 
-fn revision_of(reply: &support::Reply) -> u64 {
-    reply
-        .header("x-guyu-catalog-revision")
-        .parse()
-        .expect("响应头里应有目录修订号")
+async fn publish_at(
+    app: &Router,
+    name: &str,
+    wasm: &str,
+    version: &CatalogVersion,
+) -> support::Reply {
+    let request = with_version_headers(
+        request(
+            Method::POST,
+            "/api/v1/extensions/publish",
+            Some(TOKEN),
+            Some(&publish_body(name, wasm)),
+        ),
+        version,
+    );
+    send(app, request).await
 }
 
 #[tokio::test]
-async fn list_exposes_revision_and_rejects_stale_queries() {
+async fn list_exposes_catalog_version_and_rejects_stale_queries() {
     let fixture = fixture().await;
     let app = &fixture.app;
 
     let listing = get(app, "/api/v1/extensions").await;
     assert_eq!(listing.status, StatusCode::OK);
+    let version = version_of(&listing);
+    assert_eq!(version.revision, 1);
+    assert_eq!(listing.json()["instance_id"], version.instance_id);
     assert_eq!(listing.json()["revision"], 1);
-    assert_eq!(revision_of(&listing), 1);
 
-    let current = get(app, "/api/v1/extensions?revision=1").await;
+    let current = get(
+        app,
+        &format!("/api/v1/extensions{}", version_query(&version)),
+    )
+    .await;
     assert_eq!(current.status, StatusCode::OK);
 
-    let stale = get(app, "/api/v1/extensions?revision=99").await;
-    assert_eq!(stale.status, StatusCode::CONFLICT);
-    assert_eq!(stale.error_code(), "extension_catalog_changed");
+    let other_instance = CatalogVersion {
+        instance_id: "ffffffffffffffff".into(),
+        revision: version.revision,
+    };
+    let stale_instance = get(
+        app,
+        &format!("/api/v1/extensions{}", version_query(&other_instance)),
+    )
+    .await;
+    assert_eq!(stale_instance.status, StatusCode::CONFLICT);
+    assert_eq!(stale_instance.error_code(), "extension_catalog_changed");
+
+    let stale_revision = get(
+        app,
+        &format!(
+            "/api/v1/extensions?instance={}&revision=99",
+            version.instance_id
+        ),
+    )
+    .await;
+    assert_eq!(stale_revision.status, StatusCode::CONFLICT);
     assert_eq!(
-        stale.json()["error"]["details"]["current_revision"],
+        stale_revision.json()["error"]["details"]["revision"],
         json!(1)
     );
+    assert_eq!(
+        stale_revision.json()["error"]["details"]["instance_id"],
+        json!(version.instance_id)
+    );
 
-    let malformed = get(app, "/api/v1/extensions?revision=abc").await;
+    // 实例号与修订号必须同时提供。
+    let only_revision = get(app, "/api/v1/extensions?revision=1").await;
+    assert_eq!(only_revision.status, StatusCode::BAD_REQUEST);
+    assert_eq!(only_revision.error_code(), "invalid_field");
+    let only_instance = get(
+        app,
+        &format!("/api/v1/extensions?instance={}", version.instance_id),
+    )
+    .await;
+    assert_eq!(only_instance.status, StatusCode::BAD_REQUEST);
+
+    let malformed = get(
+        app,
+        &format!(
+            "/api/v1/extensions?instance={}&revision=abc",
+            version.instance_id
+        ),
+    )
+    .await;
     assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
     assert_eq!(malformed.error_code(), "invalid_field");
 }
 
 #[tokio::test]
-async fn publish_activates_extension_and_increments_revision() {
+async fn publish_activates_and_increments_catalog_version() {
     let fixture = fixture().await;
     let app = &fixture.app;
+    let initial = version_of(&get(app, "/api/v1/extensions").await);
 
     let unauthorized = send(
         app,
@@ -142,35 +239,93 @@ async fn publish_activates_extension_and_increments_revision() {
     );
     let result = created.json();
     assert_eq!(result["name"], "search-hot");
-    assert_eq!(result["activated"], true);
     assert_eq!(result["changed"], true);
     assert_eq!(result["revision"], 2);
-    assert_eq!(revision_of(&created), 2);
-    assert!(result["error"].is_null());
+    assert!(result.get("activated").is_none());
+    assert!(result.get("error").is_none());
+    let after = version_of(&created);
+    assert_eq!(after.instance_id, initial.instance_id);
+    assert_eq!(after.revision, 2);
+    assert_eq!(result["instance_id"], after.instance_id);
 
     let listing = get(app, "/api/v1/extensions").await;
-    assert_eq!(listing.json()["revision"], 2);
+    assert_eq!(version_of(&listing).revision, 2);
     assert_eq!(listing.json()["items"][0]["name"], "search-hot");
 
-    let detail = get(app, "/api/v1/extensions/search-hot?revision=2").await;
+    let detail = get(
+        app,
+        &format!("/api/v1/extensions/search-hot{}", version_query(&after)),
+    )
+    .await;
     assert_eq!(detail.status, StatusCode::OK);
-    assert_eq!(revision_of(&detail), 2);
+    assert_eq!(version_of(&detail).revision, 2);
 
-    let stale_detail = get(app, "/api/v1/extensions/search-hot?revision=1").await;
+    let stale_detail = get(
+        app,
+        &format!("/api/v1/extensions/search-hot{}", version_query(&initial)),
+    )
+    .await;
     assert_eq!(stale_detail.status, StatusCode::CONFLICT);
     assert_eq!(stale_detail.error_code(), "extension_catalog_changed");
 
     // 相同内容重复发布：修订号不变，明确告知没有重新加载。
-    let repeated = publish(app, "search-hot", FAST_B).await;
+    let repeated = publish_at(app, "search-hot", FAST_B, &after).await;
     assert_eq!(repeated.status, StatusCode::CREATED);
     assert_eq!(repeated.json()["changed"], false);
     assert_eq!(repeated.json()["revision"], 2);
 }
 
 #[tokio::test]
-async fn publish_rejections_keep_previous_revision_and_version() {
+async fn publishing_same_version_replaces_wasm_without_changing_stored_version() {
     let fixture = fixture().await;
     let app = &fixture.app;
+
+    let first = publish(app, "search-hot", FAST_B).await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    let first_hash = first.json()["content_hash"]
+        .as_str()
+        .expect("结果应带内容摘要")
+        .to_owned();
+    assert_eq!(first.json()["version"], "0.1.0");
+
+    let second = publish(app, "search-hot", SLOW_A).await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    let second_version = version_of(&second);
+    assert_eq!(second_version.revision, 3);
+    assert_eq!(second.json()["version"], "0.1.0");
+    assert_ne!(second.json()["content_hash"], json!(first_hash));
+
+    let detail = get(
+        app,
+        &format!(
+            "/api/v1/extensions/search-hot{}",
+            version_query(&second_version)
+        ),
+    )
+    .await;
+    assert_eq!(detail.status, StatusCode::OK);
+    assert_eq!(version_of(&detail), second_version);
+
+    // 磁盘与内存一致：重载没有需要激活的变化。
+    let reload = send(
+        app,
+        request(Method::POST, "/api/v1/extensions/reload", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(reload.status, StatusCode::OK);
+    assert_eq!(
+        reload.json()["extensions"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(reload.json()["revision"], second_version.revision);
+    assert_eq!(reload.json()["instance_id"], second_version.instance_id);
+}
+
+#[tokio::test]
+async fn publish_rejections_keep_previous_catalog_version() {
+    let fixture = fixture().await;
+    let app = &fixture.app;
+    let initial = version_of(&get(app, "/api/v1/extensions").await);
 
     let malformed_base64 = send(
         app,
@@ -206,7 +361,7 @@ async fn publish_rejections_keep_previous_revision_and_version() {
     assert_eq!(wrong_abi.error_code(), "incompatible_abi");
 
     assert!(get(app, "/api/v1/extensions/search-hot").await.status == StatusCode::NOT_FOUND);
-    assert_eq!(get(app, "/api/v1/extensions").await.json()["revision"], 1);
+    assert_eq!(version_of(&get(app, "/api/v1/extensions").await), initial);
 }
 
 #[tokio::test]
@@ -231,7 +386,7 @@ async fn reload_activates_package_already_written_to_disk() {
     let body = reloaded.json();
     assert_eq!(body["revision"], 2);
     assert_eq!(body["extensions"][0]["name"], "search-hot");
-    assert_eq!(body["extensions"][0]["activated"], true);
+    assert!(body["extensions"][0].get("activated").is_none());
 
     let again = send(
         app,
@@ -243,40 +398,95 @@ async fn reload_activates_package_already_written_to_disk() {
 }
 
 #[tokio::test]
-async fn write_requests_reject_stale_catalog_revision_header() {
+async fn write_requests_reject_stale_catalog_version_headers() {
     let fixture = fixture().await;
     let app = &fixture.app;
-    publish(app, "search-hot", FAST_B).await;
+    let before = version_of(&publish(app, "search-hot", FAST_B).await);
 
-    let mut stale = request(
-        Method::PATCH,
-        "/api/v1/extensions/search-hot/config",
-        Some(TOKEN),
-        Some(&json!({})),
+    let stale = with_version_headers(
+        request(
+            Method::PATCH,
+            "/api/v1/extensions/search-hot/config",
+            Some(TOKEN),
+            Some(&json!({})),
+        ),
+        &CatalogVersion {
+            instance_id: before.instance_id.clone(),
+            revision: before.revision - 1,
+        },
     );
-    stale
-        .headers_mut()
-        .insert("x-guyu-catalog-revision", "1".parse().expect("合法头值"));
     let rejected = send(app, stale).await;
     assert_eq!(rejected.status, StatusCode::CONFLICT);
     assert_eq!(rejected.error_code(), "extension_catalog_changed");
     assert_eq!(
-        rejected.json()["error"]["details"]["current_revision"],
-        json!(2)
+        rejected.json()["error"]["details"]["revision"],
+        json!(before.revision)
     );
 
-    let mut current = request(
+    let current = with_version_headers(
+        request(
+            Method::PATCH,
+            "/api/v1/extensions/search-hot/config",
+            Some(TOKEN),
+            Some(&json!({})),
+        ),
+        &before,
+    );
+    let accepted = send(app, current).await;
+    assert_eq!(accepted.status, StatusCode::OK);
+    assert_eq!(version_of(&accepted), before);
+
+    // 只带实例号、不带修订号是请求错误。
+    let mut partial = request(
         Method::PATCH,
         "/api/v1/extensions/search-hot/config",
         Some(TOKEN),
         Some(&json!({})),
     );
-    current
-        .headers_mut()
-        .insert("x-guyu-catalog-revision", "2".parse().expect("合法头值"));
-    let accepted = send(app, current).await;
-    assert_eq!(accepted.status, StatusCode::OK);
-    assert_eq!(revision_of(&accepted), 2);
+    partial.headers_mut().insert(
+        INSTANCE_HEADER,
+        before.instance_id.parse().expect("合法头值"),
+    );
+    let malformed = send(app, partial).await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed.error_code(), "invalid_field");
+}
+
+#[tokio::test]
+async fn concurrent_publishes_with_same_expected_version_serialize() {
+    let fixture = fixture().await;
+    let app = &fixture.app;
+    let initial = version_of(&get(app, "/api/v1/extensions").await);
+
+    let (left, right) = tokio::join!(
+        publish_at(app, "search-hot", FAST_B, &initial),
+        publish_at(app, "search-hot", SLOW_A, &initial),
+    );
+    let statuses = [left.status, right.status];
+    assert!(
+        statuses.contains(&StatusCode::CREATED) && statuses.contains(&StatusCode::CONFLICT),
+        "并发发布应一个成功、一个因目录版本变化被拒绝：{statuses:?}"
+    );
+    let winner = if left.status == StatusCode::CREATED {
+        &left
+    } else {
+        &right
+    };
+    let winning_version = version_of(winner);
+    assert_eq!(winning_version.revision, 2);
+
+    // 目录、磁盘与内存保持一致：重载没有变化。
+    let reload = send(
+        app,
+        request(Method::POST, "/api/v1/extensions/reload", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(reload.status, StatusCode::OK);
+    assert_eq!(
+        reload.json()["extensions"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(reload.json()["revision"], 2);
 }
 
 async fn serve(app: Router) -> String {
@@ -293,12 +503,11 @@ async fn serve(app: Router) -> String {
 }
 
 #[tokio::test]
-async fn catalog_sse_streams_snapshot_then_change_to_client() {
+async fn catalog_sse_streams_full_snapshot_on_first_connect_and_every_change() {
     let fixture = fixture().await;
     let address = serve(fixture.app).await;
     let client = Client::new(&format!("http://{address}"), TOKEN).expect("客户端应创建");
 
-    // 先订阅再拉列表：首次快照给出一致的修订号，客户端据此请求同一修订的目录。
     let mut subscription = client
         .subscribe_extension_catalog()
         .await
@@ -307,54 +516,119 @@ async fn catalog_sse_streams_snapshot_then_change_to_client() {
         .await
         .expect("3 秒内应收到首帧")
         .expect("首帧应有效");
-    let CatalogEvent::Snapshot(snapshot) = first else {
-        panic!("首帧应是完整快照：{first:?}");
-    };
-    assert_eq!(snapshot.revision, 1);
-    assert!(snapshot.extensions.is_empty());
+    assert_eq!(first.revision, 1);
+    assert!(first.extensions.is_empty());
+    let instance = first.instance_id.clone();
 
     let page = client
-        .list_catalog_extensions(100, None, Some(snapshot.revision))
+        .list_catalog_extensions(100, None, Some(&first.version()))
         .await
-        .expect("按快照修订号读取列表");
-    assert_eq!(page.revision, snapshot.revision);
+        .expect("按快照版本读取列表");
+    assert_eq!(page.version(), first.version());
 
     client
-        .publish_extension(&manifest("search-hot"), FAST_B.as_bytes(), Some("0.1.0"))
+        .publish_extension(
+            &manifest("search-hot"),
+            FAST_B.as_bytes(),
+            Some("0.1.0"),
+            None,
+        )
         .await
         .expect("发布应成功");
 
-    let changed = tokio::time::timeout(Duration::from_secs(3), subscription.next())
+    let second = tokio::time::timeout(Duration::from_secs(3), subscription.next())
         .await
-        .expect("3 秒内应收到目录变更")
-        .expect("变更应有效");
-    let CatalogEvent::Changed(change) = changed else {
-        panic!("第二帧应是增量：{changed:?}");
-    };
-    assert_eq!(change.revision, 2);
-    assert_eq!(change.changed, vec!["search-hot".to_string()]);
-    assert!(change.removed.is_empty());
+        .expect("3 秒内应收到新快照")
+        .expect("快照应有效");
+    assert_eq!(second.instance_id, instance);
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.extensions.len(), 1);
+    assert_eq!(second.extensions[0].name, "search-hot");
 
     let page = client
-        .list_catalog_extensions(100, None, Some(change.revision))
+        .list_catalog_extensions(100, None, Some(&second.version()))
         .await
-        .expect("按新修订号读取列表");
+        .expect("按新快照版本读取列表");
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].name, "search-hot");
 
-    // 旧修订号的详情请求必须拒绝，避免控制台混合新旧状态。
-    let stale = client.get_extension_at("search-hot", Some(1)).await;
+    // 旧版本详情请求必须拒绝，避免控制台混合新旧状态。
+    let stale = client
+        .get_extension_at("search-hot", Some(&first.version()))
+        .await;
     assert!(
         stale.as_ref().is_err_and(|error| matches!(
             error,
             guyu_client::ClientError::Http { status: 409, .. }
         )),
-        "旧修订号应 409：{stale:?}"
+        "旧目录版本应 409：{stale:?}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_instance_changes_after_restart_even_when_revision_repeats() {
+    let first = fixture().await;
+    let second = fixture().await;
+    let first_version = version_of(&get(&first.app, "/api/v1/extensions").await);
+    let second_version = version_of(&get(&second.app, "/api/v1/extensions").await);
+    assert_eq!(first_version.revision, 1);
+    assert_eq!(second_version.revision, 1);
+    assert_ne!(first_version.instance_id, second_version.instance_id);
+
+    // 新实例的 revision=1 不能被旧实例的 revision=1 当成同一份目录。
+    let cross = get(
+        &second.app,
+        &format!("/api/v1/extensions{}", version_query(&first_version)),
+    )
+    .await;
+    assert_eq!(cross.status, StatusCode::CONFLICT);
+    assert_eq!(cross.error_code(), "extension_catalog_changed");
+    assert_eq!(
+        cross.json()["error"]["details"]["instance_id"],
+        json!(second_version.instance_id)
+    );
+}
+
+#[tokio::test]
+async fn failed_publish_keeps_previous_catalog_version() {
+    let fixture = fixture().await;
+    let app = &fixture.app;
+    let good = publish(app, "search-hot", FAST_B).await;
+    assert_eq!(good.status, StatusCode::CREATED);
+
+    // 目录冲突：携带过期版本发布不同内容，发布必须回滚并保持上一版。
+    let stale = publish_at(
+        app,
+        "search-hot",
+        SLOW_A,
+        &CatalogVersion {
+            instance_id: version_of(&good).instance_id,
+            revision: 1,
+        },
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.error_code(), "extension_catalog_changed");
+    assert_eq!(
+        stale.json()["error"]["details"]["revision"],
+        json!(2),
+        "发布冲突的 409 应带当前目录版本"
+    );
+    assert_eq!(
+        stale.json()["error"]["details"]["instance_id"],
+        json!(version_of(&good).instance_id)
     );
 
-    let published: PublishExtensionResult = client
-        .publish_extension(&manifest("search-hot"), FAST_B.as_bytes(), Some("0.1.0"))
-        .await
-        .expect("重复发布应成功");
-    assert!(!published.changed);
+    let listing = get(app, "/api/v1/extensions").await;
+    assert_eq!(version_of(&listing).revision, 2);
+    // 目录、磁盘与内存一致：重载没有变化。
+    let reload = send(
+        app,
+        request(Method::POST, "/api/v1/extensions/reload", Some(TOKEN), None),
+    )
+    .await;
+    assert_eq!(
+        reload.json()["extensions"].as_array().map(Vec::len),
+        Some(0)
+    );
 }

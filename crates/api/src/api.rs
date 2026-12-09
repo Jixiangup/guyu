@@ -19,7 +19,7 @@ mod store;
 mod task;
 
 pub use catalog::{
-    ExtensionCatalogChange, ExtensionCatalogPage, ExtensionCatalogSnapshot, ExtensionSummary,
+    CatalogVersion, ExtensionCatalogPage, ExtensionCatalogSnapshot, ExtensionSummary,
     PublishExtensionRequest, PublishExtensionResult, ReloadExtensionsResult,
 };
 pub use extension::{

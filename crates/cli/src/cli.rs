@@ -161,15 +161,14 @@ struct PublishResultView {
     #[serde(default)]
     version: Option<String>,
     content_hash: String,
+    instance_id: String,
     revision: u64,
-    activated: bool,
     changed: bool,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ReloadResultView {
+    instance_id: String,
     revision: u64,
     #[serde(default)]
     extensions: Vec<PublishResultView>,
@@ -236,28 +235,22 @@ fn publish_extension(
         })?,
     )?;
     println!(
-        "{} {} 当前修订 {}：{}",
+        "{} {} 当前目录 {}#{}：{}",
         result.name,
         result
             .version
             .as_deref()
             .map(|version| format!("v{version}"))
             .unwrap_or_else(|| "无版本号".into()),
+        result.instance_id,
         result.revision,
-        if !result.changed {
-            "内容未变化，未重新加载"
-        } else if result.activated {
-            "已预检并激活，无需重启宿主"
+        if result.changed {
+            "已发布并激活"
         } else {
-            "文件已发布但尚未激活"
+            "内容未变化，未重新加载"
         }
     );
     println!("  内容摘要 {}", result.content_hash);
-    if let Some(error) = result.error {
-        bail!(
-            "{error}\n处理建议：修复后重试 `extension publish`，或执行 `guyu-cli extension reload` 重新激活磁盘上的版本"
-        );
-    }
     Ok(())
 }
 
@@ -277,42 +270,23 @@ fn reload_extensions(url: Option<&str>) -> anyhow::Result<()> {
             )
         })?,
     )?;
-    println!("当前扩展目录修订 {}", result.revision);
+    println!("当前扩展目录 {}#{}", result.instance_id, result.revision);
     if result.extensions.is_empty() {
         println!("  没有需要激活的变化");
         return Ok(());
     }
     for extension in &result.extensions {
-        let state = if extension.activated {
-            if extension.changed {
-                "已激活"
-            } else {
-                "内容未变化"
-            }
-        } else {
-            "未激活"
-        };
         println!(
-            "  {} {} 修订 {}：{}",
+            "  {} {} 目录 {}#{}：已激活",
             extension.name,
             extension
                 .version
                 .as_deref()
                 .map(|version| format!("v{version}"))
                 .unwrap_or_default(),
-            extension.revision,
-            state
+            extension.instance_id,
+            extension.revision
         );
-        if let Some(error) = &extension.error {
-            eprintln!("    {error}");
-        }
-    }
-    if let Some(failed) = result
-        .extensions
-        .iter()
-        .find(|extension| !extension.activated)
-    {
-        bail!("扩展 {} 已落盘但未激活，请核对上面的原因", failed.name);
     }
     Ok(())
 }

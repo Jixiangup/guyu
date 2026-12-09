@@ -140,9 +140,15 @@ async fn extensions_list_requires_auth_and_paginates_by_name() -> Result<()> {
         Some(3)
     );
     let empty_page = get(&support::harness().app, listing).await;
+    let empty = empty_page.json();
+    assert_eq!(empty["items"], json!([]));
+    assert_eq!(empty["limit"], 20);
+    assert!(empty["cursor"].is_null());
+    assert!(empty["next_cursor"].is_null());
+    assert_eq!(empty["revision"], 1);
     assert_eq!(
-        empty_page.json(),
-        json!({"items": [], "limit": 20, "cursor": null, "next_cursor": null, "revision": 1})
+        empty["instance_id"],
+        empty_page.header("x-guyu-catalog-instance")
     );
     for (query, code) in [
         ("limit=0", "invalid_field"),

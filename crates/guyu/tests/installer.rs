@@ -6,7 +6,7 @@ use anyhow::Result;
 use guyu_core::ABI;
 use guyu_host::{
     Config, ExtensionRegistry, State,
-    installer::{InstallerError, install_with_fetch, official_cdn},
+    installer::{InstallerError, install_with_fetch, official_cdn, recover_pending_publications},
     load_manifests,
 };
 use serde_json::{Value, json};
@@ -105,7 +105,6 @@ fn publishes_raw_files_loadable_by_existing_registry() -> Result<()> {
 
     assert_eq!(outcome.name, NAME);
     assert_eq!(outcome.version, VERSION);
-    assert!(outcome.restart_required);
     assert_eq!(
         requests,
         vec![
@@ -147,7 +146,6 @@ fn validates_component_abi_without_running_start_code() -> Result<()> {
     let outcome = install_with_fetch(&config, NAME, VERSION, |url, limit| {
         fixture.fetch(url, limit)
     })?;
-    assert!(outcome.restart_required);
     let state = Arc::new(State::open_in_memory()?);
     assert!(ExtensionRegistry::load(&config, state).is_err());
     Ok(())
@@ -368,5 +366,87 @@ fn only_https_release_asset_paths_for_the_official_repository_are_allowed() -> R
     ] {
         assert!(!official_cdn(&Url::parse(url)?), "{url}");
     }
+    Ok(())
+}
+
+#[test]
+fn recovery_rolls_back_publish_that_was_not_confirmed() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let config = config(&temporary)?;
+    let fixture = Fixture::new()?;
+    install_with_fetch(&config, NAME, VERSION, |url, limit| {
+        fixture.fetch(url, limit)
+    })?;
+
+    let state = Arc::new(State::open_in_memory()?);
+    let registry = ExtensionRegistry::load(&config, state)?;
+    let previous_hash = registry
+        .snapshot()
+        .get(NAME)
+        .expect("初始安装应加载")
+        .content_hash
+        .clone();
+    let destination = config.extensions_dir.join(NAME);
+    let previous_manifest = fs::read(destination.join("manifest.yaml"))?;
+
+    // 模拟进程在磁盘换位后、内存激活前崩溃：新包已在目标目录，旧包在备份，激活日志仍在。
+    let staging = config.extensions_dir.join(".guyu-install-staging");
+    fs::create_dir_all(staging.join("package-crashed"))?;
+    fs::create_dir_all(staging.join("previous-crashed"))?;
+    fs::rename(&destination, staging.join("previous-crashed"))?;
+    fs::create_dir_all(&destination)?;
+    fs::write(destination.join("manifest.yaml"), manifest(NAME, false))?;
+    fs::write(
+        destination.join(format!("{NAME}.wasm")),
+        b"not the previous component",
+    )?;
+    fs::write(
+        staging.join(format!("activate-{NAME}.json")),
+        serde_json::to_vec(&json!({
+            "name": NAME,
+            "staged": "package-crashed",
+            "previous": "previous-crashed",
+        }))?,
+    )?;
+
+    // 真实启动顺序：先按激活日志恢复，再加载扩展。
+    let recovered = recover_pending_publications(&config)?;
+    assert_eq!(recovered, vec![NAME.to_owned()]);
+    assert_eq!(
+        fs::read(config.extensions_dir.join(NAME).join("manifest.yaml"))?,
+        previous_manifest
+    );
+    assert!(!staging.join(format!("activate-{NAME}.json")).exists());
+    let registry = ExtensionRegistry::load(&config, Arc::new(State::open_in_memory()?))?;
+    let restored = registry.snapshot().get(NAME).expect("回滚后应仍是上一版");
+    assert_eq!(restored.content_hash, previous_hash);
+    Ok(())
+}
+
+#[test]
+fn recovery_removes_unconfirmed_first_install() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let config = config(&temporary)?;
+    let destination = config.extensions_dir.join(NAME);
+    fs::create_dir_all(&destination)?;
+    fs::write(destination.join("manifest.yaml"), manifest(NAME, false))?;
+    fs::write(
+        destination.join(format!("{NAME}.wasm")),
+        b"unconfirmed component",
+    )?;
+
+    let staging = config.extensions_dir.join(".guyu-install-staging");
+    fs::create_dir_all(staging.join("package-crashed"))?;
+    fs::write(
+        staging.join(format!("activate-{NAME}.json")),
+        serde_json::to_vec(&json!({ "name": NAME, "staged": "package-crashed" }))?,
+    )?;
+
+    let recovered = recover_pending_publications(&config)?;
+    assert_eq!(recovered, vec![NAME.to_owned()]);
+    assert!(!destination.exists(), "首次安装未确认激活应回滚为未安装");
+    assert!(!staging.join(format!("activate-{NAME}.json")).exists());
+    let registry = ExtensionRegistry::load(&config, Arc::new(State::open_in_memory()?))?;
+    assert!(registry.snapshot().get(NAME).is_none());
     Ok(())
 }

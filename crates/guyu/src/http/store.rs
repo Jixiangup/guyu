@@ -3,7 +3,7 @@
 use axum::{
     Json,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use guyu_api::{InstallRequest, StoreExtension};
@@ -14,7 +14,10 @@ use crate::{
     installer::{self, InstallerError},
 };
 
-use super::{ApiPath, AppState, QueryParams, RawBody, error::ApiError, parse_json, tasks::Page};
+use super::{
+    ApiPath, AppState, QueryParams, RawBody, catalog::with_catalog_version, error::ApiError,
+    parse_json, tasks::Page,
+};
 
 const CURSOR_PREFIX: &str = "v1:store-extensions:name:";
 
@@ -52,9 +55,9 @@ fn read_config(engine: &crate::Engine) -> Result<Config, ApiError> {
         .map_err(|_| ApiError::internal("无法读取扩展安装目录"))
 }
 
-/// 已加载（已激活）或已写入磁盘、等待激活的扩展都算已安装，和接口文档一致。
-fn installed(config: &Config, registry: &ExtensionRegistry, name: &str) -> bool {
-    registry.snapshot().get(name).is_some() || config.extensions_dir.join(name).exists()
+/// 已激活的扩展才是已安装。磁盘上未被激活的目录不算安装完成，避免控制台显示不可用的扩展。
+fn installed(registry: &ExtensionRegistry, name: &str) -> bool {
+    registry.snapshot().get(name).is_some()
 }
 
 pub(super) async fn list_extensions(
@@ -90,7 +93,7 @@ pub(super) async fn list_extensions(
             None
         };
         for entry in &mut items {
-            entry.installed = installed(&config, &engine.registry, &entry.name);
+            entry.installed = installed(&engine.registry, &entry.name);
         }
         Ok(Json(Page {
             items,
@@ -135,20 +138,22 @@ pub(super) async fn get_extension(
                     format!("官方目录中没有扩展 {extension_id}"),
                 )
             })?;
-        entry.installed = installed(&config, &engine.registry, &entry.name);
+        entry.installed = installed(&engine.registry, &entry.name);
         Ok(Json(entry))
     })
     .await
 }
 
-/// 下载并校验完整包后交给注册表落盘并立即激活；只有内存激活成功时
-/// `restart_required` 才为 `false`，已落盘未激活会带 `activation_error`。
+/// 下载并校验完整包后交给注册表落盘并立即激活；只有磁盘与内存都提交成功才返回 201，
+/// 失败会回滚到上一版并返回 409/422/500。
 pub(super) async fn install_extension(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
+    headers: HeaderMap,
     RawBody(body): RawBody,
 ) -> Result<Response, ApiError> {
     let request: InstallRequest = parse_json(&body)?;
+    let expected = super::catalog::request_catalog_version(&headers)?;
     let result = app
         .blocking(move |engine| {
             let config = read_config(engine)?;
@@ -157,15 +162,20 @@ pub(super) async fn install_extension(
                     .map_err(store_error)?;
             engine
                 .registry
-                .install_store_package(package)
+                .install_store_package(package, expected.as_ref())
                 .map_err(super::catalog::publish_error)
         })
         .await?;
     let location = format!("/api/v1/store-extensions/{}", result.name);
-    Ok((
+    let version = guyu_api::CatalogVersion {
+        instance_id: result.instance_id.clone(),
+        revision: result.revision,
+    };
+    let response = (
         StatusCode::CREATED,
         [(header::LOCATION, location)],
         Json(result),
     )
-        .into_response())
+        .into_response();
+    Ok(with_catalog_version(&version, response))
 }

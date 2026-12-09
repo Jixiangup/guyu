@@ -2,8 +2,8 @@
 //! 提供。原生客户端自带网络执行器，浏览器版本使用 Fetch。
 //!
 //! 任务事件流用 [`Client::subscribe_tasks`] 订阅；扩展目录用
-//! [`Client::subscribe_extension_catalog`] 订阅，首次收到完整快照，之后收到变更通知。
-//! 两者断开后都需要调用方重新订阅。
+//! [`Client::subscribe_extension_catalog`] 订阅，每次都收到完整快照，调用方按
+//! `(instance_id, revision)` 去重。两者断开后都需要调用方重新订阅。
 //!
 //! # Examples
 //!
@@ -24,7 +24,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt};
 use reqwest::{Method, RequestBuilder, Response, header};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use url::Host;
@@ -35,7 +35,7 @@ use guyu_api::{
     PublishExtensionRequest,
 };
 pub use guyu_api::{
-    Candidate, ConfigView, ErrorObject as ApiError, ExtensionCatalogChange, ExtensionCatalogPage,
+    Candidate, CatalogVersion, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
     ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
     ExtensionSummary, Grant, InstallResult, MediaKind, Page, Profile, PublishExtensionResult,
     ReloadExtensionsResult, RunStatus, StoreExtension, TaskEvent, TaskRow,
@@ -52,6 +52,7 @@ const PROFILE_PATH: &str = "/api/v1/profile";
 const CONFIG_PATH: &str = "/api/v1/config";
 const TASK_EVENT: &str = "task";
 const CATALOG_EVENT: &str = "catalog";
+const CATALOG_INSTANCE_HEADER: &str = "x-guyu-catalog-instance";
 const CATALOG_REVISION_HEADER: &str = "x-guyu-catalog-revision";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -278,9 +279,11 @@ impl Client {
         })
     }
 
-    /// 打开扩展目录的 SSE 订阅。宿主先发送当前完整目录快照，之后发送目录变更。
-    /// 订阅建立后，可以用快照里的 `revision` 调用 [`Client::list_catalog_extensions`]
-    /// 拉取同一修订号下的完整声明列表。
+    /// 打开扩展目录的 SSE 订阅。宿主在首连、重连和每次目录变化时都下发完整快照，
+    /// 调用方按 `(instance_id, revision)` 去重：同一实例内只接受更新的修订号，
+    /// `instance_id` 变化说明宿主已重启，必须接受新实例的快照，不能用旧实例的修订号拒绝。
+    /// 订阅建立后，可以用快照里的 [`CatalogVersion`] 调用
+    /// [`Client::list_catalog_extensions`] 拉取同一版本的完整声明列表。
     ///
     /// # Errors
     /// 握手失败、HTTP 状态异常或响应媒体类型不符时返回错误。断开后须重新订阅。
@@ -295,7 +298,8 @@ impl Client {
         })
     }
 
-    /// 读取按扩展名升序排列的一页已加载扩展。`cursor` 使用上一页返回的游标。
+    /// 读取按扩展名升序排列的一页已加载扩展，不检查目录版本。`cursor` 使用上一页返回的
+    /// 游标。需要与目录快照保持一致时用 [`Client::list_catalog_extensions`]。
     ///
     /// # Errors
     /// 页大小或游标不合法、请求失败或响应无法解析时返回错误。
@@ -308,27 +312,31 @@ impl Client {
             .await
     }
 
-    /// 读取一页扩展声明以及该页所属的目录修订号。`cursor` 使用上一页返回的游标；
-    /// `revision` 提供时宿主会拒绝不同于该修订号的请求，避免翻页期间混入两份快照。
+    /// 读取一页扩展声明以及该页所属的目录版本。`cursor` 使用上一页返回的游标；
+    /// `version` 提供时以查询参数 `instance` 与 `revision` 要求宿主返回同一版本的目录，
+    /// 避免翻页期间混入两份快照。两个查询参数总是同时发送。
     ///
     /// # Errors
     /// 页大小或游标不合法、宿主返回 409（目录已变化）、请求失败或响应无法解析时返回错误。
-    /// 409 以 [`ClientError::Http`] 原样返回，调用方应重新订阅或重新拉取目录。
+    /// 409 以 [`ClientError::Http`] 原样返回，`error.details` 含新的 `instance_id` 与
+    /// `revision`，调用方应重新读取目录。
     pub async fn list_catalog_extensions(
         &self,
         limit: usize,
         cursor: Option<&str>,
-        revision: Option<u64>,
+        version: Option<&CatalogVersion>,
     ) -> Result<ExtensionCatalogPage<ExtensionDeclaration>, ClientError> {
-        let mut request = self
-            .request(Method::GET, self.url(EXTENSIONS_PATH))
-            .query(&[("limit", limit)]);
+        let mut query = vec![("limit", limit.to_string())];
         if let Some(cursor) = cursor {
-            request = request.query(&[("cursor", cursor)]);
+            query.push(("cursor", cursor.to_owned()));
         }
-        if let Some(revision) = revision {
-            request = request.query(&[("revision", revision)]);
+        if let Some(version) = version {
+            query.push(("instance", version.instance_id.clone()));
+            query.push(("revision", version.revision.to_string()));
         }
+        let request = self
+            .request(Method::GET, self.url(EXTENSIONS_PATH))
+            .query(&query);
         request_json(request).await
     }
 
@@ -345,14 +353,17 @@ impl Client {
             .await
     }
 
-    /// 让宿主下载、校验并安装商店中指定的扩展版本。
+    /// 让宿主下载、校验并安装商店中指定的扩展版本。`catalog` 提供时把两个目录版本
+    /// 请求头一起发送，宿主发现目录已变化时返回 409，不会按旧目录安装。
     ///
     /// # Errors
-    /// 扩展 ID 或版本不合法、版本不可用、扩展已安装或宿主安装失败时返回错误。
+    /// 扩展 ID 或版本不合法、版本不可用、扩展已安装、目录已变化（409）或宿主安装失败时
+    /// 返回错误。成功返回的 [`InstallResult`] 带安装后的目录版本。
     pub async fn install_store_extension(
         &self,
         id: &str,
         version: &str,
+        catalog: Option<&CatalogVersion>,
     ) -> Result<InstallResult, ClientError> {
         let url = self.resource_url(
             STORE_EXTENSIONS_PATH,
@@ -363,6 +374,10 @@ impl Client {
         let request = self.request(Method::POST, url).json(&InstallRequest {
             version: version.to_owned(),
         });
+        let request = match catalog {
+            Some(catalog) => with_catalog_version(request, catalog),
+            None => request,
+        };
         request_json_with_timeout(request, STORE_INSTALL_TIMEOUT).await
     }
 
@@ -382,7 +397,8 @@ impl Client {
         request_json_with_timeout(request, timeout).await
     }
 
-    /// 读取扩展声明和当前可以批准的能力范围。
+    /// 读取扩展声明和当前可以批准的能力范围，不检查目录版本。
+    /// 需要与目录快照保持一致时用 [`Client::get_extension_at`]。
     ///
     /// # Errors
     /// 扩展 ID 无效、扩展未加载或请求失败时返回错误。
@@ -391,33 +407,26 @@ impl Client {
         request_json(self.request(Method::GET, url)).await
     }
 
-    /// 读取扩展声明，并返回产生该声明的目录修订号。`revision` 提供时要求宿主返回同一
-    /// 修订号的声明，避免读到更新后的目录。
+    /// 读取扩展声明，并返回产生该声明的目录版本。`version` 提供时以查询参数 `instance`
+    /// 与 `revision` 要求宿主返回同一版本的声明，避免读到更新后的目录。
     ///
     /// # Errors
     /// 扩展 ID 无效、宿主返回 409（目录已变化）、扩展未加载、请求失败、响应无法解析或
-    /// 缺少 `x-guyu-catalog-revision` 响应头时返回错误。
+    /// 缺少任一目录版本响应头时返回 [`ClientError::InvalidResponse`]。
     pub async fn get_extension_at(
         &self,
         id: &str,
-        revision: Option<u64>,
-    ) -> Result<(ExtensionDeclaration, u64), ClientError> {
+        version: Option<&CatalogVersion>,
+    ) -> Result<(ExtensionDeclaration, CatalogVersion), ClientError> {
         let mut url = self.extension_url(id, &[])?;
-        if let Some(revision) = revision {
+        if let Some(version) = version {
             url.query_pairs_mut()
-                .append_pair("revision", &revision.to_string());
+                .append_pair("instance", &version.instance_id)
+                .append_pair("revision", &version.revision.to_string());
         }
         let (declaration, headers) =
             request_json_with_headers(self.request(Method::GET, url), REQUEST_TIMEOUT).await?;
-        let revision = headers
-            .get(CATALOG_REVISION_HEADER)
-            .ok_or_else(|| ClientError::InvalidResponse("扩展响应缺少目录修订号".to_owned()))?
-            .to_str()
-            .map_err(|_| ClientError::InvalidResponse("目录修订号不是可见 ASCII".to_owned()))?
-            .trim()
-            .parse()
-            .map_err(|_| ClientError::InvalidResponse("目录修订号不是整数".to_owned()))?;
-        Ok((declaration, revision))
+        Ok((declaration, catalog_version_from_headers(&headers)?))
     }
 
     /// 读取扩展的非秘密生效值与秘密字段的设置状态。
@@ -445,8 +454,8 @@ impl Client {
         request_json(self.request(Method::PATCH, url).json(values)).await
     }
 
-    /// 在指定目录修订号下局部更新扩展配置。宿主发现当前修订号已经变化时拒绝写入，
-    /// 调用方应重新读取目录后再提交。
+    /// 在指定目录版本下局部更新扩展配置。宿主发现当前目录版本已经变化时拒绝写入，
+    /// 调用方应重新读取目录后再提交。两个版本请求头总是同时发送。
     ///
     /// # Errors
     /// 扩展未加载、字段校验未通过、目录已变化（409）或请求失败时返回错误。
@@ -455,13 +464,10 @@ impl Client {
         &self,
         id: &str,
         values: &Map<String, Value>,
-        revision: u64,
+        version: &CatalogVersion,
     ) -> Result<ExtensionConfigStatus, ClientError> {
         let url = self.extension_url(id, &["config"])?;
-        let request = self
-            .request(Method::PATCH, url)
-            .header(CATALOG_REVISION_HEADER, revision)
-            .json(values);
+        let request = with_catalog_version(self.request(Method::PATCH, url), version).json(values);
         request_json(request).await
     }
 
@@ -487,7 +493,8 @@ impl Client {
         request_json(self.request(Method::PUT, url).json(grants)).await
     }
 
-    /// 在指定目录修订号下整体替换扩展的能力批准。未包含的项目将撤销。
+    /// 在指定目录版本下整体替换扩展的能力批准。未包含的项目将撤销。
+    /// 两个版本请求头总是同时发送。
     ///
     /// # Errors
     /// 扩展未加载、批准超出当前可申请的范围、目录已变化（409）或请求失败时返回错误。
@@ -496,13 +503,10 @@ impl Client {
         &self,
         id: &str,
         grants: &ExtensionGrants,
-        revision: u64,
+        version: &CatalogVersion,
     ) -> Result<ExtensionGrants, ClientError> {
         let url = self.extension_url(id, &["grants"])?;
-        let request = self
-            .request(Method::PUT, url)
-            .header(CATALOG_REVISION_HEADER, revision)
-            .json(grants);
+        let request = with_catalog_version(self.request(Method::PUT, url), version).json(grants);
         request_json(request).await
     }
 
@@ -523,7 +527,8 @@ impl Client {
         Ok(response.result)
     }
 
-    /// 在指定目录修订号下执行扩展动作。宿主会固定使用该修订号的扩展快照。
+    /// 在指定目录版本下执行扩展动作。宿主会固定使用该版本的扩展快照。
+    /// 两个版本请求头总是同时发送。
     ///
     /// # Errors
     /// 动作 ID 无效、扩展或动作不存在、目录已变化（409）、动作执行失败或请求失败时
@@ -532,30 +537,31 @@ impl Client {
         &self,
         id: &str,
         action_id: &str,
-        revision: u64,
+        version: &CatalogVersion,
     ) -> Result<String, ClientError> {
         if !valid_segment(action_id) {
             return Err(ClientError::InvalidActionId);
         }
         let url = self.extension_url(id, &["actions", action_id])?;
-        let request = self
-            .request(Method::POST, url)
-            .header(CATALOG_REVISION_HEADER, revision);
+        let request = with_catalog_version(self.request(Method::POST, url), version);
         let response: ActionResult = request_json(request).await?;
         Ok(response.result)
     }
 
     /// 把本机构建好的完整扩展包提交给宿主，由宿主预检并原子发布，返回发布结果。
     /// 清单是 `manifest.yaml` 的完整文本，组件字节在请求里进行标准 base64 编码。
+    /// `catalog` 提供时把两个目录版本请求头一起发送，宿主发现目录已变化时返回 409，
+    /// 不会按旧目录发布。
     ///
     /// # Errors
-    /// 预检拒绝（422 或 409）、宿主不可用或请求失败时返回错误。已落盘但未激活时仍返回
-    /// [`PublishExtensionResult`]，其中 `activated` 为 `false` 且带 `error`。
+    /// 预检拒绝（422 或 409）、宿主不可用或请求失败时返回错误。失败时磁盘已回滚到上一版；
+    /// 成功返回的 [`PublishExtensionResult`] 带发布后的目录版本与 `changed`。
     pub async fn publish_extension(
         &self,
         manifest: &str,
         wasm: &[u8],
         version: Option<&str>,
+        catalog: Option<&CatalogVersion>,
     ) -> Result<PublishExtensionResult, ClientError> {
         let request = self
             .request(Method::POST, self.url(PUBLISH_EXTENSION_PATH))
@@ -564,21 +570,30 @@ impl Client {
                 wasm: STANDARD.encode(wasm),
                 version: version.map(str::to_owned),
             });
+        let request = match catalog {
+            Some(catalog) => with_catalog_version(request, catalog),
+            None => request,
+        };
         request_json_with_timeout(request, PUBLISH_TIMEOUT).await
     }
 
     /// 让宿主重新扫描安装目录并激活磁盘上的扩展，返回本次发生变化的扩展。
-    /// 没有变化时结果里的 `extensions` 为空且 `revision` 不变。
+    /// 没有变化时结果里的 `extensions` 为空且目录版本不变。`catalog` 提供时把两个目录
+    /// 版本请求头一起发送，目录已变化时返回 409。
     ///
     /// # Errors
-    /// 宿主重载失败或请求失败时返回错误。
-    pub async fn reload_extensions(&self) -> Result<ReloadExtensionsResult, ClientError> {
+    /// 宿主重载失败、目录已变化（409）或请求失败时返回错误。
+    pub async fn reload_extensions(
+        &self,
+        catalog: Option<&CatalogVersion>,
+    ) -> Result<ReloadExtensionsResult, ClientError> {
+        let request = self.request(Method::POST, self.url(RELOAD_EXTENSIONS_PATH));
+        let request = match catalog {
+            Some(catalog) => with_catalog_version(request, catalog),
+            None => request,
+        };
         // 重新激活可能要编译多个 WASM 组件，用和发布相同的超时，避免正常重载被 20 秒截断。
-        request_json_with_timeout(
-            self.request(Method::POST, self.url(RELOAD_EXTENSIONS_PATH)),
-            PUBLISH_TIMEOUT,
-        )
-        .await
+        request_json_with_timeout(request, PUBLISH_TIMEOUT).await
     }
 
     /// 读取宿主当前默认方案。
@@ -671,6 +686,40 @@ impl Client {
 
 fn valid_segment(value: &str) -> bool {
     !value.is_empty() && !matches!(value, "." | "..")
+}
+
+/// 给写请求同时加上目录版本的两个请求头；两者必须成对出现。
+fn with_catalog_version(request: RequestBuilder, version: &CatalogVersion) -> RequestBuilder {
+    request
+        .header(CATALOG_INSTANCE_HEADER, version.instance_id.as_str())
+        .header(CATALOG_REVISION_HEADER, version.revision.to_string())
+}
+
+/// 从响应头读取目录版本；实例号与修订号缺任一都按不符合契约处理。
+fn catalog_version_from_headers(
+    headers: &header::HeaderMap,
+) -> Result<CatalogVersion, ClientError> {
+    let instance_id = headers
+        .get(CATALOG_INSTANCE_HEADER)
+        .ok_or_else(|| ClientError::InvalidResponse("扩展响应缺少目录实例号".to_owned()))?
+        .to_str()
+        .map_err(|_| ClientError::InvalidResponse("目录实例号不是可见 ASCII".to_owned()))?
+        .trim();
+    if instance_id.is_empty() {
+        return Err(ClientError::InvalidResponse("目录实例号为空".to_owned()));
+    }
+    let revision = headers
+        .get(CATALOG_REVISION_HEADER)
+        .ok_or_else(|| ClientError::InvalidResponse("扩展响应缺少目录修订号".to_owned()))?
+        .to_str()
+        .map_err(|_| ClientError::InvalidResponse("目录修订号不是可见 ASCII".to_owned()))?
+        .trim()
+        .parse()
+        .map_err(|_| ClientError::InvalidResponse("目录修订号不是整数".to_owned()))?;
+    Ok(CatalogVersion {
+        instance_id: instance_id.to_owned(),
+        revision,
+    })
 }
 
 fn server_origin(input: &str) -> Result<Url, ClientError> {
@@ -888,16 +937,6 @@ impl EventBudget {
     }
 }
 
-/// 扩展目录订阅下发的事件。首次事件是完整快照，之后是变更通知。
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum CatalogEvent {
-    /// 建立订阅时下发的完整目录快照。
-    Snapshot(ExtensionCatalogSnapshot),
-    /// 之后发生的一次目录变更，只包含变化的扩展名和新修订号。
-    Changed(ExtensionCatalogChange),
-}
-
 struct EventSubscription<T> {
     #[cfg(not(target_arch = "wasm32"))]
     events: tokio::sync::mpsc::Receiver<Result<T, ClientError>>,
@@ -1002,15 +1041,16 @@ impl TaskSubscription {
 /// 一条扩展目录订阅。丢弃后关闭流。在桌面端同时取消对应的工作任务。
 #[must_use = "丢弃订阅会关闭扩展目录事件流"]
 pub struct ExtensionCatalogSubscription {
-    events: EventSubscription<CatalogEvent>,
+    events: EventSubscription<ExtensionCatalogSnapshot>,
 }
 
 impl ExtensionCatalogSubscription {
-    /// 等待下一条目录事件。忽略心跳和其他事件类型。
+    /// 等待下一份完整目录快照。忽略心跳和其他事件类型；同一实例内新快照的修订号可能相同，
+    /// 调用方按 `(instance_id, revision)` 自行去重。
     ///
     /// # Errors
     /// 读取失败或流结束时返回错误，调用方可以重新订阅以获取新的完整快照。
-    pub async fn next(&mut self) -> Result<CatalogEvent, ClientError> {
+    pub async fn next(&mut self) -> Result<ExtensionCatalogSnapshot, ClientError> {
         self.events.next().await
     }
 }

@@ -208,7 +208,7 @@ fn publish_marked_package(
         ));
     }
 
-    match registry.publish_local(package) {
+    match registry.publish_local(package, None) {
         Ok(result) if result.changed => {
             info!(
                 extension = %result.name,
@@ -224,18 +224,14 @@ fn publish_marked_package(
         }
         Ok(result) => {
             debug!(extension = %result.name, "开发监听内容未变化，跳过发布");
-            if result.activated {
-                Ok(())
-            } else {
-                Err(result.error.unwrap_or_else(|| "扩展未激活".to_string()))
-            }
+            Ok(())
         }
         Err(PublishError::Rejected { code, message }) => {
             Err(format!("预检失败 [{code}]：{message}"))
         }
-        Err(PublishError::PublishedNotActive { message, .. }) => {
-            Err(format!("已落盘但未激活：{message}"))
-        }
+        Err(PublishError::CatalogChanged { revision, .. }) => Err(format!(
+            "扩展目录在发布过程中变化（当前修订 {revision}），等下一轮重试"
+        )),
         Err(PublishError::Storage(message)) => Err(message),
     }
 }

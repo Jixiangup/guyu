@@ -5,6 +5,7 @@ mod support;
 use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
 use anyhow::Result;
+use guyu_api::CatalogVersion;
 use guyu_core::{ABI, Grant, MediaKind, SearchQuery};
 use guyu_host::{
     Config, ExtensionRegistry, State,
@@ -77,9 +78,11 @@ fn publishes_new_version_and_isolates_in_flight_calls() -> Result<()> {
     let registry = registry_for(&config, state);
 
     let initial = registry.snapshot();
-    let old =
-        registry.publish_local(package("search-hot", manifest("search-hot", true), SLOW_A))?;
-    assert!(old.activated && old.changed);
+    let old = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), SLOW_A),
+        None,
+    )?;
+    assert!(old.changed);
     assert!(old.revision > initial.revision());
 
     let before = registry.snapshot();
@@ -94,9 +97,11 @@ fn publishes_new_version_and_isolates_in_flight_calls() -> Result<()> {
     };
     thread::sleep(Duration::from_millis(30));
 
-    let fresh =
-        registry.publish_local(package("search-hot", manifest("search-hot", true), FAST_B))?;
-    assert!(fresh.activated && fresh.changed);
+    let fresh = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
+    assert!(fresh.changed);
     assert_eq!(fresh.revision, before.revision() + 1);
 
     let new_extension = registry.snapshot().get("search-hot").expect("新版本已激活");
@@ -122,10 +127,11 @@ fn publishes_new_version_and_isolates_in_flight_calls() -> Result<()> {
     assert!(new_elapsed < Duration::from_secs(5));
 
     // 相同内容重复发布：不重新加载、不递增修订号。
-    let again =
-        registry.publish_local(package("search-hot", manifest("search-hot", true), FAST_B))?;
+    let again = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
     assert!(!again.changed);
-    assert!(again.activated);
     assert_eq!(again.revision, fresh.revision);
     Ok(())
 }
@@ -139,7 +145,10 @@ fn rejects_bad_component_abi_and_contract_changes() -> Result<()> {
 
     let (code, _) = rejected(
         registry
-            .publish_local(package("search-hot", manifest("search-hot", true), BROKEN))
+            .publish_local(
+                package("search-hot", manifest("search-hot", true), BROKEN),
+                None,
+            )
             .expect_err("坏组件应被拒绝"),
     );
     assert_eq!(code, "invalid_package");
@@ -150,18 +159,21 @@ fn rejects_bad_component_abi_and_contract_changes() -> Result<()> {
     );
     let (code, _) = rejected(
         registry
-            .publish_local(package("search-hot", mismatch, FAST_B))
+            .publish_local(package("search-hot", mismatch, FAST_B), None)
             .expect_err("ABI 不匹配应被拒绝"),
     );
     assert_eq!(code, "incompatible_abi");
 
-    registry.publish_local(package("search-hot", manifest("search-hot", true), FAST_B))?;
+    registry.publish_local(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
     let contract_change = format!(
         "name: search-hot\nlabel: 测试\nkind: search\nabi: {ABI}\ninput: query\noutput: choice\n"
     );
     let (code, message) = rejected(
         registry
-            .publish_local(package("search-hot", contract_change, FAST_B))
+            .publish_local(package("search-hot", contract_change, FAST_B), None)
             .expect_err("端口变化应拒绝热切换"),
     );
     assert_eq!(code, "extension_contract_changed");
@@ -176,10 +188,16 @@ fn rejects_duplicate_names_default_conflicts_and_bad_disk_packages() -> Result<(
     let config = config(&directory);
     let registry = registry_for(&config, state);
 
-    registry.publish_local(package("search-one", manifest("search-one", true), SLOW_A))?;
+    registry.publish_local(
+        package("search-one", manifest("search-one", true), SLOW_A),
+        None,
+    )?;
     let (code, _) = rejected(
         registry
-            .publish_local(package("search-two", manifest("search-two", true), FAST_B))
+            .publish_local(
+                package("search-two", manifest("search-two", true), FAST_B),
+                None,
+            )
             .expect_err("同种类默认扩展冲突应被拒绝"),
     );
     assert_eq!(code, "default_conflict");
@@ -189,7 +207,7 @@ fn rejects_duplicate_names_default_conflicts_and_bad_disk_packages() -> Result<(
     let name = "search-one";
     let (code, _) = rejected(
         registry
-            .publish_local(package(name, manifest(name, true), BROKEN))
+            .publish_local(package(name, manifest(name, true), BROKEN), None)
             .expect_err("坏包应被拒绝"),
     );
     assert_eq!(code, "invalid_package");
@@ -218,7 +236,7 @@ fn rejects_incompatible_saved_config_and_grants() -> Result<()> {
         "search-hot",
         "config:\n  - { key: LIMIT, label: Limit, type: number }\n",
     );
-    registry.publish_local(package("search-hot", with_config, FAST_B))?;
+    registry.publish_local(package("search-hot", with_config, FAST_B), None)?;
 
     // 保存值在新声明里仍是 number，但内容无法解析：必须明确拒绝，而不是静默迁移/清空。
     state.extension_settings_set(
@@ -227,11 +245,10 @@ fn rejects_incompatible_saved_config_and_grants() -> Result<()> {
     )?;
     let (code, message) = rejected(
         registry
-            .publish_local(package(
-                "search-hot",
-                manifest_with("search-hot", ""),
-                FAST_B,
-            ))
+            .publish_local(
+                package("search-hot", manifest_with("search-hot", ""), FAST_B),
+                None,
+            )
             .expect_err("类型不匹配的保存配置应被拒绝"),
     );
     assert_eq!(code, "incompatible_config");
@@ -242,7 +259,7 @@ fn rejects_incompatible_saved_config_and_grants() -> Result<()> {
         "search-hot",
         "capabilities:\n  - { id: http.fetch, hosts: [a.example.test] }\n",
     );
-    registry.publish_local(package("search-hot", with_host, FAST_B))?;
+    registry.publish_local(package("search-hot", with_host, FAST_B), None)?;
     state.grant_set(
         "search-hot",
         "http.fetch",
@@ -257,7 +274,7 @@ fn rejects_incompatible_saved_config_and_grants() -> Result<()> {
     );
     let (code, message) = rejected(
         registry
-            .publish_local(package("search-hot", other_host, FAST_B))
+            .publish_local(package("search-hot", other_host, FAST_B), None)
             .expect_err("缩小的授权范围应收敛为明确错误"),
     );
     assert_eq!(code, "incompatible_grant");
@@ -272,17 +289,22 @@ fn concurrent_publishes_serialize_and_restart_loads_last_version() -> Result<()>
     let config = config(&directory);
     let registry = Arc::new(registry_for(&config, state));
 
-    let first =
-        match registry.publish_local(package("search-hot", manifest("search-hot", true), SLOW_A)) {
-            Ok(result) => result,
-            Err(error) => panic!("首次发布应成功：{error}"),
-        };
+    let first = match registry.publish_local(
+        package("search-hot", manifest("search-hot", true), SLOW_A),
+        None,
+    ) {
+        Ok(result) => result,
+        Err(error) => panic!("首次发布应成功：{error}"),
+    };
 
     let mut handles = Vec::new();
     for wasm in [FAST_B, SLOW_A] {
         let registry = registry.clone();
         handles.push(thread::spawn(move || {
-            registry.publish_local(package("search-hot", manifest("search-hot", true), wasm))
+            registry.publish_local(
+                package("search-hot", manifest("search-hot", true), wasm),
+                None,
+            )
         }));
     }
     for handle in handles {
@@ -325,9 +347,9 @@ fn reload_activates_package_written_by_build_script() -> Result<()> {
     )?;
     std::fs::write(installed.join("search-hot.wasm"), FAST_B)?;
 
-    let result = registry.reload_from_disk()?;
+    let result = registry.reload_from_disk(None)?;
     assert_eq!(result.extensions.len(), 1);
-    assert!(result.extensions[0].activated);
+    assert!(result.extensions[0].changed);
     assert_eq!(
         registry
             .snapshot()
@@ -337,7 +359,7 @@ fn reload_activates_package_written_by_build_script() -> Result<()> {
     );
 
     // 再次重载：内容一致，不产生变化、不递增修订号。
-    let again = registry.reload_from_disk()?;
+    let again = registry.reload_from_disk(None)?;
     assert!(again.extensions.is_empty());
     assert_eq!(again.revision, result.revision);
     Ok(())
@@ -350,18 +372,20 @@ fn store_install_activates_immediately_and_duplicate_is_rejected() -> Result<()>
     let config = config(&directory);
     let registry = registry_for(&config, state);
 
-    let outcome = registry.install_store_package(package(
-        "search-hot",
-        manifest("search-hot", true),
-        FAST_B,
-    ))?;
-    assert!(!outcome.restart_required);
-    assert!(outcome.activation_error.is_none());
+    let outcome = registry.install_store_package(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
+    assert_eq!(outcome.name, "search-hot");
+    assert_eq!(outcome.revision, registry.snapshot().revision());
     assert!(registry.snapshot().get("search-hot").is_some());
 
     let (code, _) = rejected(
         registry
-            .install_store_package(package("search-hot", manifest("search-hot", true), SLOW_A))
+            .install_store_package(
+                package("search-hot", manifest("search-hot", true), SLOW_A),
+                None,
+            )
             .expect_err("商店安装不覆盖已激活版本"),
     );
     assert_eq!(code, "duplicate_extension");
@@ -447,5 +471,154 @@ fn write_marker(installed: &std::path::Path, marker: &serde_json::Value) -> Resu
     let temporary = installed.join(".guyu-published.tmp");
     std::fs::write(&temporary, serde_json::to_vec(marker)?)?;
     std::fs::rename(temporary, installed.join(".guyu-published"))?;
+    Ok(())
+}
+
+#[test]
+fn restart_uses_new_instance_id_and_restarts_revision_numbers() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let state = Arc::new(State::open_in_memory()?);
+    let config = config(&directory);
+    let registry = registry_for(&config, state);
+    let first = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
+    let before_restart = registry.snapshot();
+    assert_eq!(before_restart.revision(), 2);
+    assert_eq!(first.revision, 2);
+    assert_eq!(first.instance_id, before_restart.instance_id());
+
+    drop(registry);
+    let restarted = registry_for(&config, Arc::new(State::open_in_memory()?));
+    let after_restart = restarted.snapshot();
+    assert_ne!(after_restart.instance_id(), first.instance_id);
+    // 重启后的修订号从 1 重新开始；跨进程比较必须带 instance_id。
+    assert_eq!(after_restart.revision(), 1);
+    assert_eq!(
+        after_restart
+            .get("search-hot")
+            .map(|extension| extension.version.clone()),
+        Some(Some("0.1.0".to_owned()))
+    );
+    Ok(())
+}
+
+#[test]
+fn same_version_wasm_replacement_survives_restart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let state = Arc::new(State::open_in_memory()?);
+    let config = config(&directory);
+    let registry = registry_for(&config, state);
+    let first = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
+    let replaced = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), SLOW_A),
+        None,
+    )?;
+    assert!(replaced.changed);
+    assert_eq!(replaced.version.as_deref(), Some("0.1.0"));
+    assert_ne!(replaced.content_hash, first.content_hash);
+    assert_eq!(replaced.revision, first.revision + 1);
+    let active_hash = registry
+        .snapshot()
+        .get("search-hot")
+        .expect("替换后应有激活版本")
+        .content_hash
+        .clone();
+    assert_eq!(active_hash, replaced.content_hash);
+
+    drop(registry);
+    let restarted = registry_for(&config, Arc::new(State::open_in_memory()?));
+    let restored = restarted
+        .snapshot()
+        .get("search-hot")
+        .expect("重启后应加载");
+    assert_eq!(restored.content_hash, active_hash);
+    assert_eq!(restored.version.as_deref(), Some("0.1.0"));
+    Ok(())
+}
+
+#[test]
+fn failed_publish_rolls_back_disk_and_restart_keeps_previous_version() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let state = Arc::new(State::open_in_memory()?);
+    let config = config(&directory);
+    let registry = registry_for(&config, state);
+    let good = registry.publish_local(
+        package("search-hot", manifest("search-hot", true), FAST_B),
+        None,
+    )?;
+    let version = registry.snapshot().catalog_version();
+
+    // 用旧目录版本发布不同内容：提交临界区内的前置检查必须拒绝，并回滚磁盘。
+    let stale = CatalogVersion {
+        instance_id: version.instance_id.clone(),
+        revision: version.revision - 1,
+    };
+    let error = registry
+        .publish_local(
+            package("search-hot", manifest("search-hot", true), SLOW_A),
+            Some(&stale),
+        )
+        .expect_err("过期目录版本应被拒绝");
+    assert_eq!(error.code(), "extension_catalog_changed");
+    assert_eq!(registry.snapshot().revision(), version.revision);
+
+    // 当前进程仍使用上一版，磁盘也已回滚。
+    let active = registry
+        .snapshot()
+        .get("search-hot")
+        .expect("上一版应仍激活");
+    assert_eq!(active.content_hash, good.content_hash);
+    let reload = registry.reload_from_disk(None)?;
+    assert!(reload.extensions.is_empty(), "磁盘不应残留被拒绝的新包");
+
+    drop(registry);
+    let restarted = registry_for(&config, Arc::new(State::open_in_memory()?));
+    let restored = restarted
+        .snapshot()
+        .get("search-hot")
+        .expect("重启后应加载上一版");
+    assert_eq!(restored.content_hash, good.content_hash);
+    Ok(())
+}
+
+#[test]
+fn concurrent_publishes_with_same_expected_version_reject_the_loser() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let state = Arc::new(State::open_in_memory()?);
+    let config = config(&directory);
+    let registry = Arc::new(registry_for(&config, state));
+    let expected = registry.snapshot().catalog_version();
+
+    let mut handles = Vec::new();
+    for wasm in [FAST_B, SLOW_A] {
+        let registry = registry.clone();
+        let expected = expected.clone();
+        handles.push(thread::spawn(move || {
+            registry.publish_local(
+                package("search-hot", manifest("search-hot", true), wasm),
+                Some(&expected),
+            )
+        }));
+    }
+    let outcomes: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("发布线程不应 panic"))
+        .collect();
+    let successes = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+    assert_eq!(successes, 1, "并发发布应只有一个成功：{outcomes:?}");
+    let failure = outcomes
+        .iter()
+        .find_map(|outcome| outcome.as_ref().err())
+        .expect("应有一个失败结果");
+    assert_eq!(failure.code(), "extension_catalog_changed");
+
+    // 磁盘与内存一致：重载没有变化，拒绝方的包没有留在磁盘上。
+    let reload = registry.reload_from_disk(None)?;
+    assert!(reload.extensions.is_empty());
     Ok(())
 }

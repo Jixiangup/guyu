@@ -49,7 +49,7 @@ fn response_types_preserve_cursor_and_error_fields() -> serde_json::Result<()> {
 #[test]
 fn extension_catalog_types_round_trip_and_omit_optional_fields() -> serde_json::Result<()> {
     use guyu_api::{
-        ExtensionCatalogChange, ExtensionCatalogPage, ExtensionCatalogSnapshot, ExtensionSummary,
+        CatalogVersion, ExtensionCatalogPage, ExtensionCatalogSnapshot, ExtensionSummary,
         InstallResult, PublishExtensionResult, ReloadExtensionsResult,
     };
 
@@ -59,51 +59,58 @@ fn extension_catalog_types_round_trip_and_omit_optional_fields() -> serde_json::
     assert_eq!(serde_json::to_value(&summary)?, summary_json);
 
     let snapshot_json = json!({
+        "instance_id": "0f1e2d3c4b5a6978",
         "revision": 3,
         "extensions": [{ "name": "search-pansou", "label": "PanSou 搜索", "page": true, "version": "0.1.0" }]
     });
     let snapshot: ExtensionCatalogSnapshot = serde_json::from_value(snapshot_json.clone())?;
-    assert_eq!(snapshot.revision, 3);
+    assert_eq!(snapshot.version().revision, 3);
     assert_eq!(serde_json::to_value(&snapshot)?, snapshot_json);
-
-    let change_json = json!({ "revision": 4, "changed": ["search-pansou"], "removed": [] });
-    let change: ExtensionCatalogChange = serde_json::from_value(change_json.clone())?;
-    assert_eq!(serde_json::to_value(&change)?, change_json);
 
     let page_json = json!({
         "items": [],
         "limit": 20,
         "cursor": null,
         "next_cursor": null,
+        "instance_id": "0f1e2d3c4b5a6978",
         "revision": 4
     });
     let page: ExtensionCatalogPage<ExtensionSummary> = serde_json::from_value(page_json.clone())?;
-    assert_eq!(page.revision, 4);
+    assert_eq!(
+        page.version(),
+        CatalogVersion {
+            instance_id: "0f1e2d3c4b5a6978".to_owned(),
+            revision: 4,
+        }
+    );
     assert_eq!(serde_json::to_value(&page)?, page_json);
 
     let publish_json = json!({
         "name": "search-pansou",
         "content_hash": "ab".repeat(32),
+        "instance_id": "0f1e2d3c4b5a6978",
         "revision": 4,
-        "activated": false,
-        "changed": true,
-        "error": "组件无法实例化"
+        "changed": true
     });
     let publish: PublishExtensionResult = serde_json::from_value(publish_json.clone())?;
     assert_eq!(publish.version, None);
     assert_eq!(serde_json::to_value(&publish)?, publish_json);
 
-    let reload_json = json!({ "revision": 4, "extensions": [] });
+    let reload_json = json!({
+        "instance_id": "0f1e2d3c4b5a6978",
+        "revision": 4,
+        "extensions": []
+    });
     let reload: ReloadExtensionsResult = serde_json::from_value(reload_json.clone())?;
     assert_eq!(serde_json::to_value(&reload)?, reload_json);
 
     let install_json = json!({
         "name": "search-pansou",
         "version": "0.1.0",
-        "restart_required": false
+        "instance_id": "0f1e2d3c4b5a6978",
+        "revision": 4
     });
     let install: InstallResult = serde_json::from_value(install_json.clone())?;
-    assert_eq!(install.activation_error, None);
     assert_eq!(serde_json::to_value(&install)?, install_json);
     Ok(())
 }

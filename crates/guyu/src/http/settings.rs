@@ -22,7 +22,10 @@ use crate::{
     extension::{ExtensionSnapshot, LoadedExtension, validate_grants},
     http::{
         ApiPath, AppState, QueryParams, RawBody,
-        catalog::{ensure_revision, query_revision, request_revision, with_catalog_revision},
+        catalog::{
+            ensure_catalog_version, query_catalog_version, request_catalog_version,
+            with_catalog_version,
+        },
         error::{ApiError, field_details},
         parse_json,
     },
@@ -107,7 +110,7 @@ fn decode_extension_cursor(cursor: &str) -> Result<String, ApiError> {
 
 /// `GET /api/v1/extensions` 按扩展名升序读取已加载的清单声明，不含生效配置。
 /// 默认每页 20 条，最多 100 条。`cursor` 原样使用上一页的 `next_cursor`；
-/// 响应带当前目录修订号，`?revision=` 与当前值不一致时返回 409。
+/// 响应带当前目录版本，`?instance=&revision=` 与当前值不一致时返回 409。
 ///
 /// # Errors
 /// `limit` 不是正整数、`cursor` 无效或修订号已过期时返回 400 / 409。
@@ -126,11 +129,11 @@ pub async fn list_extensions(
     };
     let cursor = params.get("cursor").map(str::to_owned);
     let after = cursor.as_deref().map(decode_extension_cursor).transpose()?;
-    let requested_revision = query_revision(&params)?;
+    let requested_version = query_catalog_version(&params)?;
 
     let snapshot = app.engine.registry.snapshot();
-    ensure_revision(requested_revision, snapshot.revision())?;
-    let revision = snapshot.revision();
+    let version = snapshot.catalog_version();
+    ensure_catalog_version(requested_version.as_ref(), &version)?;
 
     let mut items: Vec<_> = snapshot
         .declarations()
@@ -152,30 +155,31 @@ pub async fn list_extensions(
         limit,
         cursor,
         next_cursor,
-        revision,
+        instance_id: version.instance_id.clone(),
+        revision: version.revision,
     };
-    Ok(with_catalog_revision(revision, Json(page)))
+    Ok(with_catalog_version(&version, Json(page)))
 }
 
 /// `GET /api/v1/extensions/{extension_id}`：读取扩展声明及当前可批准的范围。
-/// 支持 `?revision=` 一致性检查，响应带当前目录修订号。
+/// 支持 `?instance=&revision=` 一致性检查，响应带当前目录版本。
 pub async fn get_extension(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
     params: QueryParams,
 ) -> Result<Response, ApiError> {
-    let requested_revision = query_revision(&params)?;
-    let (revision, declaration) = app
+    let requested_version = query_catalog_version(&params)?;
+    let (version, declaration) = app
         .blocking(move |engine| {
             let snapshot = engine.registry.snapshot();
-            ensure_revision(requested_revision, snapshot.revision())?;
+            ensure_catalog_version(requested_version.as_ref(), &snapshot.catalog_version())?;
             let extension = require_extension(&snapshot, &extension_id)?;
             let mut declaration = extension.manifest.declaration.clone();
             declaration.capabilities = extension.capabilities().map_err(ApiError::from)?;
-            Ok((snapshot.revision(), declaration))
+            Ok((snapshot.catalog_version(), declaration))
         })
         .await?;
-    Ok(with_catalog_revision(revision, Json(declaration)))
+    Ok(with_catalog_version(&version, Json(declaration)))
 }
 
 fn extension_config_status(
@@ -204,12 +208,12 @@ fn visible_extension_config(
 }
 
 /// `GET /api/v1/extensions/{extension_id}/config-status`：读取非秘密生效值与每个秘密字段的存在状态。
-/// 状态包含兼容配置来源。扩展未加载时返回 404，响应带当前目录修订号。
+/// 状态包含兼容配置来源。扩展未加载时返回 404，响应带当前目录版本。
 pub async fn get_extension_config_status(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    let (revision, status) = app
+    let (version, status) = app
         .blocking(move |engine| {
             let snapshot = engine.registry.snapshot();
             let extension = require_extension(&snapshot, &extension_id)?;
@@ -218,19 +222,19 @@ pub async fn get_extension_config_status(
                 .extension_settings(&extension_id)
                 .map_err(ApiError::from)?;
             let status = extension_config_status(&extension, &saved)?;
-            Ok((snapshot.revision(), status))
+            Ok((snapshot.catalog_version(), status))
         })
         .await?;
-    Ok(with_catalog_revision(revision, Json(status)))
+    Ok(with_catalog_version(&version, Json(status)))
 }
 
 /// `GET /api/v1/extensions/{extension_id}/config`：读取生效配置，不返回秘密值。
-/// 响应带当前目录修订号。
+/// 响应带当前目录版本。
 pub async fn get_extension_config(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    let (revision, config) = app
+    let (version, config) = app
         .blocking(move |engine| {
             let snapshot = engine.registry.snapshot();
             let extension = require_extension(&snapshot, &extension_id)?;
@@ -239,10 +243,10 @@ pub async fn get_extension_config(
                 .extension_settings(&extension_id)
                 .map_err(ApiError::from)?;
             let config = visible_extension_config(&extension, &saved)?;
-            Ok((snapshot.revision(), config))
+            Ok((snapshot.catalog_version(), config))
         })
         .await?;
-    Ok(with_catalog_revision(revision, config))
+    Ok(with_catalog_version(&version, config))
 }
 
 /// `PUT /api/v1/extensions/{extension_id}/config`：整体替换已保存配置。
@@ -254,11 +258,11 @@ pub async fn put_extension_config(
     RawBody(body): RawBody,
 ) -> Result<Response, ApiError> {
     let incoming = parse_json::<Map<String, Value>>(&body)?;
-    let requested_revision = request_revision(&headers)?;
-    let (revision, response) = app
+    let requested_version = request_catalog_version(&headers)?;
+    let (version, response) = app
         .write_extension_config(move |engine| {
             let snapshot = engine.registry.snapshot();
-            ensure_revision(requested_revision, snapshot.revision())?;
+            ensure_catalog_version(requested_version.as_ref(), &snapshot.catalog_version())?;
             let extension = require_extension(&snapshot, &extension_id)?;
             let mut saved = HashMap::new();
             for (key, value) in incoming {
@@ -286,10 +290,10 @@ pub async fn put_extension_config(
                 .state
                 .extension_settings_replace(&extension_id, &saved)
                 .map_err(ApiError::from)?;
-            Ok((snapshot.revision(), response))
+            Ok((snapshot.catalog_version(), response))
         })
         .await?;
-    Ok(with_catalog_revision(revision, response))
+    Ok(with_catalog_version(&version, response))
 }
 
 /// `PATCH /api/v1/extensions/{extension_id}/config` 局部修改保存值并返回生效配置状态。
@@ -305,11 +309,11 @@ pub async fn patch_extension_config(
     RawBody(body): RawBody,
 ) -> Result<Response, ApiError> {
     let incoming = parse_json::<Map<String, Value>>(&body)?;
-    let requested_revision = request_revision(&headers)?;
-    let (revision, status) = app
+    let requested_version = request_catalog_version(&headers)?;
+    let (version, status) = app
         .write_extension_config(move |engine| {
             let snapshot = engine.registry.snapshot();
-            ensure_revision(requested_revision, snapshot.revision())?;
+            ensure_catalog_version(requested_version.as_ref(), &snapshot.catalog_version())?;
             let extension = require_extension(&snapshot, &extension_id)?;
             let mut saved = engine
                 .state
@@ -317,7 +321,7 @@ pub async fn patch_extension_config(
                 .map_err(ApiError::from)?;
             if incoming.is_empty() {
                 let status = extension_config_status(&extension, &saved)?;
-                return Ok((snapshot.revision(), status));
+                return Ok((snapshot.catalog_version(), status));
             }
 
             for (key, value) in incoming {
@@ -367,19 +371,19 @@ pub async fn patch_extension_config(
                 .state
                 .extension_settings_replace(&extension_id, &saved)
                 .map_err(ApiError::from)?;
-            Ok((snapshot.revision(), status))
+            Ok((snapshot.catalog_version(), status))
         })
         .await?;
-    Ok(with_catalog_revision(revision, Json(status)))
+    Ok(with_catalog_version(&version, Json(status)))
 }
 
 /// `GET /api/v1/extensions/{extension_id}/grants`：读取用户已经保存的批准。
-/// 响应带当前目录修订号。
+/// 响应带当前目录版本。
 pub async fn get_extension_grants(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    let (revision, grants) = app
+    let (version, grants) = app
         .blocking(move |engine| {
             let snapshot = engine.registry.snapshot();
             require_extension(&snapshot, &extension_id)?;
@@ -387,14 +391,14 @@ pub async fn get_extension_grants(
                 .state
                 .grants_for(&extension_id)
                 .map_err(ApiError::from)?;
-            Ok((snapshot.revision(), grants))
+            Ok((snapshot.catalog_version(), grants))
         })
         .await?;
-    Ok(with_catalog_revision(revision, Json(grants)))
+    Ok(with_catalog_version(&version, Json(grants)))
 }
 
 /// `PUT /api/v1/extensions/{extension_id}/grants`：整体替换批准，拒绝超出声明的条目。
-/// 接受可选的 `x-guyu-catalog-revision`：目录已变化时返回 409。
+/// 接受可选的 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision`：目录已变化时返回 409。
 pub async fn put_extension_grants(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
@@ -402,11 +406,11 @@ pub async fn put_extension_grants(
     RawBody(body): RawBody,
 ) -> Result<Response, ApiError> {
     let grants = parse_json::<ExtensionGrants>(&body)?;
-    let requested_revision = request_revision(&headers)?;
-    let (revision, grants) = app
+    let requested_version = request_catalog_version(&headers)?;
+    let (version, grants) = app
         .blocking(move |engine| {
             let snapshot = engine.registry.snapshot();
-            ensure_revision(requested_revision, snapshot.revision())?;
+            ensure_catalog_version(requested_version.as_ref(), &snapshot.catalog_version())?;
             let extension = require_extension(&snapshot, &extension_id)?;
             let capabilities = extension.capabilities().map_err(ApiError::from)?;
             validate_grants(&capabilities, &grants)
@@ -415,10 +419,10 @@ pub async fn put_extension_grants(
                 .state
                 .grants_replace(&extension_id, &grants)
                 .map_err(ApiError::from)?;
-            Ok((snapshot.revision(), grants))
+            Ok((snapshot.catalog_version(), grants))
         })
         .await?;
-    Ok(with_catalog_revision(revision, Json(grants)))
+    Ok(with_catalog_version(&version, Json(grants)))
 }
 
 /// `POST /api/v1/extensions/{extension_id}/actions/{action_id}`：执行扩展声明的动作。
@@ -428,11 +432,11 @@ pub async fn run_extension_action(
     ApiPath((extension_id, action_id)): ApiPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let requested_revision = request_revision(&headers)?;
-    let (revision, result) = app
+    let requested_version = request_catalog_version(&headers)?;
+    let (version, result) = app
         .blocking(move |engine| {
             let snapshot = engine.registry.snapshot();
-            ensure_revision(requested_revision, snapshot.revision())?;
+            ensure_catalog_version(requested_version.as_ref(), &snapshot.catalog_version())?;
             let extension = require_extension(&snapshot, &extension_id)?;
             if !extension
                 .manifest
@@ -449,11 +453,11 @@ pub async fn run_extension_action(
             let result = extension
                 .call_action(&action_id)
                 .map_err(|error| ApiError::unprocessable("action_failed", error.to_string()))?;
-            Ok((snapshot.revision(), result))
+            Ok((snapshot.catalog_version(), result))
         })
         .await?;
-    Ok(with_catalog_revision(
-        revision,
+    Ok(with_catalog_version(
+        &version,
         Json(ActionResult { result }),
     ))
 }

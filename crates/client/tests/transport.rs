@@ -277,14 +277,21 @@ fn store_lists_compatible_versions_and_installs_the_selected_release() -> TestRe
     let (origin, server) = json_fixture(
         "POST /api/v1/store-extensions/search-example/install",
         Some(json!({"version": "0.1.0"})),
-        json!({"name": "search-example", "version": "0.1.0", "restart_required": true}),
+        json!({
+            "name": "search-example", "version": "0.1.0",
+            "instance_id": "host-a", "revision": 4
+        }),
     );
     let client = Client::new(&origin, TOKEN)?;
-    let result =
-        runtime.block_on(client.install_store_extension(&extension.name, &version.version))?;
+    let result = runtime.block_on(client.install_store_extension(
+        &extension.name,
+        &version.version,
+        None,
+    ))?;
     assert_eq!(result.name, extension.name);
     assert_eq!(result.version, version.version);
-    assert!(result.restart_required);
+    assert_eq!(result.instance_id, "host-a");
+    assert_eq!(result.revision, 4);
     server.join().expect("fixture panicked")?;
     Ok(())
 }

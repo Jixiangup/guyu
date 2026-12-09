@@ -366,6 +366,27 @@ impl<S: Send + Sync> FromRequest<S> for RawBody {
     }
 }
 
+/// 扩展发布请求体。路由上单独放了 64 MiB 上限，这里按该上限生成 413 文案，
+/// 避免默认的 1 MiB 提示与实际允许的请求体不一致。
+pub struct PublishBody(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for PublishBody {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        Bytes::from_request(request, state)
+            .await
+            .map(PublishBody)
+            .map_err(|rejection| {
+                if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                    ApiError::payload_too_large(catalog::PUBLISH_BODY_LIMIT)
+                } else {
+                    ApiError::from(rejection)
+                }
+            })
+    }
+}
+
 /// 把请求体解析成 `T`；错误按 400 的三种 code 归类。
 pub fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
     if body.is_empty() {

@@ -116,12 +116,12 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code, message)
     }
 
-    /// 413：请求体超过 1 MiB。
-    pub fn payload_too_large() -> Self {
+    /// 413：请求体超过该接口允许的上限。`limit` 必须是接口实际生效的字节数。
+    pub fn payload_too_large(limit: usize) -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",
-            "请求体超过 1 MiB 上限",
+            format!("请求体超过 {} 上限", human_body_limit(limit)),
         )
     }
 
@@ -263,10 +263,22 @@ impl From<PathRejection> for ApiError {
 impl From<BytesRejection> for ApiError {
     fn from(rejection: BytesRejection) -> Self {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            Self::payload_too_large()
+            Self::payload_too_large(super::MAX_BODY_BYTES)
         } else {
             Self::invalid_json("无法读取请求体")
         }
+    }
+}
+
+/// 把字节上限写成人类可读形式：整 MiB 用 MiB，其余用字节。
+fn human_body_limit(limit: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if limit >= MIB && limit.is_multiple_of(MIB) {
+        format!("{} MiB", limit / MIB)
+    } else if limit >= 1024 && limit.is_multiple_of(1024) {
+        format!("{} KiB", limit / 1024)
+    } else {
+        format!("{limit} 字节")
     }
 }
 

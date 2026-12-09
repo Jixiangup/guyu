@@ -268,6 +268,13 @@ async fn oversized_body_is_rejected_with_json_error() {
 
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(reply.error_code(), "payload_too_large");
+    assert!(
+        reply.json()["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("1 MiB")),
+        "413 文案应反映接口实际上限：{}",
+        reply.json()["error"]["message"]
+    );
 }
 
 #[tokio::test]

@@ -77,7 +77,7 @@ impl Store {
         self.feedback = None;
         let client = self.client.clone();
         self.operation = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let result = client.install_store_extension(&name, &version).await;
+            let result = client.install_store_extension(&name, &version, None).await;
             if let Err(error) = view.update(cx, |view, cx| {
                 view.pending = None;
                 if let Ok(installed) = &result {
@@ -88,33 +88,15 @@ impl Store {
                     {
                         entry.installed = true;
                     }
-                    // 宿主已在响应前完成激活；立即刷新，另一条同步路径是目录 SSE。
-                    view.extensions.update(cx, |extensions, cx| extensions.refresh(cx));
+                    // 宿主已在响应前完成激活；立即刷新扩展页，另一条同步路径是目录快照。
+                    view.extensions
+                        .update(cx, |extensions, cx| extensions.refresh(cx));
                 }
                 view.feedback = Some(match result {
-                    Ok(installed) => match installed.activation_error {
-                        Some(reason) => (
-                            format!(
-                                "{} {} 已写入磁盘，但激活失败：{reason}。修复后可重启 Guyu 或重新加载扩展再试。",
-                                installed.name, installed.version
-                            ),
-                            true,
-                        ),
-                        None if installed.restart_required => (
-                            format!(
-                                "{} {} 已安装。重启 Guyu 后可在扩展页配置和授权。",
-                                installed.name, installed.version
-                            ),
-                            false,
-                        ),
-                        None => (
-                            format!(
-                                "{} {} 已安装并已生效，可在扩展页配置和授权。",
-                                installed.name, installed.version
-                            ),
-                            false,
-                        ),
-                    },
+                    Ok(installed) => (
+                        format!("{} {} 已安装并生效。", installed.name, installed.version),
+                        false,
+                    ),
                     Err(error) => (error.to_string(), true),
                 });
                 cx.notify();
