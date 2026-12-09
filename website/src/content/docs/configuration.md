@@ -7,7 +7,7 @@ order: 1
 updated: 2026.12.08
 ---
 
-宿主配置可来自真实环境变量、设置页、仓库根的 `.env`（模板见 `.env.example`）和内置默认值，优先级依次降低。扩展配置由各自的 manifest 声明。官方扩展优先使用扩展配置 API 保存的值，再回退到原有的宿主设置与环境变量。
+宿主配置优先读取进程环境变量，其次是 SQLite 保存值、当前工作目录的 `.env`（模板见 `.env.example`）和内置默认值。扩展配置由各自的 manifest 声明。官方扩展优先使用扩展配置 API 保存的值，再回退到原有的宿主设置与环境变量。
 
 ## 全部字段
 
@@ -35,7 +35,7 @@ updated: 2026.12.08
 | `JELLYFIN_API_KEY` | `notifier-jellyfin` | 空 | Jellyfin 控制台生成的 API Key |
 | `JELLYFIN_MEDIA_ROOT` | `notifier-jellyfin` | 空 | Jellyfin 容器内看到的媒体根；与 `MEDIA_ROOT` 一致时留空 |
 | `GUYU_LISTEN_ADDR` | 宿主 | `127.0.0.1:5266` | server 的 HTTP 监听地址，可选 |
-| `GUYU_API_KEY` | 宿主 | `guyu` | `/api/v1/*` 与设置页的 Bearer Key，可在设置页修改 |
+| `GUYU_API_KEY` | 宿主 | `guyu` | `/api/v1/*` 的 Bearer Key，控制台和其他客户端通用 |
 | `GUYU_WEBHOOK_URL` | 宿主 | 空 | 事件推送的目标地址，可选；必须和 `GUYU_WEBHOOK_SECRET` 同时配置 |
 | `GUYU_WEBHOOK_SECRET` | 宿主 | 空 | Webhook 签名密钥，可选；必须和 `GUYU_WEBHOOK_URL` 同时配置 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | `decider-ai` | 空 | OpenAI 兼容接口，可选；不填则该扩展只注册不启用 |
@@ -59,9 +59,9 @@ updated: 2026.12.08
 
 ### `GUYU_API_KEY`
 
-- 作用：所有 `/api/v1/*` 请求要带的 `Authorization: Bearer <key>`，以及设置页 `/settings` 的登录口令。`GET /healthz` 不需要。
+- 作用：所有 `/api/v1/*` 请求要带的 `Authorization: Bearer <key>`，控制台也使用相同的 Key。`GET /healthz` 不需要。
 - 默认值：`guyu`——只建议在默认监听地址（`127.0.0.1:5266`，仅本机可达）下使用；改成 `0.0.0.0` 监听时启动会警告。
-- 必填：否。未配置时用默认值；可在设置页修改（重启后生效），接入方要同步更新。
+- 必填：否。未配置时用默认值。`PATCH /api/v1/config` 生效后，客户端需同步更新 Key。通过环境变量或 `.env` 修改时需重启宿主。
 - 建议：至少 16 个字符的随机串，例如 `openssl rand -hex 16`。
 
 ### `GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET`
@@ -72,14 +72,14 @@ updated: 2026.12.08
 - 建议：`GUYU_WEBHOOK_SECRET` 同样用至少 16 个字符的随机串。
 - 另一种方式：运行时调 `POST /api/v1/webhooks` 注册，注册信息保存在 SQLite 里，与这两个变量可以同时存在。
 
-## 设置页（`/settings`）
+## 管理宿主配置
 
-启动宿主后访问 `http://127.0.0.1:5266/settings`，用 API Key 登录。可在这里填写官方扩展的兼容配置。宿主设置存入 SQLite，环境变量覆盖的字段只读。修改 API Key 后用新 Key 登录。扩展的配置和批准可通过下面的 API 管理。
+用 `GET /api/v1/config` 查看配置来源，用 `PATCH /api/v1/config` 更新 SQLite 中的保存值。可选的原生和浏览器控制台使用相同的接口。若进程环境变量指定了同一配置项，则继续使用环境变量的值。 [API 用法](/docs/integration/#13-配置接口) · [控制台](/docs/console/)
 
 ## 配置并批准扩展
 
-1. 读取 `GET /api/v1/extensions/{extension_id}` 查看声明和 `config` 中的字段。每个扩展只收到自己声明的配置值。`GET /api/v1/extensions/{extension_id}/config` 读取该扩展保存的配置，GET 与 PUT 响应均省略 `secret` 原文。
-2. 用 `PUT /api/v1/extensions/{extension_id}/config` 写入配置。请求体为字段名到值的 JSON 对象，整体替换已保存的配置。配置更新时一并提供仍需保存的 secret，若直接回写读取响应，其中省略的 secret 会从逐扩展保存值移除。
+1. 通过 `GET /api/v1/extensions` 分页查找已加载的扩展。读取 `GET /api/v1/extensions/{extension_id}` 查看声明，再用 `GET /api/v1/extensions/{extension_id}/config-status` 读取非秘密生效值和秘密字段是否已设置。
+2. 用 `PATCH /api/v1/extensions/{extension_id}/config` 提交字段名到值的 JSON 对象。省略字段保留保存值，填入新值替换保存值，填 `null` 清除保存值并恢复默认或兼容来源。响应只报告秘密字段的设置状态。`PUT` 则整体替换保存值，省略的秘密字段也会从保存值移除。
 3. 重新读取扩展声明，确认当前可批准的能力及主机。`type: url` 的配置可为 `http.fetch` 提供主机，`hosts` 可声明固定主机。
 4. 用 `GET /api/v1/extensions/{extension_id}/grants` 读取批准。用 `PUT` 整体替换该扩展的批准，提交要保留的全部条目。省略的条目会撤销。`http.fetch` 的批准主机必须在当前声明范围内。暂存操作和 `kv.self` 各自声明和批准。
 
@@ -89,7 +89,7 @@ updated: 2026.12.08
 GUYU_URL=http://127.0.0.1:5266
 EXTENSION_URL="$GUYU_URL/api/v1/extensions/search-pansou"
 
-curl --fail-with-body -sS -X PUT "$EXTENSION_URL/config" \
+curl --fail-with-body -sS -X PATCH "$EXTENSION_URL/config" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"PANSOU_BASE_URL":"https://pansou.example.test"}'
@@ -118,7 +118,7 @@ curl --fail-with-body -sS -X PUT "$EXTENSION_URL/grants" \
 | `QUARK_COOKIE` | 浏览器登录夸克网页版，F12 网络面板里取 Cookie |
 | `OPENLIST_TOKEN` | 你的 OpenList「设置 → 其他」页复制 |
 | `JELLYFIN_API_KEY` | Jellyfin 控制台「API 密钥」新建 |
-| `GUYU_API_KEY` | 在设置页修改，或自己生成 `openssl rand -hex 16`；再把同一个值配给接入方 |
+| `GUYU_API_KEY` | 用 `openssl rand -hex 16` 生成，配置给宿主和接入方 |
 | `GUYU_WEBHOOK_SECRET` | 自己生成，并填进接收端用于验签 |
 
 Cookie 和 token 都会过期或被踢下线。转存开始失败时，第一件事是重新登录拿 Cookie，而不是怀疑代码。

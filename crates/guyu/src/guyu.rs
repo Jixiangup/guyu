@@ -36,6 +36,7 @@ pub mod engine;
 pub mod events;
 pub mod extension;
 pub mod http;
+pub mod installer;
 pub mod logging;
 pub mod manifests;
 pub mod state;

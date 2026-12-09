@@ -7,7 +7,39 @@ order: 1
 updated: 2026.12.09
 ---
 
-## 部署宿主
+## 使用 Docker Compose
+
+从仓库根目录运行以下命令。需要 Docker、Compose 插件和 `openssl`。`GUYU_VERSION` 填入已发布的完整标签，含 `v`。保留生成的 API Key，供客户端连接和重新部署使用。
+
+```sh
+export GUYU_VERSION=v0.1.0 # 替换为已发布的标签
+export GUYU_API_KEY="$(openssl rand -hex 16)"
+docker compose -f packaging/compose.yaml up -d
+```
+
+默认仅启动宿主，API 地址为 `http://127.0.0.1:5266`。需要浏览器控制台时启用 `console` profile，再访问 `http://127.0.0.1:8080`，输入相同的 API Key。
+
+```sh
+docker compose -f packaging/compose.yaml --profile console up -d
+```
+
+Compose 默认把两个端口绑定到本机回环地址。跨机器访问时，使用有访问限制的 HTTPS 反向代理。镜像计划随 `vX.Y.Z` 标签发布。发布前可在仓库根目录构建宿主镜像。 [从源码启动控制台](/docs/console/)
+
+```sh
+docker build -t guyu:local .
+GUYU_IMAGE=guyu:local docker compose -f packaging/compose.yaml up -d
+```
+
+容器用一个卷持久化 `/var/lib/guyu`。升级前备份该卷。镜像内置扩展会在首次建立空卷时复制，继续使用已有卷会保留原来的扩展组件。
+
+| 容器目录 | 内容 |
+| --- | --- |
+| `/var/lib/guyu/state` | SQLite 任务、配置和能力批准 |
+| `/var/lib/guyu/staging` | 下载暂存文件 |
+| `/var/lib/guyu/media` | 整理后的媒体库 |
+| `/var/lib/guyu/extensions` | 扩展清单和 WASM 组件 |
+
+## 从源码部署宿主
 
 Guyu 可单独运行 HTTP API。CLI、Telegram 机器人和自建客户端都连接这个接口。从源码安装时，先准备 Rust 和扩展工具链。从仓库根目录执行以下命令。 [工具链与扩展安装](/docs/quickstart/)
 

@@ -9,6 +9,7 @@
 
 pub mod error;
 pub mod settings;
+mod store;
 pub mod stream;
 pub mod tasks;
 pub mod webhooks;
@@ -95,16 +96,13 @@ impl RateLimiter {
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub bus: Arc<EventBus>,
-    /// 全局 webhook 目标（设置页修改 `GUYU_WEBHOOK_URL`/`SECRET` 后热更新）。
+    /// 全局 webhook 目标，配置接口修改 `GUYU_WEBHOOK_URL`/`SECRET` 后热更新。
     pub webhook_target: Arc<tokio::sync::RwLock<Option<WebhookTarget>>>,
     pub limiter: Arc<RateLimiter>,
     /// 带 Idempotency-Key 的请求串行执行，避免同键并发请求都判定「没见过」而重复创建。
     idempotency_gate: Arc<tokio::sync::Mutex<()>>,
+    extension_config_write_gate: Arc<tokio::sync::Mutex<()>>,
 }
-
-/// 设置页登录后的会话 Cookie 名。浏览器不能带 `Authorization` 头，
-/// 所以 `/settings` 与配置接口额外接受这个 Cookie（值为 API Key，百分号编码）。
-pub const SESSION_COOKIE: &str = "guyu_session";
 
 impl AppState {
     pub fn new(
@@ -118,6 +116,7 @@ impl AppState {
             webhook_target,
             limiter: Arc::new(RateLimiter::new(DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW)),
             idempotency_gate: Arc::new(tokio::sync::Mutex::new(())),
+            extension_config_write_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -134,12 +133,30 @@ impl AppState {
         F: FnOnce(&Engine) -> Result<T, ApiError> + Send + 'static,
     {
         let engine = self.engine.clone();
-        tokio::task::spawn_blocking(move || work(&engine))
-            .await
-            .map_err(|error| ApiError::internal(format!("阻塞任务线程异常退出:{error}")))?
+        let trace_id = current_trace_id();
+        tokio::task::spawn_blocking(move || match trace_id {
+            Some(trace_id) => TRACE_ID.sync_scope(trace_id, || work(&engine)),
+            None => work(&engine),
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("阻塞任务线程异常退出:{error}")))?
     }
 
-    /// 比对 API Key：从生效配置取当前值（设置页修改后立即生效），
+    async fn write_extension_config<T, F>(&self, work: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Engine) -> Result<T, ApiError> + Send + 'static,
+    {
+        let guard = self.extension_config_write_gate.clone().lock_owned().await;
+        // 请求取消时，仍由实际执行写入的线程持锁，避免覆盖并发更新。
+        self.blocking(move |engine| {
+            let _guard = guard;
+            work(engine)
+        })
+        .await
+    }
+
+    /// 比对 API Key：从生效配置取当前值（通过配置接口修改后立即生效），
     /// 比较摘要而不是原文，且不提前返回，避免通过耗时差异逐字节猜密钥。
     pub fn key_matches(&self, presented: &str) -> bool {
         let Ok(config) = self.engine.config.read() else {
@@ -155,21 +172,7 @@ impl AppState {
     }
 }
 
-/// 从 Cookie 头解析出 [`SESSION_COOKIE`] 的值（设置页登录写入，百分号编码往返）。
-pub fn session_key(headers: &HeaderMap) -> Option<String> {
-    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in cookie.split(';') {
-        let (name, value) = pair.trim().split_once('=')?;
-        if name == SESSION_COOKIE {
-            return url::form_urlencoded::parse(value.as_bytes())
-                .map(|(key, _)| key.into_owned())
-                .next();
-        }
-    }
-    None
-}
-
-/// 组装完整路由：`/healthz`、受保护的 `/api/v1/*` 与 `/settings` 设置页。
+/// 组装公开的 `/healthz` 和要求 Bearer 认证的 `/api/v1/*`。
 pub fn router(app: AppState) -> Router {
     let api = Router::new()
         .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
@@ -195,11 +198,27 @@ pub fn router(app: AppState) -> Router {
             "/profile",
             get(settings::get_profile).put(settings::put_profile),
         )
+        .route("/extensions", get(settings::list_extensions))
+        .route("/store-extensions", get(store::list_extensions))
         .route(
-            "/extensions/{extension_id}/config",
-            get(settings::get_extension_config).put(settings::put_extension_config),
+            "/store-extensions/{extension_id}",
+            get(store::get_extension),
+        )
+        .route(
+            "/store-extensions/{extension_id}/install",
+            post(store::install_extension),
         )
         .route("/extensions/{extension_id}", get(settings::get_extension))
+        .route(
+            "/extensions/{extension_id}/config",
+            get(settings::get_extension_config)
+                .put(settings::put_extension_config)
+                .patch(settings::patch_extension_config),
+        )
+        .route(
+            "/extensions/{extension_id}/config-status",
+            get(settings::get_extension_config_status),
+        )
         .route(
             "/extensions/{extension_id}/actions/{action_id}",
             post(settings::run_extension_action),
@@ -220,19 +239,9 @@ pub fn router(app: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), rate_limit))
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
 
-    // 设置页是浏览器界面：登录动作本身不要求认证，登录成功后靠会话 Cookie
-    // 访问页面与配置接口；限流同样适用，防止在线猜 API Key。
-    let settings = Router::new()
-        .route("/settings", get(settings::settings_page))
-        .route("/settings/login", post(settings::login))
-        .route("/settings/logout", post(settings::logout))
-        .route_layer(middleware::from_fn_with_state(app.clone(), rate_limit))
-        .layer(middleware::from_fn(with_trace_id));
-
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", api)
-        .merge(settings)
         .fallback(error::route_not_found)
         .method_not_allowed_fallback(error::method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -249,26 +258,19 @@ async fn authenticate(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let authorized = match request.headers().get(header::AUTHORIZATION) {
-        Some(value) => {
-            let presented = value
-                .to_str()
-                .map_err(|_| ApiError::unauthorized("Authorization 头不是合法文本"))?;
-            let key = presented
-                .split_once(' ')
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-                .map(|(_, key)| key.trim())
-                .ok_or_else(|| ApiError::unauthorized("Authorization 必须是 Bearer API Key"))?;
-            app.key_matches(key)
-        }
-        // 浏览器不能带 Authorization 头：设置页登录后的会话 Cookie 是第二种凭据。
-        None => session_key(request.headers()).is_some_and(|key| app.key_matches(&key)),
-    };
-
-    if !authorized {
-        return Err(ApiError::unauthorized(
-            "API Key 无效：请求带 Authorization: Bearer <GUYU_API_KEY>，或先在 /settings 用 API Key 登录",
-        ));
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .ok_or_else(|| ApiError::unauthorized("请发送 Authorization: Bearer <GUYU_API_KEY>"))?
+        .to_str()
+        .map_err(|_| ApiError::unauthorized("Authorization 头不是合法文本"))?;
+    let key = presented
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, key)| key.trim())
+        .ok_or_else(|| ApiError::unauthorized("Authorization 必须是 Bearer API Key"))?;
+    if !app.key_matches(key) {
+        return Err(ApiError::unauthorized("API Key 无效"));
     }
     Ok(next.run(request).await)
 }

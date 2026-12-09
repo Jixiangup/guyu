@@ -4,7 +4,7 @@
 
 提交片名、集号或分享链接，Guyu 按方案搜索、选择资源、下载并整理到媒体库。你可以用命令行、Telegram 机器人，也可以直接调用 API。
 
-[文档](https://guyu.liujixiang.me/) · [API 参考](https://guyu.liujixiang.me/api/) · [参与贡献](#参与贡献)
+[文档](https://guyu.liujixiang.me/) · [控制台](website/src/content/docs/console.md) · [API 参考](https://guyu.liujixiang.me/api/) · [参与贡献](#参与贡献)
 
 ```text
 CLI / Telegram / 自有客户端 ←─ HTTP + 事件 ─→ Guyu 宿主 ── WIT ──→ WASM 扩展

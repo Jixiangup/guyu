@@ -36,6 +36,7 @@ fn ranges_collapse_consecutive_numbers() {
     assert_eq!(format_episode_ranges(&[]), "");
 }
 
+#[cfg(feature = "archive")]
 #[test]
 fn extract_archive_video_unpacks_first_video_and_uses_only_file_name() {
     use std::io::Write;
@@ -70,6 +71,7 @@ fn extract_archive_video_unpacks_first_video_and_uses_only_file_name() {
     assert!(!dest.join("README.txt").exists(), "非视频条目不解压");
 }
 
+#[cfg(feature = "archive")]
 #[test]
 fn archive_without_video_is_an_error() {
     use std::io::Write;

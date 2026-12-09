@@ -5,6 +5,7 @@ members = [
     "crates/wasm-abi",
     "crates/guyu",
     "crates/cli",
+    "crates/console",
     "crates/telegram-bot",
     "extensions/search-pansou",
     "extensions/validator-pansou",
@@ -35,7 +36,6 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-askama = { version = "0.16", features = ["derive"] }
 axum = { version = "0.8", features = ["ws", "macros", "form"] }
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
@@ -58,6 +58,10 @@ url = "2"
 wasmtime = "51"
 wit-bindgen = "0.64"
 zip = "9"
+
+[workspace.lints.clippy]
+# 禁止通配符导入，见 AGENTS.md「Rust 编码指南」。clippy 默认放行 prelude 与测试模块内的 glob。
+wildcard_imports = "deny"
 
 [profile.release]
 lto = "thin"

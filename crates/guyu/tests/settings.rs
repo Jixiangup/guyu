@@ -1,4 +1,4 @@
-//! 配置接口（GET/PATCH /api/v1/config）、设置页（/settings）与 config 表测试。
+//! 宿主配置 API、连通性测试与 SQLite 配置表的集成测试。
 
 mod support;
 
@@ -169,136 +169,49 @@ async fn patch_config_missing_values_is_bad_request() {
 }
 
 #[tokio::test]
-async fn config_api_accepts_session_cookie() {
+async fn session_cookie_no_longer_authenticates_config_requests() {
     let harness = harness();
+    let body = json!({"values": {"AI_MODEL": "fixture-model"}});
+    let cookie = (header::COOKIE.as_str(), format!("guyu_session={TOKEN}"));
 
-    // 正确的会话 Cookie 可以代替 Bearer。
+    let read = Request::builder()
+        .uri("/api/v1/config")
+        .header(cookie.0, &cookie.1)
+        .body(Body::empty())
+        .expect("请求应能构造");
+    let write = patch_request("/api/v1/config", &body, Some(cookie));
+    for request in [read, write] {
+        let reply = support::send(&harness.app, request).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.error_code(), "unauthorized");
+        assert_eq!(reply.header("www-authenticate"), "Bearer");
+    }
+
+    let stored = harness.engine.state.config_all().expect("应能读取配置");
+    assert!(!stored.contains_key("AI_MODEL"));
     let reply = support::send(
         &harness.app,
-        patch_request(
-            "/api/v1/config",
-            &json!({"values": {"AI_MODEL": "deepseek-chat"}}),
-            Some((header::COOKIE.as_str(), format!("guyu_session={TOKEN}"))),
-        ),
+        patch_request("/api/v1/config", &body, Some(bearer(TOKEN))),
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-
-    // 错误的 Cookie 被拒绝。
-    let reply = support::send(
-        &harness.app,
-        patch_request(
-            "/api/v1/config",
-            &json!({"values": {"AI_MODEL": "deepseek-chat"}}),
-            Some((
-                header::COOKIE.as_str(),
-                "guyu_session=wrong-key".to_string(),
-            )),
-        ),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.json()["stored"]["AI_MODEL"], "fixture-model");
 }
 
 #[tokio::test]
-async fn settings_page_shows_login_without_session() {
+async fn removed_settings_routes_return_json_not_found() {
     let harness = harness();
-
-    let reply = support::send(
-        &harness.app,
-        Request::builder()
-            .uri("/settings")
-            .body(Body::empty())
-            .expect("请求应能构造"),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    let html = String::from_utf8(reply.body.to_vec()).expect("HTML 页面");
-    assert!(html.contains("输入 API Key"), "{html}");
-}
-
-#[tokio::test]
-async fn settings_page_renders_form_with_session_cookie() {
-    let harness = harness();
-
-    let reply = support::send(
-        &harness.app,
-        Request::builder()
-            .uri("/settings")
-            .header(header::COOKIE, format!("guyu_session={TOKEN}"))
-            .body(Body::empty())
-            .expect("请求应能构造"),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    let html = String::from_utf8(reply.body.to_vec()).expect("HTML 页面");
-    assert!(html.contains("谷雨设置"), "{html}");
-    assert!(html.contains("QUARK_COOKIE"), "配置目录应包含转存凭据");
-    assert!(html.contains("保存访问"), "每组应独立保存：{html}");
-    assert!(html.contains("测试连通性"), "可测服务应带测试按钮：{html}");
-}
-
-#[tokio::test]
-async fn settings_login_rejects_wrong_key_and_accepts_right_key() {
-    let harness = harness();
-
-    let form = |key: &str| {
-        let body = format!("api_key={key}");
-        Request::builder()
-            .method(Method::POST)
-            .uri("/settings/login")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(body))
-            .expect("请求应能构造")
-    };
-
-    let reply = support::send(&harness.app, form("wrong-key")).await;
-    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-    let html = String::from_utf8(reply.body.to_vec()).expect("HTML 页面");
-    assert!(html.contains("API Key 不正确"), "{html}");
-
-    let reply = support::send(&harness.app, form(TOKEN)).await;
-    assert_eq!(reply.status, StatusCode::SEE_OTHER);
-    assert!(reply.header("set-cookie").contains("guyu_session="));
-    assert!(reply.header("set-cookie").contains("HttpOnly"));
-
-    // 登录后的 Cookie 能打开设置页。
-    let cookie = reply
-        .headers
-        .get(header::SET_COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .expect("应带回会话 Cookie")
-        .to_string();
-    let reply = support::send(
-        &harness.app,
-        Request::builder()
-            .uri("/settings")
-            .header(header::COOKIE, cookie)
-            .body(Body::empty())
-            .expect("请求应能构造"),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::OK);
-    let html = String::from_utf8(reply.body.to_vec()).expect("HTML 页面");
-    assert!(html.contains("保存访问"), "{html}");
-}
-
-#[tokio::test]
-async fn settings_logout_clears_cookie() {
-    let harness = harness();
-
-    let reply = support::send(
-        &harness.app,
-        Request::builder()
-            .method(Method::POST)
-            .uri("/settings/logout")
-            .body(Body::empty())
-            .expect("请求应能构造"),
-    )
-    .await;
-    assert_eq!(reply.status, StatusCode::SEE_OTHER);
-    assert!(reply.header("set-cookie").contains("Max-Age=0"));
+    for (method, uri) in [
+        (Method::GET, "/settings"),
+        (Method::POST, "/settings/login"),
+        (Method::POST, "/settings/logout"),
+    ] {
+        let request = support::request(method, uri, Some(TOKEN), None);
+        let reply = support::send(&harness.app, request).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.error_code(), "route_not_found");
+        assert!(!reply.headers.contains_key(header::SET_COOKIE));
+    }
 }
 
 #[test]

@@ -137,8 +137,8 @@ struct ErrorObject {
 
 /// 通过 HTTP 提交一次点播任务（单集或区间），然后跟踪到终态。
 ///
-/// API Key 与监听地址都从 `.env`/环境变量/设置页读取，与 server 共用同一份配置；
-/// 跨机器时用 `--url` 指向 server（此时读不到设置页，需要环境变量或默认值）。
+/// 地址从 `GUYU_LISTEN_ADDR` 或 `--url` 读取。API Key 从进程环境变量或 `.env` 读取。
+/// 未指定地址或 Key 时会尝试读取本地 SQLite 保存的 Key，最后使用内置默认值。
 fn on_demand(
     title: &str,
     episodes: Option<&str>,

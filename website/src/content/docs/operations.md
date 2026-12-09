@@ -80,10 +80,9 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
 缺少 `Authorization` 头、Key 不对，都会得到 `unauthorized`。
 
 1. 请求头写成 `Authorization: Bearer <key>`，不是 `Key xxx`，也不能放进 query 参数；
-2. 客户端的 Key 和 server 的生效 Key 完全一致（环境变量、设置页保存值或默认 `guyu`），注意首尾空格和换行；
-3. 在设置页修改 `GUYU_API_KEY` 后要重启 server，旧进程仍在用旧值；
-4. 浏览器场景（设置页）用登录后的会话 Cookie，不经 `Authorization` 头；
-5. 经过反向代理时，确认代理确实把 `Authorization` 头转发过来了。
+2. 确认客户端的 Key 与宿主生效值一致。优先级依次是进程环境变量、SQLite 保存值、`.env`、默认值。
+3. 用宿主配置 API 修改生效的 API Key 后，客户端需要换用新 Key。
+4. 经过反向代理时，确认代理转发了客户端提供的 `Authorization` 头。
 
 `GET /healthz` 不需要认证，可以用它先确认服务本身是通的：
 
@@ -96,7 +95,7 @@ curl -i http://127.0.0.1:5266/healthz
 server 会在启动时校验配置，下面几种情况会直接拒绝启动，错误信息里有具体原因：
 
 - `GUYU_WEBHOOK_URL` 和 `GUYU_WEBHOOK_SECRET` 只配了其中一个，二者必须成对；
-- `GUYU_COMPLETE_LIMIT` 越界（环境变量或设置页保存值同样校验）；
+- `GUYU_COMPLETE_LIMIT` 越界（环境变量和 SQLite 保存值都会校验）；
 - `GUYU_LISTEN_ADDR` 格式不对，或端口已被占用。
 
 `guyu doctor` 会在 `listen addr`、`api key` 两行提示当前配置，先跑它。
@@ -108,7 +107,7 @@ server 会在启动时校验配置，下面几种情况会直接拒绝启动，�
 1. `curl http://<地址>/healthz` 能通吗？不通是网络、监听地址或防火墙问题。默认只监听 `127.0.0.1`，别的机器连不上，需要把 `GUYU_LISTEN_ADDR` 改成对应网卡地址；
 2. 返回 401：同上，WebSocket 也只认 `Authorization: Bearer`；
 3. 返回 400 或 426，`code` 为 `invalid_websocket_handshake`：请求不是合法的 WebSocket 升级，常见于用 `curl` 直接访问，或反向代理没有转发 `Upgrade` / `Connection` 头；
-4. 浏览器里连不上：浏览器的 `WebSocket` 和 `EventSource` 不能设请求头，也没有启用 CORS，需要自建反向代理注入 `Authorization`，见[接入方开发指南](/docs/integration/#9-浏览器与反向代理)；
+4. 浏览器端使用同源代理，并用带 `Authorization` 的 `fetch` 读取 SSE 响应。 [浏览器接入](/docs/integration/#9-浏览器与反向代理)
 5. SSE 连上了但迟迟收不到数据：中间层在缓冲响应，反向代理要关闭缓冲（nginx 的 `proxy_buffering off`）。服务端每 15 秒会发一条心跳注释，持续看到它说明连接是通的。
 
 宿主**不做空闲超时，也不会主动断开**连接。连着但长时间没有数据，是客户端要判断的事：定时发 Ping，连续没有 Pong 就重连。

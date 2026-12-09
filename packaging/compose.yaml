@@ -1,0 +1,23 @@
+services:
+  guyu:
+    image: "${GUYU_IMAGE:-ghcr.io/jixiangup/guyu:${GUYU_VERSION:-latest}}"
+    restart: unless-stopped
+    environment:
+      GUYU_API_KEY: "${GUYU_API_KEY:?请设置 GUYU_API_KEY}"
+    ports:
+      - "127.0.0.1:${GUYU_API_PORT:-5266}:5266"
+    volumes:
+      - guyu-data:/var/lib/guyu
+
+  console:
+    image: "${GUYU_CONSOLE_IMAGE:-ghcr.io/jixiangup/guyu-console:${GUYU_VERSION:-latest}}"
+    profiles: [console]
+    depends_on: [guyu]
+    restart: unless-stopped
+    environment:
+      GUYU_UPSTREAM: guyu:5266
+    ports:
+      - "127.0.0.1:${GUYU_CONSOLE_PORT:-8080}:8080"
+
+volumes:
+  guyu-data:

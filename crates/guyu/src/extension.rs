@@ -9,11 +9,16 @@ use anyhow::{Context, Result, anyhow, bail};
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
-use guyu_core::kernel::{
-    CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,
-    CAP_HTTP_FETCH, CAP_KV_SELF,
+use guyu_core::{
+    AuthorizeError, Candidate, CapabilityRequest, CloudFile, ConfigValueType, Decision,
+    DecisionContext, DownloadedFile, ExtensionDeclaration, ExtensionKind, ExtensionManifest, Grant,
+    HostFact, MediaKind, PublishedFile, SearchQuery, SeriesInfo, authorize,
+    kernel::{
+        CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,
+        CAP_HTTP_FETCH, CAP_KV_SELF,
+    },
+    resolve_config, validate_grant,
 };
-use guyu_core::*;
 use guyu_wasm_abi as abi;
 use guyu_wasm_abi::extension::guyu::abi::types as wit;
 
@@ -495,6 +500,28 @@ fn build_engine() -> Result<WasmEngine> {
     cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable);
     let engine = WasmEngine::new(&cfg).map_err(|e| anyhow!("创建 wasmtime 引擎失败:{e}"))?;
     Ok(engine)
+}
+
+pub(crate) fn validate_component(bytes: &[u8]) -> Result<()> {
+    let engine = build_engine()?;
+    let component =
+        Component::from_binary(&engine, bytes).map_err(|error| anyhow!("组件编译失败：{error}"))?;
+    let linker = extension_linker(&engine)?;
+    let instance = linker
+        .instantiate_pre(&component)
+        .map_err(|error| anyhow!("组件导入不符合宿主 ABI：{error}"))?;
+    abi::extension::ExtensionPre::new(instance)
+        .map_err(|error| anyhow!("组件导出不符合宿主 ABI：{error}"))?;
+    Ok(())
+}
+
+fn extension_linker(engine: &WasmEngine) -> Result<Linker<HostState>> {
+    let mut linker = Linker::new(engine);
+    abi::extension::Extension::add_to_linker::<_, wasmtime::component::HasSelf<HostState>>(
+        &mut linker,
+        |state| state,
+    )?;
+    Ok(linker)
 }
 
 impl LoadedExtension {

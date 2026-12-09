@@ -93,6 +93,7 @@ pub fn is_archive(name: &str) -> bool {
 ///
 /// 夸克分享常把单集压成 zip；解压后由 [`install`] 按视频真实扩展名归档。
 /// 压缩包内的条目只用文件名落到 `dest_dir`，路径穿越防护由 `file_name` 保证。
+#[cfg(feature = "archive")]
 pub fn extract_archive_video(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
     let file = fs::File::open(archive).context("无法打开压缩包")?;
     let mut zip = zip::ZipArchive::new(file).context("无法解析 zip 压缩包")?;

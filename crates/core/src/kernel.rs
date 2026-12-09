@@ -161,7 +161,7 @@ pub struct ExtensionAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleDecl {
-    /// 为真时以后可以挂扩展自己的页面。当前宿主忽略它。
+    /// 为真时，控制台在侧栏提供该扩展的配置和操作入口。
     #[serde(default)]
     pub page: bool,
 }

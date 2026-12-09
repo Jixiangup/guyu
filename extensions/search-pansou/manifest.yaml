@@ -6,6 +6,8 @@ input: query
 output: candidates
 capabilities:
   - id: http.fetch
+console:
+  page: true
 actions:
   - id: test-connection
     label: 测试连接

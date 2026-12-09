@@ -29,7 +29,7 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
     let api_key = config.effective_api_key().to_string();
     if api_key == DEFAULT_API_KEY {
         warn!(
-            "正在使用默认 API Key（{DEFAULT_API_KEY}），只建议在默认监听（本机回环）下使用；可在设置页 /settings 换成随机长串"
+            "正在使用默认 API Key（{DEFAULT_API_KEY}），只建议在默认监听（本机回环）下使用；请将 GUYU_API_KEY 设为随机长串"
         );
     } else if api_key.len() < 16 {
         warn!("GUYU_API_KEY 少于 16 个字符，容易被猜中，建议换成随机长串");

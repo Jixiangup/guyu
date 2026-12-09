@@ -1,21 +1,11 @@
-//! 配置接口与设置页：`GET/PATCH /api/v1/config` + `/settings` 浏览器界面。
-//!
-//! 配置目录（哪些键可编辑、如何分组与展示）只在这一处维护，键必须在
-//! [`SETTABLE_KEYS`] 白名单里；保存进 SQLite 的 config 表，server 启动时由
-//! [`crate::Config::apply_stored`] 合并，保存后热更新生效。
-//!
-//! 浏览器不能带 `Authorization` 头，所以设置页用「输 API Key 登录 → 会话 Cookie」
-//! 的方式认证：Cookie 的值就是 API Key（百分号编码往返），配置接口同时接受
-//! Bearer 与 Cookie 两种凭据。
+//! 宿主配置、扩展配置、运行方案与连通性测试接口。
 
 use std::collections::{BTreeMap, HashMap};
 
-use askama::Template;
 use axum::{
-    Form, Json,
+    Json,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
 };
 use guyu_core::{ConfigValueType, ExtensionDeclaration, Grant, Profile};
 use serde::{Deserialize, Serialize};
@@ -23,202 +13,25 @@ use serde_json::{Map, Value};
 
 use crate::{
     config::{DEFAULT_API_KEY, DEFAULT_COMPLETE_LIMIT, SETTABLE_KEYS},
-    extension::{LoadedExtension, validate_grants},
+    extension::{ExtensionRegistry, LoadedExtension, validate_grants},
     http::{
-        ApiPath, AppState, RawBody, SESSION_COOKIE,
+        ApiPath, AppState, QueryParams, RawBody,
         error::{ApiError, field_details},
-        parse_json, session_key,
+        parse_json,
+        tasks::Page,
     },
     webhook::WebhookTarget,
 };
 
-// ---------- 配置目录 ----------
-
-/// 设置页字段目录：`key` 必须在 [`SETTABLE_KEYS`] 白名单里，`secret` 决定密码框。
-struct FieldSpec {
-    key: &'static str,
-    label: &'static str,
-    description: &'static str,
-    group: &'static str,
-    secret: bool,
-}
-
-/// 字段目录，分组顺序与字段顺序共同决定页面布局。
-const FIELDS: &[FieldSpec] = &[
-    FieldSpec {
-        key: "GUYU_API_KEY",
-        label: "API Key",
-        description: "访问全部接口与设置页的密钥；修改立即生效，保存后要用新 Key 重新登录",
-        group: "访问",
-        secret: true,
-    },
-    FieldSpec {
-        key: "PANSOU_BASE_URL",
-        label: "PanSou 地址",
-        description: "搜索与校验扩展使用",
-        group: "搜索",
-        secret: false,
-    },
-    FieldSpec {
-        key: "PANSOU_USER",
-        label: "PanSou 用户名",
-        description: "登录 PanSou 换 JWT 用",
-        group: "搜索",
-        secret: false,
-    },
-    FieldSpec {
-        key: "PANSOU_PASSWORD",
-        label: "PanSou 密码",
-        description: "登录 PanSou 换 JWT 用",
-        group: "搜索",
-        secret: true,
-    },
-    FieldSpec {
-        key: "QUARK_COOKIE",
-        label: "夸克 Cookie",
-        description: "浏览器登录夸克网页版，F12 网络面板里取",
-        group: "转存",
-        secret: true,
-    },
-    FieldSpec {
-        key: "QUARK_STAGE_FID",
-        label: "夸克中转目录",
-        description: "留空 = 自动在网盘根下创建 guyu-staging",
-        group: "转存",
-        secret: false,
-    },
-    FieldSpec {
-        key: "OPENLIST_URL",
-        label: "OpenList 地址",
-        description: "下载扩展使用，形如 http://192.0.2.10:5244",
-        group: "下载",
-        secret: false,
-    },
-    FieldSpec {
-        key: "OPENLIST_TOKEN",
-        label: "OpenList 令牌",
-        description: "OpenList「设置 → 其它」里的 API 令牌；未开启认证时留空",
-        group: "下载",
-        secret: true,
-    },
-    FieldSpec {
-        key: "OPENLIST_ROOT",
-        label: "OpenList 根目录",
-        description: "OpenList 里夸克网盘挂载点的路径（左侧挂载名，如 /quark-tv）：转存文件在夸克网盘根下的 guyu-staging 里，宿主用它拼下载路径",
-        group: "下载",
-        secret: false,
-    },
-    FieldSpec {
-        key: "TMDB_API_KEY",
-        label: "TMDb Key",
-        description: "补全缺集必需：TMDb 账号设置 → API 里申请",
-        group: "元数据",
-        secret: true,
-    },
-    FieldSpec {
-        key: "TMDB_BASE_URL",
-        label: "TMDb 地址",
-        description: "可选镜像或代理地址",
-        group: "元数据",
-        secret: false,
-    },
-    FieldSpec {
-        key: "TMDB_LANGUAGE",
-        label: "TMDb 语言",
-        description: "元数据语言，如 zh-CN",
-        group: "元数据",
-        secret: false,
-    },
-    FieldSpec {
-        key: "GUYU_COMPLETE_LIMIT",
-        label: "补全上限",
-        description: "一次补全任务最多补几集（1 到 100）",
-        group: "补全",
-        secret: false,
-    },
-    FieldSpec {
-        key: "PUBLISH_OPENLIST_ROOT",
-        label: "发布目录",
-        description: "宿主与媒体库不在同一台机器时填，如 /nas-media",
-        group: "发布",
-        secret: false,
-    },
-    FieldSpec {
-        key: "JELLYFIN_URL",
-        label: "Jellyfin 地址",
-        description: "通知扩展扫描与验证用",
-        group: "通知",
-        secret: false,
-    },
-    FieldSpec {
-        key: "JELLYFIN_API_KEY",
-        label: "Jellyfin Key",
-        description: "Jellyfin 控制台「API 密钥」新建",
-        group: "通知",
-        secret: true,
-    },
-    FieldSpec {
-        key: "JELLYFIN_MEDIA_ROOT",
-        label: "Jellyfin 媒体根",
-        description: "与 MEDIA_ROOT 一致时留空",
-        group: "通知",
-        secret: false,
-    },
-    FieldSpec {
-        key: "AI_BASE_URL",
-        label: "AI 地址",
-        description: "decider-ai 用的 OpenAI 兼容接口",
-        group: "决策",
-        secret: false,
-    },
-    FieldSpec {
-        key: "AI_API_KEY",
-        label: "AI Key",
-        description: "decider-ai 的密钥",
-        group: "决策",
-        secret: true,
-    },
-    FieldSpec {
-        key: "AI_MODEL",
-        label: "AI 模型",
-        description: "decider-ai 使用的模型名",
-        group: "决策",
-        secret: false,
-    },
-    FieldSpec {
-        key: "GUYU_WEBHOOK_URL",
-        label: "Webhook 地址",
-        description: "事件推送目标；与 Webhook 密钥必须成对配置",
-        group: "其它",
-        secret: false,
-    },
-    FieldSpec {
-        key: "GUYU_WEBHOOK_SECRET",
-        label: "Webhook 密钥",
-        description: "HMAC-SHA256 签名密钥",
-        group: "其它",
-        secret: true,
-    },
-    FieldSpec {
-        key: "ANIME_TITLES",
-        label: "动画片名",
-        description: "逗号分隔片名，建任务时自动归为 anime",
-        group: "其它",
-        secret: false,
-    },
-];
-
-// ---------- 配置接口 ----------
-
 /// 连通性测试的超时：外部服务在内网或公网，10 秒足够给出明确结论。
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// TMDb 的默认镜像地址（设置页预填用，扩展侧同样有这个默认值）。
+/// TMDb 的默认地址，扩展侧同样使用这个默认值。
 const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org";
 /// TMDb 的默认元数据语言。
 const DEFAULT_TMDB_LANGUAGE: &str = "zh-CN";
 
-/// `GET /api/v1/config` 的响应：设置页保存的值、被真实环境变量覆盖的键、内置默认值。
+/// `GET /api/v1/config` 的响应：SQLite 保存的值、被真实环境变量覆盖的键、内置默认值。
 #[derive(Debug, Serialize)]
 pub struct ConfigView {
     stored: HashMap<String, String>,
@@ -272,12 +85,72 @@ fn config_view(engine: &crate::engine::Engine) -> Result<ConfigView, ApiError> {
 }
 
 fn require_extension<'a>(
-    registry: &'a crate::extension::ExtensionRegistry,
+    registry: &'a ExtensionRegistry,
     extension_id: &str,
 ) -> Result<&'a LoadedExtension, ApiError> {
     registry.get(extension_id).ok_or_else(|| {
         ApiError::not_found("extension_not_found", format!("扩展 {extension_id} 未加载"))
     })
+}
+
+const EXTENSION_CURSOR_PREFIX: &str = "v1:extensions:name:";
+
+fn decode_extension_cursor(cursor: &str) -> Result<String, ApiError> {
+    let decoded = hex::decode(cursor)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(ApiError::invalid_cursor)?;
+    decoded
+        .strip_prefix(EXTENSION_CURSOR_PREFIX)
+        .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace))
+        .map(str::to_owned)
+        .ok_or_else(ApiError::invalid_cursor)
+}
+
+/// `GET /api/v1/extensions` 按扩展名升序读取已加载的清单声明，不含生效配置。
+/// 默认每页 20 条，最多 100 条。`cursor` 原样使用上一页的 `next_cursor`。
+///
+/// # Errors
+/// `limit` 不是正整数或 `cursor` 无效时返回 400。
+pub async fn list_extensions(
+    State(app): State<AppState>,
+    params: QueryParams,
+) -> Result<Json<Page<ExtensionDeclaration>>, ApiError> {
+    let limit = match params.get("limit") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .map(|limit| limit.min(100))
+            .ok_or_else(|| ApiError::invalid_field("limit 必须是正整数"))?,
+        None => 20,
+    };
+    let cursor = params.get("cursor").map(str::to_owned);
+    let after = cursor.as_deref().map(decode_extension_cursor).transpose()?;
+
+    let mut items: Vec<_> = app
+        .engine
+        .registry
+        .declarations()
+        .into_values()
+        .filter(|declaration| after.as_ref().is_none_or(|name| &declaration.name > name))
+        .take(limit + 1)
+        .collect();
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|declaration| {
+            hex::encode(format!("{EXTENSION_CURSOR_PREFIX}{}", declaration.name))
+        })
+    } else {
+        None
+    };
+
+    Ok(Json(Page {
+        items,
+        limit,
+        cursor,
+        next_cursor,
+    }))
 }
 
 /// `GET /api/v1/extensions/{extension_id}`：读取扩展声明及当前可批准的范围。
@@ -294,17 +167,53 @@ pub async fn get_extension(
     .await
 }
 
+/// 生效配置与秘密字段的设置状态。配置值只包含非秘密字段。
+#[derive(Serialize)]
+pub struct ExtensionConfigStatus {
+    values: Map<String, Value>,
+    configured_secrets: BTreeMap<String, bool>,
+}
+
+fn extension_config_status(
+    extension: &LoadedExtension,
+    saved: &HashMap<String, String>,
+) -> Result<ExtensionConfigStatus, ApiError> {
+    let mut values = extension.configured_values(saved).map_err(ApiError::from)?;
+    let mut configured_secrets = BTreeMap::new();
+    for field in &extension.manifest.declaration.config {
+        if field.value_type == ConfigValueType::Secret {
+            let configured = values.remove(&field.key).is_some();
+            configured_secrets.insert(field.key.clone(), configured);
+        }
+    }
+    Ok(ExtensionConfigStatus {
+        values,
+        configured_secrets,
+    })
+}
+
 fn visible_extension_config(
     extension: &LoadedExtension,
     saved: &HashMap<String, String>,
 ) -> Result<Json<Map<String, Value>>, ApiError> {
-    let mut values = extension.configured_values(saved).map_err(ApiError::from)?;
-    for field in &extension.manifest.declaration.config {
-        if field.value_type == ConfigValueType::Secret {
-            values.remove(&field.key);
-        }
-    }
-    Ok(Json(values))
+    extension_config_status(extension, saved).map(|status| Json(status.values))
+}
+
+/// `GET /api/v1/extensions/{extension_id}/config-status`：读取非秘密生效值与每个秘密字段的存在状态。
+/// 状态包含兼容配置来源。扩展未加载时返回 404。
+pub async fn get_extension_config_status(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+) -> Result<Json<ExtensionConfigStatus>, ApiError> {
+    app.blocking(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        let saved = engine
+            .state
+            .extension_settings(&extension_id)
+            .map_err(ApiError::from)?;
+        extension_config_status(extension, &saved).map(Json)
+    })
+    .await
 }
 
 /// `GET /api/v1/extensions/{extension_id}/config`：读取生效配置，不返回秘密值。
@@ -331,7 +240,7 @@ pub async fn put_extension_config(
     RawBody(body): RawBody,
 ) -> Result<Json<Map<String, Value>>, ApiError> {
     let incoming = parse_json::<Map<String, Value>>(&body)?;
-    app.blocking(move |engine| {
+    app.write_extension_config(move |engine| {
         let extension = require_extension(&engine.registry, &extension_id)?;
         let mut saved = HashMap::new();
         for (key, value) in incoming {
@@ -360,6 +269,77 @@ pub async fn put_extension_config(
             .extension_settings_replace(&extension_id, &saved)
             .map_err(ApiError::from)?;
         Ok(response)
+    })
+    .await
+}
+
+/// `PATCH /api/v1/extensions/{extension_id}/config` 局部修改保存值并返回生效配置状态。
+/// 省略字段保留保存值，`null` 移除该字段的保存值，恢复默认值或兼容配置来源。
+/// 空对象不写入。任何字段校验失败时，不保存本次请求中的任何修改。
+///
+/// # Errors
+/// JSON 或字段类型错误时返回 400，扩展未加载时返回 404，未声明字段或值不符合声明时返回 422。
+pub async fn patch_extension_config(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+    RawBody(body): RawBody,
+) -> Result<Json<ExtensionConfigStatus>, ApiError> {
+    let incoming = parse_json::<Map<String, Value>>(&body)?;
+    app.write_extension_config(move |engine| {
+        let extension = require_extension(&engine.registry, &extension_id)?;
+        let mut saved = engine
+            .state
+            .extension_settings(&extension_id)
+            .map_err(ApiError::from)?;
+        if incoming.is_empty() {
+            return extension_config_status(extension, &saved).map(Json);
+        }
+
+        for (key, value) in incoming {
+            let field = extension
+                .manifest
+                .declaration
+                .config
+                .iter()
+                .find(|field| field.key == key)
+                .ok_or_else(|| {
+                    ApiError::unprocessable("unknown_config_key", format!("未声明的配置项:{key}"))
+                })?;
+            if value.is_null() {
+                saved.remove(&key);
+                continue;
+            }
+
+            let has_declared_type = match field.value_type {
+                ConfigValueType::String
+                | ConfigValueType::Secret
+                | ConfigValueType::Url
+                | ConfigValueType::Enum => value.is_string(),
+                ConfigValueType::Number => value.is_number(),
+                ConfigValueType::Bool => value.is_boolean(),
+            };
+            field.matches(&value).map_err(|error| {
+                let message = error.to_string();
+                let error = if has_declared_type {
+                    ApiError::unprocessable("invalid_config", &message)
+                } else {
+                    ApiError::invalid_field(&message)
+                };
+                error.with_details(field_details(&key, &message))
+            })?;
+            let raw = match value {
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            saved.insert(key, raw);
+        }
+
+        let response = extension_config_status(extension, &saved)?;
+        engine
+            .state
+            .extension_settings_replace(&extension_id, &saved)
+            .map_err(ApiError::from)?;
+        Ok(Json(response))
     })
     .await
 }
@@ -477,7 +457,7 @@ struct ConfigPatch {
     values: HashMap<String, String>,
 }
 
-/// `PATCH /api/v1/config`：局部更新设置页配置；写空值删除对应条目。**保存即生效**：
+/// `PATCH /api/v1/config`：局部更新宿主配置；写空值删除对应条目。**保存即生效**：
 /// 落库后立刻热更新生效配置（API Key、补全上限、动画片名等下一次读取即新值），
 /// 同时刷新官方扩展的兼容配置来源，不变更能力批准。
 ///
@@ -576,153 +556,9 @@ pub async fn patch_config(
         .map(IntoResponse::into_response)
 }
 
-// ---------- 设置页 ----------
-
-/// `GET /settings` 的登录页。
-#[derive(Template)]
-#[template(path = "login.html")]
-struct LoginPage {
-    error: Option<String>,
-}
-
-/// `GET /settings` 的配置表单页。
-#[derive(Template)]
-#[template(path = "settings.html")]
-struct SettingsPage {
-    groups: Vec<FieldGroup>,
-}
-
-struct FieldGroup {
-    title: String,
-    /// 该组对应的连通性测试服务；没有可测服务的组为 `None`。
-    service: Option<&'static str>,
-    fields: Vec<FieldView>,
-}
-
-struct FieldView {
-    key: &'static str,
-    label: &'static str,
-    secret: bool,
-    /// 输入框里的值：环境变量覆盖值 > 已保存值 > 内置默认值。
-    value: String,
-    /// 被真实环境变量覆盖时禁用输入框。
-    disabled: bool,
-    /// 输入框下方的说明。
-    note: String,
-    /// 占位符：内置默认值（只有部分键有）。
-    placeholder: String,
-}
-
-/// 分组 → 连通性测试服务；`POST /api/v1/config/test` 支持的服务与页面按钮保持一致。
-const GROUP_SERVICES: &[(&str, &str)] = &[
-    ("搜索", "pansou"),
-    ("转存", "quark"),
-    ("下载", "openlist"),
-    ("元数据", "tmdb"),
-    ("通知", "jellyfin"),
-];
-
-fn service_for(group: &str) -> Option<&'static str> {
-    GROUP_SERVICES
-        .iter()
-        .find(|(title, _)| *title == group)
-        .map(|(_, service)| *service)
-}
-
-/// 把配置视图组装成按组渲染的表单模型。
-fn build_settings_page(view: &ConfigView) -> SettingsPage {
-    let mut groups: Vec<FieldGroup> = Vec::new();
-    for spec in FIELDS {
-        let overridden = view.env_overrides.get(spec.key).cloned();
-        let field = FieldView {
-            key: spec.key,
-            label: spec.label,
-            secret: spec.secret,
-            value: overridden
-                .clone()
-                .or_else(|| view.stored.get(spec.key).cloned())
-                .or_else(|| view.defaults.get(spec.key).cloned())
-                .unwrap_or_default(),
-            disabled: overridden.is_some(),
-            note: match overridden {
-                Some(_) => "被环境变量覆盖（环境变量优先），编辑无效".to_string(),
-                None => spec.description.to_string(),
-            },
-            placeholder: view.defaults.get(spec.key).cloned().unwrap_or_default(),
-        };
-        match groups.iter_mut().find(|group| group.title == spec.group) {
-            Some(group) => group.fields.push(field),
-            None => groups.push(FieldGroup {
-                title: spec.group.to_string(),
-                service: service_for(spec.group),
-                fields: vec![field],
-            }),
-        }
-    }
-    SettingsPage { groups }
-}
-
-/// `GET /settings`：有会话就渲染配置表单，否则渲染登录页。
-pub async fn settings_page(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    if !session_key(&headers).is_some_and(|key| app.key_matches(&key)) {
-        let html = LoginPage { error: None }
-            .render()
-            .map_err(ApiError::internal)?;
-        return Ok(Html(html).into_response());
-    }
-
-    let view = app.blocking(move |engine| config_view(engine)).await?;
-    let html = build_settings_page(&view)
-        .render()
-        .map_err(ApiError::internal)?;
-    Ok(Html(html).into_response())
-}
-
-/// `POST /settings/login`：校验 API Key，通过后种会话 Cookie 并跳转设置页。
-pub async fn login(
-    State(app): State<AppState>,
-    Form(form): Form<HashMap<String, String>>,
-) -> Result<Response, ApiError> {
-    let presented = form.get("api_key").cloned().unwrap_or_default();
-    if !app.key_matches(&presented) {
-        let html = LoginPage {
-            error: Some("API Key 不正确".to_string()),
-        }
-        .render()
-        .map_err(ApiError::internal)?;
-        return Ok((StatusCode::UNAUTHORIZED, Html(html)).into_response());
-    }
-
-    let encoded: String = url::form_urlencoded::byte_serialize(presented.as_bytes()).collect();
-    let value =
-        format!("{SESSION_COOKIE}={encoded}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
-    let mut response = Redirect::to("/settings").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&value).map_err(ApiError::internal)?,
-    );
-    Ok(response)
-}
-
-/// `POST /settings/logout`：清除会话 Cookie。
-pub async fn logout() -> Response {
-    let mut response = Redirect::to("/settings").into_response();
-    let value = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
-    match HeaderValue::from_str(&value) {
-        Ok(value) => {
-            response.headers_mut().insert(header::SET_COOKIE, value);
-        }
-        Err(error) => tracing::debug!("构造注销 Cookie 失败：{error}"),
-    }
-    response
-}
-
 // ---------- 连通性测试 ----------
 
-/// 连通性测试请求：`service` 是服务名，`values` 是表单上当前填写的值（不落库）。
+/// 连通性测试请求：`service` 是服务名，`values` 是本次测试的字段覆盖值（不落库）。
 #[derive(Deserialize)]
 struct TestRequest {
     service: String,
@@ -798,7 +634,7 @@ pub async fn test_config(
         )
     })?;
 
-    // 生效配置 = 当前 envs（已合并设置页与 .env）+ 表单当前值。
+    // 生效配置 = 当前 envs（已合并 SQLite 保存值与 .env）+ 请求提供的值。
     let mut effective = app
         .engine
         .config

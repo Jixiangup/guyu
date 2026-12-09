@@ -1,8 +1,8 @@
-//! 宿主配置：内置默认值 + 设置页保存值 + `.env` + 环境变量。
+//! 宿主配置：内置默认值 + SQLite 保存值 + `.env` + 环境变量。
 //!
-//! 优先级从高到低：**真实环境变量 > 设置页保存值（SQLite）> `.env` > 内置默认值**。
+//! 优先级从高到低：**真实环境变量 > SQLite 保存值 > `.env` > 内置默认值**。
 //! 默认情况下 `.env` 完全不需要：监听 `127.0.0.1:5266`、API Key 为 `guyu`，
-//! 业务凭据用设置页 `/settings` 填写（保存到 `state/guyu.db` 的 config 表）。
+//! 兼容配置可通过 `PATCH /api/v1/config` 保存到 SQLite 的 config 表。
 //! 每个字段的对外名字是环境变量；逐项说明（默认值、是否必填）见各字段文档，
 //! 用户向的说明在网站「配置参考」。
 
@@ -20,11 +20,11 @@ pub const MAX_COMPLETE_LIMIT: usize = 100;
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:5266";
 
 /// `GUYU_API_KEY` 的默认值：只允许默认监听地址（本机回环）时使用。
-/// 监听 `0.0.0.0` 或公网可达时启动会警告，请在设置页换成随机长串。
+/// 监听 `0.0.0.0` 或公网可达时启动会警告，请将 `GUYU_API_KEY` 设为随机长串。
 pub const DEFAULT_API_KEY: &str = "guyu";
 
-/// 允许在设置页编辑、并允许合并进宿主配置的键。路径与监听地址这类启动期
-/// 配置不在其中，仍只走环境变量；其余凭据与业务参数都从设置页管理。
+/// 允许通过配置接口写入并合并进宿主配置的键。路径与监听地址这类启动期
+/// 配置通过 `.env` 或环境变量管理。
 pub const SETTABLE_KEYS: &[&str] = &[
     "GUYU_API_KEY",
     "GUYU_WEBHOOK_URL",
@@ -65,7 +65,7 @@ pub struct Config {
     /// 默认 [`DEFAULT_LISTEN_ADDR`]；可选。要让其他机器访问才改成 `0.0.0.0:5266`，
     /// 此时务必修改 `GUYU_API_KEY` 并放在反向代理或内网之后。
     pub listen_addr: SocketAddr,
-    /// `/api/v1/*` 的 Bearer 鉴权密钥。环境变量 `GUYU_API_KEY`；也可在设置页修改；
+    /// `/api/v1/*` 的 Bearer 鉴权密钥。环境变量 `GUYU_API_KEY`；也可通过 `PATCH /api/v1/config` 修改；
     /// 全部未配置时使用默认值 [`DEFAULT_API_KEY`]，只建议在默认监听地址（本机回环）下使用。
     pub api_key: Option<String>,
     /// 全局 webhook 回调地址。环境变量 `GUYU_WEBHOOK_URL`；无默认值；可选，
@@ -78,10 +78,10 @@ pub struct Config {
     /// 默认 [`DEFAULT_COMPLETE_LIMIT`]；可选；取值 1 到 [`MAX_COMPLETE_LIMIT`]。每一集约 1 到 2 GB，
     /// 缺得多就多跑几次任务，而不是一次全拉。
     pub complete_limit: usize,
-    /// 当前生效的环境变量与设置页兼容配置。
+    /// 当前生效的环境变量与兼容配置。
     pub envs: HashMap<String, String>,
     base_envs: HashMap<String, String>,
-    /// 加载 `.env` 之前就存在的环境变量：优先级最高，合并时不被设置页保存值覆盖。
+    /// 加载 `.env` 之前就存在的环境变量：优先级最高，合并时不被 SQLite 保存值覆盖。
     env_overrides: HashMap<String, String>,
 }
 
@@ -103,7 +103,7 @@ impl Config {
     }
 
     /// [`Config::load`] 与测试共用：同时提供「真实环境变量」表，
-    /// 这些变量在合并设置页保存值时保持最高优先级。
+    /// 这些变量在合并 SQLite 保存值时保持最高优先级。
     #[doc(hidden)]
     pub fn from_envs_with_overrides(
         envs: HashMap<String, String>,
@@ -163,7 +163,7 @@ impl Config {
         })
     }
 
-    /// 合并设置页保存的配置并重建自身：`stored` 覆盖 `.env` 里的同名值，
+    /// 合并 SQLite 保存的配置并重建自身：`stored` 覆盖 `.env` 里的同名值，
     /// 但**不覆盖**真实环境变量（[`Config::load`] 记录的 `env_overrides`）。
     ///
     /// 只有 [`SETTABLE_KEYS`] 白名单内的键参与合并；保存值里的非法配置
@@ -193,7 +193,7 @@ impl Config {
     }
 
     /// 基于当前生效配置合并新的保存值，生成下一份生效配置（保留 [`Config::load`] 记录的
-    /// 「真实环境变量」优先级表）。设置页保存后用它热更新，不必重启。
+    /// 「真实环境变量」优先级表）。配置接口通过此方法热更新。
     ///
     /// # Errors
     ///
@@ -204,13 +204,13 @@ impl Config {
         Ok(next)
     }
 
-    /// 生效的 API Key：环境变量/设置页保存值，都没有时用 [`DEFAULT_API_KEY`]。
+    /// 生效的 API Key：环境变量/SQLite 保存值，都没有时用 [`DEFAULT_API_KEY`]。
     pub fn effective_api_key(&self) -> &str {
         self.api_key.as_deref().unwrap_or(DEFAULT_API_KEY)
     }
 
     /// 取优先级最高的「真实环境变量」值（加载 `.env` 之前就存在的变量）；
-    /// 没有时返回 `None`，调用方因此知道该键未被环境变量覆盖，设置页可以编辑。
+    /// 没有时返回 `None`，调用方因此知道该键未被环境变量覆盖。
     pub fn env_override(&self, key: &str) -> Option<&str> {
         self.env_overrides.get(key).map(String::as_str)
     }

@@ -1,7 +1,7 @@
 //! bot 配置：`.env` 与环境变量，同名环境变量优先。
 //!
 //! 默认情况下只需给 Telegram 的两个必填项：宿主地址默认 `127.0.0.1:5266`，
-//! API Key 未配置时用宿主的默认值 `guyu`（在宿主设置页 `/settings` 改过的话，这里要同步）。
+//! API Key 未配置时使用默认值 `guyu`。宿主配置了其他 Key 时，给 bot 设置相同的 `GUYU_API_KEY`。
 
 use anyhow::{Context, Result, bail};
 

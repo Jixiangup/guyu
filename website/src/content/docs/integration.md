@@ -26,7 +26,7 @@ Telegram 用户不用从头写：仓库里的 `crates/telegram-bot/` 就是现�
 
 ## 0. 准备
 
-在仓库根启动服务。默认即可跑起来（监听 `127.0.0.1:5266`、API Key 为 `guyu`）；正式使用建议先换随机 Key，或在设置页 `/settings` 里修改：
+在仓库根启动服务。默认即可跑起来（监听 `127.0.0.1:5266`、API Key 为 `guyu`）；正式使用建议配置随机 Key。
 
 ```sh
 export GUYU_API_KEY="$(openssl rand -hex 16)"   # 可选：默认 guyu
@@ -47,9 +47,9 @@ curl -s "$GUYU_URL/healthz"
 
 ## 1. 鉴权与通用约定
 
-- 除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_KEY>`。Key 只从这个头读取，不接受 query 参数；浏览器场景（设置页与 `/api/v1/config`）用「输 API Key 登录」得到的会话 Cookie 代替（Cookie 名为 `guyu_session`，值为 Key）。
+- `/api/v1/*` 从 `Authorization: Bearer <GUYU_API_KEY>` 读取凭据。`GET /healthz` 可直接访问。
 - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
-- **不启用 CORS**。浏览器页面不能直接调用，需要自建反向代理（见[第 9 节](#9-浏览器与反向代理)）。
+- 浏览器通过同源反向代理访问宿主。 [浏览器与反向代理](#9-浏览器与反向代理)
 - 每个 Key 固定窗口 60 秒 600 次，批量接口每个元素单独计一次。
 - 任务 id 是数字字符串，如 `"42"`。时间都是毫秒时间戳。
 - 未知路径返回 404 `route_not_found`，方法不支持返回 405 `method_not_allowed` 并带 `Allow` 头。所有错误体都是 `{"error": {"code", "message", "details", "trace_id"}}`。
@@ -285,7 +285,6 @@ data: {"task_id":"42","status":"running","step":"downloader-openlist","progress"
 
 - `id` 是**本连接内**递增的序号，从 1 开始，不跨连接。因此**不支持 `Last-Event-ID` 续传**，重连后服务端重新补发快照；
 - 每 15 秒一条以 `:` 开头的心跳注释，用来防止中间层因空闲断开连接，客户端忽略它即可，也可以把它当作「连接还活着」的信号；
-- 浏览器的 `EventSource` 同样不能设请求头，需要反向代理注入 `Authorization`。
 
 ## 7. Webhook 推送（可选）
 
@@ -404,28 +403,7 @@ curl -i -X POST http://127.0.0.1:9000/hook \
 
 ## 9. 浏览器与反向代理
 
-不启用 CORS，且浏览器的 `WebSocket` 与 `EventSource` 不能设请求头，所以浏览器页面无法直连宿主。需要自建反向代理，由代理转发并注入 `Authorization`，示例（nginx，**未实测**）：
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      '';
-}
-
-location /guyu/ {
-    proxy_pass http://127.0.0.1:5266/;
-    proxy_set_header Authorization "Bearer <GUYU_API_KEY 的值>";
-
-    # WebSocket 与 SSE
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection $connection_upgrade;
-    proxy_buffering off;
-    proxy_read_timeout 1h;
-}
-```
-
-代理注入 Key 之后，代理本身就成了鉴权边界：必须在代理这一层做自己的登录或访问控制，不要把它直接放到公网。
+把页面和 `/api/v1/` 放在同一源下，浏览器可用 `fetch` 发送 `Authorization` 请求头。反向代理转发原请求头，订阅 SSE 时关闭响应缓冲，并让读超时长于心跳间隔。浏览器内置的 `WebSocket` 和 `EventSource` 无法添加鉴权请求头，浏览器客户端可通过 `fetch` 订阅 `/api/v1/events/stream`。 [浏览器控制台部署](/docs/console/#浏览器版)
 
 ## 10. 幂等
 
@@ -526,13 +504,12 @@ WebSocket 和 SSE 都**没有续传**。每次（重新）连接，服务端都�
 
 重连的快照上限是最近更新的 500 条任务。长期未更新的任务不在其中，如果接入方需要全量对账，先用 `GET /api/v1/tasks` 分页读一遍。
 
-## 13. 配置接口与设置页
+## 13. 配置接口
 
-用 `GET /api/v1/config` 和 `PATCH /api/v1/config` 管理宿主设置与官方扩展的兼容配置。也可打开 `/settings`，用 API Key 登录。逐扩展配置优先于同名兼容值。
+用 `GET /api/v1/config` 和 `PATCH /api/v1/config` 管理宿主设置与官方扩展的兼容配置。GET 响应可能包含凭据，应按敏感数据处理。逐扩展配置优先于同名兼容值。
 
 ```sh
-# 读：stored = 设置页保存值；env_overrides = 被真实环境变量覆盖的键（只读）；
-# defaults = 内置默认（GUYU_API_KEY、GUYU_COMPLETE_LIMIT）
+# stored 是 SQLite 保存值，env_overrides 是环境变量值，defaults 是内置默认值
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/config"
 
 # 改：局部更新，写空值删除对应条目
@@ -546,13 +523,14 @@ curl -s -X PATCH -H "Authorization: Bearer $GUYU_API_KEY" \
 
 - 保存前服务端做整体校验（越界的 `GUYU_COMPLETE_LIMIT`、不成对的 webhook 等直接 422 `invalid_config`）；
 - 未知键返回 422 `unknown_config_key`；`values` 为空返回 400；
-- **保存即生效**：API Key、补全上限、动画片名下一次读取即新值，扩展调用读取新配置，无需重启（修改 API Key 后需用新 Key 重新登录）；
-- 优先级：真实环境变量 > 设置页保存值 > `.env` > 默认值。被环境变量覆盖的键在页面上只读；
-- 浏览器调用时用设置页登录得到的会话 Cookie（`guyu_session`）代替 `Authorization` 头。
+- 保存即刷新生效配置和扩展调用的兼容配置来源。若生效的 API Key 发生变化，后续请求须使用新 Key。
+- 生效优先级依次为进程环境变量、SQLite 保存值、`.env`、内置默认值。
 
 ### 逐扩展配置和批准
 
-扩展资源位于 `/api/v1/extensions/{extension_id}`。读取资源可检查配置声明和可批准的能力范围。对 `/config` 发 GET 或 PUT 读取或整体替换已保存的配置，响应省略 `secret` 原文。对 `/grants` 发 GET 或 PUT 读取或整体替换批准。配置了 URL 仍需显式批准它的主机。请求体和完整流程见[配置参考](/docs/configuration/#配置并批准扩展)。
+通过 `GET /api/v1/extensions` 分页列出已加载的扩展。扩展详情 `/api/v1/extensions/{extension_id}` 返回配置声明和当前可批准范围。用 `/config-status` 查询生效值与秘密字段的设置状态，再用 `PATCH` 更新 `/config`。`GET` 与 `PUT` 可读取或整体替换 `/grants`，配置 URL 后仍需明确批准对应主机。 [配置与批准流程](/docs/configuration/#配置并批准扩展)
+
+从 `GET /api/v1/store-extensions` 浏览商店目录，在 `/api/v1/store-extensions/{extension_id}` 查看版本与兼容性。向 `/api/v1/store-extensions/{extension_id}/install` 提交 `{"version":"<目录中的版本>"}`。宿主校验并安装指定版本，返回 201 和 `restart_required`。重启后用已加载的扩展列表确认，再配置和批准能力。 [API 参考](/api/)
 
 ### 连通性测试
 

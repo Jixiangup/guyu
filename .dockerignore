@@ -1,0 +1,12 @@
+.git
+.env
+**/.env
+.temps
+state
+staging
+media
+target
+dist
+website/node_modules
+website/dist
+website/.astro

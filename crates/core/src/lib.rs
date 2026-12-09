@@ -37,7 +37,10 @@ pub mod episodes;
 pub mod kernel;
 pub mod manifest;
 pub mod organizer;
+pub mod store;
 pub mod types;
+
+pub use store::{InstallResult, StoreArtifact, StoreExtension, StoreVersion};
 
 pub use episodes::{EpisodeSet, EpisodeSetError, MAX_EPISODE, MAX_RANGE_EPISODES};
 pub use kernel::{
@@ -48,9 +51,11 @@ pub use kernel::{
     resolve_config, run_status, summarize_items, validate_grant,
 };
 pub use manifest::{ExtensionKind, ExtensionManifest};
+#[cfg(feature = "archive")]
+pub use organizer::extract_archive_video;
 pub use organizer::{
-    Request, check_download, episode_number, extract_archive_video, format_episode_ranges, install,
-    is_archive, local_episodes, missing_episodes, season_dir, video_extension,
+    Request, check_download, episode_number, format_episode_ranges, install, is_archive,
+    local_episodes, missing_episodes, season_dir, video_extension,
 };
 pub use types::{
     Candidate, CloudFile, Decision, DecisionContext, DownloadedFile, MediaKind, PublishedFile,

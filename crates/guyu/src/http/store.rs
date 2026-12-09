@@ -1,0 +1,169 @@
+//! 官方目录列表与扩展安装接口。
+
+use axum::{
+    Json,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use guyu_core::StoreExtension;
+use serde::Deserialize;
+
+use crate::{
+    config::Config,
+    extension::ExtensionRegistry,
+    installer::{self, InstallerError},
+};
+
+use super::{ApiPath, AppState, QueryParams, RawBody, error::ApiError, parse_json, tasks::Page};
+
+const CURSOR_PREFIX: &str = "v1:store-extensions:name:";
+
+fn store_error(error: InstallerError) -> ApiError {
+    match error {
+        InstallerError::InvalidSelection(message) => ApiError::invalid_field(message),
+        InstallerError::NotFound(message) => {
+            ApiError::not_found("store_extension_not_found", message)
+        }
+        InstallerError::Incompatible(message) => {
+            ApiError::unprocessable("incompatible_extension", message)
+        }
+        InstallerError::AlreadyInstalled(message) => {
+            ApiError::conflict("extension_already_installed", message)
+        }
+        InstallerError::Source(_)
+        | InstallerError::InvalidIndex(_)
+        | InstallerError::InvalidPackage(_) => {
+            tracing::warn!(%error, "官方扩展目录或产物不可用");
+            ApiError::upstream_unavailable(
+                StatusCode::BAD_GATEWAY,
+                "官方扩展目录或发布产物暂时不可用",
+                Some(30),
+            )
+        }
+        InstallerError::Storage(_) => ApiError::internal(error),
+    }
+}
+
+fn read_config(engine: &crate::Engine) -> Result<Config, ApiError> {
+    engine
+        .config
+        .read()
+        .map(|config| config.clone())
+        .map_err(|_| ApiError::internal("无法读取扩展安装目录"))
+}
+
+fn installed(config: &Config, registry: &ExtensionRegistry, name: &str) -> bool {
+    registry.get(name).is_some() || config.extensions_dir.join(name).exists()
+}
+
+pub(super) async fn list_extensions(
+    State(app): State<AppState>,
+    params: QueryParams,
+) -> Result<Json<Page<StoreExtension>>, ApiError> {
+    let limit = match params.get("limit") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(|value| value.min(100))
+            .ok_or_else(|| ApiError::invalid_field("limit 必须是正整数"))?,
+        None => 20,
+    };
+    let cursor = params.get("cursor").map(str::to_owned);
+    let after = cursor.as_deref().map(decode_cursor).transpose()?;
+    app.blocking(move |engine| {
+        let config = read_config(engine)?;
+        let mut entries = installer::available(&config).map_err(store_error)?;
+        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        let mut items: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| after.as_ref().is_none_or(|name| &entry.name > name))
+            .take(limit + 1)
+            .collect();
+        let next_cursor = if items.len() > limit {
+            items.truncate(limit);
+            items
+                .last()
+                .map(|entry| hex::encode(format!("{CURSOR_PREFIX}{}", entry.name)))
+        } else {
+            None
+        };
+        for entry in &mut items {
+            entry.installed = installed(&config, &engine.registry, &entry.name);
+        }
+        Ok(Json(Page {
+            items,
+            limit,
+            cursor,
+            next_cursor,
+        }))
+    })
+    .await
+}
+
+fn decode_cursor(cursor: &str) -> Result<String, ApiError> {
+    let decoded = hex::decode(cursor)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(ApiError::invalid_cursor)?;
+    decoded
+        .strip_prefix(CURSOR_PREFIX)
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        .map(str::to_owned)
+        .ok_or_else(ApiError::invalid_cursor)
+}
+
+pub(super) async fn get_extension(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+) -> Result<Json<StoreExtension>, ApiError> {
+    app.blocking(move |engine| {
+        let config = read_config(engine)?;
+        let mut entry = installer::available(&config)
+            .map_err(store_error)?
+            .into_iter()
+            .find(|entry| entry.name == extension_id)
+            .ok_or_else(|| {
+                ApiError::not_found(
+                    "store_extension_not_found",
+                    format!("官方目录中没有扩展 {extension_id}"),
+                )
+            })?;
+        entry.installed = installed(&config, &engine.registry, &entry.name);
+        Ok(Json(entry))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRequest {
+    version: String,
+}
+
+pub(super) async fn install_extension(
+    State(app): State<AppState>,
+    ApiPath(extension_id): ApiPath<String>,
+    RawBody(body): RawBody,
+) -> Result<Response, ApiError> {
+    let request: InstallRequest = parse_json(&body)?;
+    let result = app
+        .blocking(move |engine| {
+            let config = read_config(engine)?;
+            installer::install(&config, &extension_id, &request.version).map_err(store_error)
+        })
+        .await?;
+    let location = format!("/api/v1/store-extensions/{}", result.name);
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Json(result),
+    )
+        .into_response())
+}

@@ -1,0 +1,210 @@
+name: 发布 Guyu
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: '1.100.1'
+  GUYU_IMAGE: ghcr.io/jixiangup/guyu
+  GUYU_CONSOLE_IMAGE: ghcr.io/jixiangup/guyu-console
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: 验证发布标签
+        id: release
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf '需要 vX.Y.Z 格式的发布标签\n' >&2
+            exit 1
+          fi
+          python3 - "$version" <<'PY'
+          import sys
+          import tomllib
+
+          with open('Cargo.toml', 'rb') as manifest:
+              workspace_version = tomllib.load(manifest)['workspace']['package']['version']
+          if workspace_version != sys.argv[1]:
+              sys.exit('标签版本与 Cargo 工作区版本不一致')
+          PY
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    name: macOS 原生控制台（arm64）
+    needs: version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: 编译原生控制台
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          cargo "+$RUST_TOOLCHAIN" build --release --locked -p guyu-console --bin guyu-console
+      - name: 构建并校验磁盘映像
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: bash packaging/package-macos.sh "$VERSION" target/release/guyu-console release-desktop
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: release-desktop/*
+          if-no-files-found: error
+
+  images:
+    name: Linux 镜像（${{ matrix.arch }}）
+    needs: version
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.version.outputs.version }}
+      GUYU_API_KEY: guyu-release-smoke
+    steps:
+      - uses: actions/checkout@v6
+      - name: 构建 API 与 Web 控制台镜像
+        run: |
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.version=$VERSION" -t "$GUYU_IMAGE:$GITHUB_REF_NAME-$ARCH" .
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.version=$VERSION" -t "$GUYU_CONSOLE_IMAGE:$GITHUB_REF_NAME-$ARCH" -f crates/console/Dockerfile .
+      - name: 验证 API 与可选 Web 控制台
+        run: |
+          export GUYU_IMAGE="$GUYU_IMAGE:$GITHUB_REF_NAME-$ARCH"
+          export GUYU_CONSOLE_IMAGE="$GUYU_CONSOLE_IMAGE:$GITHUB_REF_NAME-$ARCH"
+          compose=(docker compose -p guyu-release -f packaging/compose.yaml)
+          trap '"${compose[@]}" --profile console down -v' EXIT
+          "${compose[@]}" up -d --pull never
+          test "$("${compose[@]}" ps --services --status running)" = guyu
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 2 http://127.0.0.1:5266/healthz
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5266/api/v1/extensions)" = 401
+          auth="Authorization: Bearer $GUYU_API_KEY"
+          curl -fsS -H "$auth" http://127.0.0.1:5266/api/v1/extensions | jq -e '.items | any(.name == "search-pansou")'
+          "${compose[@]}" --profile console up -d --pull never
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/ -o /dev/null
+          curl -fsSI http://127.0.0.1:8080/wasm/guyu_console_bg.wasm | awk 'tolower($0) ~ /^content-type: application\/wasm/ {found=1} END {exit !found}'
+          curl -fsS -H "$auth" http://127.0.0.1:8080/api/v1/extensions | jq -e '.items | any(.name == "search-pansou")'
+          stream_status=0
+          curl -fsSN --max-time 25 -H "$auth" http://127.0.0.1:8080/api/v1/events/stream > "$RUNNER_TEMP/guyu-events" || stream_status=$?
+          test "$stream_status" = 28
+          test -s "$RUNNER_TEMP/guyu-events"
+          if [ "$ARCH" = amd64 ]; then
+            "${compose[@]}" cp guyu:/var/lib/guyu/extensions "$RUNNER_TEMP/guyu-extensions"
+          fi
+      - name: 提取首方扩展发布产物
+        if: matrix.arch == 'amd64'
+        run: ruby packaging/package-extensions.rb "$VERSION" "$RUNNER_TEMP/guyu-extensions" release-extensions
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'amd64'
+        with:
+          name: first-party-extensions
+          path: release-extensions/*
+          if-no-files-found: error
+      - name: 推送已验证的镜像
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$GUYU_IMAGE:$GITHUB_REF_NAME-$ARCH"
+          docker push "$GUYU_CONSOLE_IMAGE:$GITHUB_REF_NAME-$ARCH"
+
+  publish:
+    name: 发布安装包、组件和跨架构镜像
+    needs: [desktop, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: 推送版本镜像清单
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for image in "$GUYU_IMAGE" "$GUYU_CONSOLE_IMAGE"; do
+            docker buildx imagetools create -t "$image:$GITHUB_REF_NAME" "$image:$GITHUB_REF_NAME-amd64" "$image:$GITHUB_REF_NAME-arm64"
+          done
+      - name: 发布 GitHub Release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft | jq -e '. == false'
+            gh release download "$GITHUB_REF_NAME" -p extensions.json -O "$RUNNER_TEMP/existing-extensions.json"
+            cmp release-assets/extensions.json "$RUNNER_TEMP/existing-extensions.json"
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --generate-notes --latest=false
+          fi
+          gh release download "$GITHUB_REF_NAME" -p 'guyu-console-*-macos-arm64.dmg.sha256' -O "$RUNNER_TEMP/desktop-checksum"
+          while IFS= read -r filename; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$filename"
+            curl -fLsS --retry 8 --retry-all-errors --retry-delay 3 --max-time 30 -o /dev/null "$url"
+          done < <(jq -r '.extensions[].name | ( . + ".manifest.yaml" ), ( . + ".wasm" )' release-assets/extensions.json)
+
+  publish-index:
+    name: 发布扩展目录与最新镜像标签
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      # Every run rebuilds from published releases, including any superseded pending run.
+      group: release-index
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: 汇总已发布扩展版本
+        id: index
+        run: |
+          latest=$(ruby packaging/build-extension-index.rb "$GITHUB_REPOSITORY" "$RUNNER_TEMP/index.json")
+          printf 'latest=%s\n' "$latest" >> "$GITHUB_OUTPUT"
+      - name: 发布目录索引与最新标签
+        env:
+          LATEST_RELEASE: ${{ steps.index.outputs.latest }}
+        run: |
+          if gh release view extension-store-v1 >/dev/null 2>&1; then
+            if ! gh release download extension-store-v1 -p index.json -O "$RUNNER_TEMP/current-index.json" || ! cmp -s "$RUNNER_TEMP/current-index.json" "$RUNNER_TEMP/index.json"; then
+              gh release upload extension-store-v1 "$RUNNER_TEMP/index.json" --clobber
+            fi
+          else
+            gh release create extension-store-v1 "$RUNNER_TEMP/index.json" --target "$GITHUB_SHA" --prerelease --latest=false --title 'Guyu Extension Store' --notes '官方扩展商店索引由发布工作流生成。'
+          fi
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for image in "$GUYU_IMAGE" "$GUYU_CONSOLE_IMAGE"; do
+            docker buildx imagetools create -t "$image:latest" "$image:$LATEST_RELEASE"
+          done
+          gh release edit "$LATEST_RELEASE" --latest

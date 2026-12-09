@@ -24,10 +24,9 @@ info:
     通用约定：
 
     - 认证：除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_KEY>`。
-      `GUYU_API_KEY` 默认 `guyu`（仅建议默认监听 `127.0.0.1:5266` 时使用），可在设置页
-      `/settings` 修改；浏览器场景也可用设置页登录得到的会话 Cookie（`guyu_session`）代替。
+      `GUYU_API_KEY` 默认 `guyu`，仅用于本机回环开发。修改生效的 Key 后，客户端需更新请求头。
     - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
-    - 不启用 CORS。浏览器直连需要自建反向代理，由代理注入 `Authorization` 头。
+    - 宿主不启用 CORS。浏览器通过同源反向代理访问，由客户端发送 `Authorization`，代理原样转发。
     - 限流：每个 token 固定窗口 60 秒 600 次。批量接口每个元素单独计一次。
       超限返回 429 与 `Retry-After`；批量里的单条超限是该条 429，
       `error.details.retry_after` 给出等待秒数。
@@ -58,7 +57,7 @@ tags:
   - name: Webhook
     description: 宿主主动把阶段变更与终态事件 POST 到接入方的地址。这里是注册与管理接口，推送本身的格式见文末 `webhooks` 与「接入方开发指南」。
   - name: 配置
-    description: 宿主配置的读取与更新（设置页 `/settings` 背后的接口），以及按服务分组的连通性测试。保存进 SQLite 并立即生效，无需重启。
+    description: 宿主和扩展的配置、默认方案、能力批准以及外部服务连通性测试。保存进 SQLite 并立即生效，无需重启。
   - name: 元信息
     description: 健康检查。这类探针接口不带版本前缀，见各接口说明。
 
@@ -614,8 +613,8 @@ paths:
       operationId: subscribeEvents
       summary: 订阅事件（WebSocket）
       description: |
-        把连接升级为 WebSocket，推送任务事件。只认 `Authorization: Bearer`。浏览器的 WebSocket API 不能设请求头，
-        所以浏览器端无法直连，需要反向代理注入请求头。
+        把连接升级为 WebSocket，推送任务事件。握手请求须带 `Authorization: Bearer`。
+        浏览器客户端使用可发送请求头的 `fetch` 订阅 `/api/v1/events/stream`。
 
         连接建立后先补发快照：每个匹配任务的最新状态，最多最近更新的 500 条，快照事件的 `at` 取任务的 `updated_at`；
         之后推增量。重连后会重新补发快照，客户端要容忍重复事件。
@@ -737,9 +736,9 @@ paths:
       operationId: getConfig
       summary: 读取宿主配置
       description: |
-        返回设置页管理的配置视图：`stored` 是已保存的值（SQLite config 表），
-        `env_overrides` 是被真实环境变量覆盖的键（环境变量优先级最高，这些键只读），
-        `defaults` 是内置默认（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`）。
+        `stored` 是 SQLite 中已保存的值，`env_overrides` 是进程环境变量提供的值，
+        `defaults` 是内置默认。生效优先级为进程环境变量、SQLite、`.env`、内置默认。
+        响应可能包含凭据，请按敏感数据处理。
       responses:
         '200':
           description: 配置视图
@@ -771,10 +770,9 @@ paths:
       operationId: patchConfig
       summary: 更新宿主配置
       description: |
-        局部更新设置页保存的配置，写空值删除对应条目。未知键返回 422 `unknown_config_key`；
-        保存前做整体校验，非法配置（越界的 `GUYU_COMPLETE_LIMIT`、不成对的 webhook 等）
-        返回 422 `invalid_config`。**保存即生效**：API Key、补全上限、动画片名等下一次读取即新值，
-        扩展配置重新注入 kv，无需重启（修改 API Key 后需用新 Key 重新登录）。
+        局部更新 SQLite 保存的宿主配置。空字符串删除保存值。未知键返回 422 `unknown_config_key`。
+        保存前整体校验，非法配置返回 422 `invalid_config`。生效配置和扩展的兼容配置来源会立即刷新，
+        能力批准保持原值。若生效的 API Key 已变更，后续请求要用新 Key。
       requestBody:
         required: true
         content:
@@ -841,6 +839,29 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/v1/extensions:
+    get:
+      tags: [配置]
+      operationId: listExtensions
+      summary: 列出已加载的扩展
+      description: 按扩展名升序分页返回清单声明。可批准的当前范围见扩展详情。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 扩展声明列表，不含生效配置。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionList'
+        '400':
+          $ref: '#/components/responses/InvalidQuery'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
   /api/v1/extensions/{extension_id}:
     parameters:
       - $ref: '#/components/parameters/ExtensionId'
@@ -850,37 +871,11 @@ paths:
       summary: 读取扩展声明和可批准的能力范围
       responses:
         '200':
-          description: 扩展声明，含配置字段定义及当前可批准的域名，不含配置值。
+          description: 扩展声明含当前可批准的能力和域名。
           content:
             application/json:
               schema:
-                type: object
-                required: [name, label, abi, input, output]
-                properties:
-                  name: { type: string }
-                  label: { type: string }
-                  abi: { type: string, const: 'guyu:abi@0.1.0' }
-                  input: { type: string }
-                  output: { type: string }
-                  capabilities:
-                    type: array
-                    items:
-                      type: object
-                      required: [id]
-                      properties:
-                        id: { type: string }
-                        hosts:
-                          type: array
-                          items: { type: string }
-                  config:
-                    type: array
-                    items:
-                      type: object
-                      required: [key, label, type]
-                      properties:
-                        key: { type: string }
-                        label: { type: string }
-                        type: { enum: [string, secret, number, bool, url, enum] }
+                $ref: '#/components/schemas/ExtensionDeclaration'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -924,6 +919,63 @@ paths:
           $ref: '#/components/responses/NotFound'
         '422':
           description: 配置值不符合扩展声明。
+
+    patch:
+      tags: [配置]
+      operationId: patchExtensionConfig
+      summary: 局部更新扩展配置
+      description: |
+        提交字段到值的 JSON 对象。省略字段保留原值，`null` 删除该字段的保存值，恢复默认或兼容配置来源。
+        空对象返回当前状态。任何字段校验失败时，本次请求的全部修改都不会保存。
+        用于替换秘密字段的值只出现在请求里，响应返回该字段是否设置。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties:
+                type: [string, number, boolean, 'null']
+      responses:
+        '200':
+          $ref: '#/components/responses/ExtensionConfigStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: 字段未声明（`unknown_config_key`）或值不符合声明（`invalid_config`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/extensions/{extension_id}/config-status:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+    get:
+      tags: [配置]
+      operationId: getExtensionConfigStatus
+      summary: 读取扩展配置和秘密字段的设置状态
+      responses:
+        '200':
+          $ref: '#/components/responses/ExtensionConfigStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /api/v1/extensions/{extension_id}/grants:
     parameters:
@@ -989,6 +1041,118 @@ paths:
           $ref: '#/components/responses/NotFound'
         '422':
           description: 扩展动作执行失败。
+
+  /api/v1/store-extensions:
+    get:
+      tags: [配置]
+      operationId: listStoreExtensions
+      summary: 列出商店中的扩展
+      description: 按扩展名升序排列，`installed` 同时反映已写入目录和已加载的扩展。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 扩展商店分页。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreExtensionList'
+        '400':
+          $ref: '#/components/responses/InvalidQuery'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /api/v1/store-extensions/{extension_id}:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+    get:
+      tags: [配置]
+      operationId: getStoreExtension
+      summary: 查询商店中的扩展与可选版本
+      responses:
+        '200':
+          description: 一个商店扩展的版本和安装状态。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreExtension'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 官方目录没有该扩展或版本（`store_extension_not_found`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /api/v1/store-extensions/{extension_id}/install:
+    parameters:
+      - $ref: '#/components/parameters/ExtensionId'
+    post:
+      tags: [配置]
+      operationId: installStoreExtension
+      summary: 安装商店扩展的指定版本
+      description: 宿主下载并校验产物。安装后重启宿主加载扩展，再配置并批准所需能力。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              additionalProperties: false
+              properties:
+                version: { type: string }
+      responses:
+        '201':
+          description: 扩展已写入安装目录。
+          headers:
+            Location:
+              description: 商店扩展资源的路径 `/api/v1/store-extensions/{extension_id}`。
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StoreExtensionInstallResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 官方目录没有该扩展或版本（`store_extension_not_found`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 该扩展已经安装（`extension_already_installed`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: 所选版本与宿主不兼容（`incompatible_extension`）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
 
   /api/v1/config/test:
     post:
@@ -1210,9 +1374,7 @@ components:
       type: http
       scheme: bearer
       description: |
-        Key 是启动宿主时配置的 `GUYU_API_KEY`（默认 `guyu`，可在设置页修改）。认证信息从
-        `Authorization` 头读取，不接受 query 参数传 Key；浏览器场景可用设置页登录后的
-        会话 Cookie（`guyu_session`）代替。
+        使用当前生效的 `GUYU_API_KEY`（默认 `guyu`），通过 `Authorization: Bearer <GUYU_API_KEY>` 发送。
 
   parameters:
     ExtensionId:
@@ -1317,6 +1479,13 @@ components:
             type: object
             additionalProperties:
               type: [string, number, boolean]
+
+    ExtensionConfigStatus:
+      description: 生效的扩展配置和秘密字段的设置状态。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ExtensionConfigStatus'
 
     ExtensionGrants:
       description: 扩展已保存的能力批准。
@@ -1961,7 +2130,7 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: 设置页已保存的值（SQLite config 表）。
+          description: SQLite config 表中已保存的值。
         env_overrides:
           type: object
           additionalProperties:
@@ -1971,7 +2140,7 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: 内置默认值（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`、`TMDB_BASE_URL`、`TMDB_LANGUAGE`），设置页直接预填。
+          description: 内置默认值（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`、`TMDB_BASE_URL`、`TMDB_LANGUAGE`）。
 
     ConfigTestRequest:
       type: object
@@ -2003,6 +2172,166 @@ components:
           additionalProperties:
             type: string
           description: 可选的回填建议，例如 Jellyfin 测试附带的媒体根路径。
+
+    ExtensionDeclaration:
+      type: object
+      required: [name, label, abi, input, output]
+      properties:
+        name: { type: string }
+        label: { type: string }
+        abi: { type: string, const: 'guyu:abi@0.1.0' }
+        input: { type: string }
+        output: { type: string }
+        produces: { type: string }
+        accepts:
+          type: array
+          items: { type: string }
+        needs:
+          type: array
+          items: { enum: [library-root, staging-dir] }
+        capabilities:
+          type: array
+          items:
+            type: object
+            required: [id]
+            properties:
+              id: { type: string }
+              hosts:
+                type: array
+                items: { type: string }
+        config:
+          type: array
+          items:
+            type: object
+            required: [key, label, type]
+            properties:
+              key: { type: string }
+              label: { type: string }
+              description: { type: string }
+              placeholder: { type: string }
+              type: { enum: [string, secret, number, bool, url, enum] }
+              required: { type: boolean }
+              default: { type: [string, number, boolean] }
+              options:
+                type: array
+                items:
+                  type: object
+                  required: [value, label]
+                  properties:
+                    value: { type: string }
+                    label: { type: string }
+              multiline: { type: boolean }
+              group: { type: string }
+              min: { type: number }
+              max: { type: number }
+              pattern: { type: string }
+        actions:
+          type: array
+          items:
+            type: object
+            required: [id, label]
+            properties:
+              id: { type: string }
+              label: { type: string }
+        console:
+          type: object
+          properties:
+            page: { type: boolean }
+
+    ExtensionConfigStatus:
+      type: object
+      required: [values, configured_secrets]
+      properties:
+        values:
+          type: object
+          description: 生效的非秘密字段值。
+          additionalProperties:
+            type: [string, number, boolean]
+        configured_secrets:
+          type: object
+          description: 每个秘密字段是否存在生效值，包含兼容配置来源。
+          additionalProperties:
+            type: boolean
+
+    ExtensionList:
+      type: object
+      required: [items, limit, cursor, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExtensionDeclaration'
+        limit:
+          type: integer
+          description: 本页实际生效的条数上限。
+        cursor:
+          type: [string, 'null']
+          description: 产生本页的游标，首页为 `null`。
+        next_cursor:
+          type: [string, 'null']
+          description: 下一页游标，末页为 `null`。
+
+    StoreExtensionList:
+      type: object
+      required: [items, limit, cursor, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoreExtension'
+        limit:
+          type: integer
+          description: 本页实际生效的条数上限。
+        cursor:
+          type: [string, 'null']
+          description: 产生本页的游标，首页为 `null`。
+        next_cursor:
+          type: [string, 'null']
+          description: 下一页游标，末页为 `null`。
+
+    StoreExtension:
+      type: object
+      required: [name, label, versions, installed]
+      properties:
+        name: { type: string }
+        label: { type: string }
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoreExtensionVersion'
+        installed: { type: boolean }
+
+    StoreExtensionVersion:
+      type: object
+      required: [version, abi, compatible, manifest, wasm]
+      properties:
+        version: { type: string }
+        abi: { type: string }
+        compatible: { type: boolean }
+        manifest:
+          $ref: '#/components/schemas/StoreArtifact'
+        wasm:
+          $ref: '#/components/schemas/StoreArtifact'
+
+    StoreArtifact:
+      type: object
+      required: [size, sha256]
+      properties:
+        size:
+          type: integer
+          format: int64
+          description: 产物字节数。
+        sha256:
+          type: string
+          description: 产物的 SHA-256 摘要。
+
+    StoreExtensionInstallResult:
+      type: object
+      required: [name, version, restart_required]
+      properties:
+        name: { type: string }
+        version: { type: string }
+        restart_required: { type: boolean }
 
     TaskList:
       type: object
