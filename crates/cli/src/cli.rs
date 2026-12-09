@@ -14,6 +14,7 @@
 use std::{collections::HashMap, net::SocketAddr, thread::sleep, time::Duration};
 
 use anyhow::{Context, anyhow, bail};
+use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use guyu_core::{EpisodeSet, MediaKind, RunStatus};
 use guyu_host::{Config, State};
@@ -59,6 +60,33 @@ enum Command {
     },
     /// 配置与扩展加载自检
     Doctor,
+    /// 扩展维护：本地发布与重新加载
+    #[command(subcommand)]
+    Extension(ExtensionCommand),
+}
+
+#[derive(Subcommand)]
+enum ExtensionCommand {
+    /// 把本机构建好的完整扩展包显式发布到运行中的宿主。同名替换不需要重启宿主。
+    Publish {
+        /// 扩展名，同时是安装目录和包内 WASM 文件的默认名字
+        name: String,
+        /// 完整包目录，包含 manifest.yaml 和一个 .wasm；缺省为 dist/extensions/{name}
+        #[arg(long)]
+        dir: Option<String>,
+        /// 版本号；只用于展示和排查，不参与 ABI 校验
+        #[arg(long)]
+        version: Option<String>,
+        /// server 地址，如 http://127.0.0.1:5266；缺省用 GUYU_LISTEN_ADDR
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// 让宿主重新扫描安装目录并激活磁盘上的版本，用于发布后恢复或手动重试。
+    Reload {
+        /// server 地址，如 http://127.0.0.1:5266；缺省用 GUYU_LISTEN_ADDR
+        #[arg(long)]
+        url: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -83,7 +111,210 @@ fn main() -> anyhow::Result<()> {
             url.as_deref(),
         ),
         Command::Doctor => guyu_host::doctor(),
+        Command::Extension(command) => match command {
+            ExtensionCommand::Publish {
+                name,
+                dir,
+                version,
+                url,
+            } => publish_extension(&name, dir.as_deref(), version.as_deref(), url.as_deref()),
+            ExtensionCommand::Reload { url } => reload_extensions(url.as_deref()),
+        },
     }
+}
+
+/// CLI 访问宿主所需的地址、密钥和阻塞 HTTP 客户端。
+struct ServerClient {
+    base: String,
+    api_key: String,
+    http: reqwest::blocking::Client,
+}
+
+impl ServerClient {
+    fn new(url: Option<&str>) -> anyhow::Result<Self> {
+        let mut config = Config::load()?;
+        // 连本机 server 时，API Key 可能保存在设置页（SQLite）里：合并一次再取生效值。
+        if config.api_key.is_none() && url.is_none() {
+            let state = State::open(&config.state_dir).context("打开本地状态库失败")?;
+            config.apply_stored(&state.config_all()?)?;
+        }
+        let base = match url {
+            Some(url) => url.trim_end_matches('/').to_string(),
+            None => format!("http://{}", client_addr(config.listen_addr)),
+        };
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .context("初始化 HTTP 客户端失败")?;
+        Ok(Self {
+            base,
+            api_key: config.effective_api_key().to_string(),
+            http,
+        })
+    }
+}
+
+/// 发布/重载结果里 CLI 展示需要的字段。
+#[derive(Debug, Deserialize)]
+struct PublishResultView {
+    name: String,
+    #[serde(default)]
+    version: Option<String>,
+    content_hash: String,
+    revision: u64,
+    activated: bool,
+    changed: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReloadResultView {
+    revision: u64,
+    #[serde(default)]
+    extensions: Vec<PublishResultView>,
+}
+
+/// 读取本地完整包目录：manifest.yaml 与唯一的 .wasm 文件。
+fn read_package(dir: &std::path::Path) -> anyhow::Result<(String, Vec<u8>)> {
+    let manifest_path = dir.join("manifest.yaml");
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("读取扩展清单失败：{}", manifest_path.display()))?;
+    let mut wasm_files = Vec::new();
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("读取扩展包目录失败：{}", dir.display()))?
+    {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "wasm")
+        {
+            wasm_files.push(path);
+        }
+    }
+    if wasm_files.len() != 1 {
+        bail!(
+            "扩展包目录 {} 必须恰好包含一个 .wasm 文件，实际找到 {} 个",
+            dir.display(),
+            wasm_files.len()
+        );
+    }
+    let wasm = std::fs::read(&wasm_files[0])
+        .with_context(|| format!("读取 WASM 组件失败：{}", wasm_files[0].display()))?;
+    Ok((manifest, wasm))
+}
+
+/// `extension publish`：把本机构建好的完整包提交给运行中的宿主。
+fn publish_extension(
+    name: &str,
+    dir: Option<&str>,
+    version: Option<&str>,
+    url: Option<&str>,
+) -> anyhow::Result<()> {
+    let server = ServerClient::new(url)?;
+    let dir = dir
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("dist/extensions").join(name));
+    let (manifest, wasm) = read_package(&dir)?;
+    let body = serde_json::json!({
+        "manifest": manifest,
+        "wasm": base64::engine::general_purpose::STANDARD.encode(&wasm),
+        "version": version,
+    });
+    let request = server
+        .http
+        .post(format!("{}/api/v1/extensions/publish", server.base))
+        .bearer_auth(&server.api_key)
+        .json(&body);
+    let result: PublishResultView = decode(
+        &server.base,
+        request.send().with_context(|| {
+            format!(
+                "连不上 server（{}）：先用 `cargo run -p guyu` 启动它",
+                server.base
+            )
+        })?,
+    )?;
+    println!(
+        "{} {} 当前修订 {}：{}",
+        result.name,
+        result
+            .version
+            .as_deref()
+            .map(|version| format!("v{version}"))
+            .unwrap_or_else(|| "无版本号".into()),
+        result.revision,
+        if !result.changed {
+            "内容未变化，未重新加载"
+        } else if result.activated {
+            "已预检并激活，无需重启宿主"
+        } else {
+            "文件已发布但尚未激活"
+        }
+    );
+    println!("  内容摘要 {}", result.content_hash);
+    if let Some(error) = result.error {
+        bail!(
+            "{error}\n处理建议：修复后重试 `extension publish`，或执行 `guyu-cli extension reload` 重新激活磁盘上的版本"
+        );
+    }
+    Ok(())
+}
+
+/// `extension reload`：重扫安装目录并激活磁盘版本。
+fn reload_extensions(url: Option<&str>) -> anyhow::Result<()> {
+    let server = ServerClient::new(url)?;
+    let request = server
+        .http
+        .post(format!("{}/api/v1/extensions/reload", server.base))
+        .bearer_auth(&server.api_key);
+    let result: ReloadResultView = decode(
+        &server.base,
+        request.send().with_context(|| {
+            format!(
+                "连不上 server（{}）：先用 `cargo run -p guyu` 启动它",
+                server.base
+            )
+        })?,
+    )?;
+    println!("当前扩展目录修订 {}", result.revision);
+    if result.extensions.is_empty() {
+        println!("  没有需要激活的变化");
+        return Ok(());
+    }
+    for extension in &result.extensions {
+        let state = if extension.activated {
+            if extension.changed {
+                "已激活"
+            } else {
+                "内容未变化"
+            }
+        } else {
+            "未激活"
+        };
+        println!(
+            "  {} {} 修订 {}：{}",
+            extension.name,
+            extension
+                .version
+                .as_deref()
+                .map(|version| format!("v{version}"))
+                .unwrap_or_default(),
+            extension.revision,
+            state
+        );
+        if let Some(error) = &extension.error {
+            eprintln!("    {error}");
+        }
+    }
+    if let Some(failed) = result
+        .extensions
+        .iter()
+        .find(|extension| !extension.activated)
+    {
+        bail!("扩展 {} 已落盘但未激活，请核对上面的原因", failed.name);
+    }
+    Ok(())
 }
 
 /// server 返回的任务视图，只取 CLI 用得到的字段；集号用创建时的区间信息，不读这里。

@@ -1,26 +1,30 @@
 //! 宿主配置、扩展配置、运行方案与连通性测试接口。
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     Json,
     extract::State,
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use guyu_api::{ActionResult, ConfigPatch, ExtensionGrants};
+use guyu_api::{ActionResult, ConfigPatch, ExtensionCatalogPage, ExtensionGrants};
 pub use guyu_api::{ConfigView, ExtensionConfigStatus};
-use guyu_core::{ConfigValueType, ExtensionDeclaration, Profile};
+use guyu_core::{ConfigValueType, Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
     config::{DEFAULT_API_KEY, DEFAULT_COMPLETE_LIMIT, SETTABLE_KEYS},
-    extension::{ExtensionRegistry, LoadedExtension, validate_grants},
+    extension::{ExtensionSnapshot, LoadedExtension, validate_grants},
     http::{
         ApiPath, AppState, QueryParams, RawBody,
+        catalog::{ensure_revision, query_revision, request_revision, with_catalog_revision},
         error::{ApiError, field_details},
         parse_json,
-        tasks::Page,
     },
     webhook::WebhookTarget,
 };
@@ -78,11 +82,11 @@ fn config_view(engine: &crate::engine::Engine) -> Result<ConfigView, ApiError> {
     })
 }
 
-fn require_extension<'a>(
-    registry: &'a ExtensionRegistry,
+fn require_extension(
+    snapshot: &ExtensionSnapshot,
     extension_id: &str,
-) -> Result<&'a LoadedExtension, ApiError> {
-    registry.get(extension_id).ok_or_else(|| {
+) -> Result<Arc<LoadedExtension>, ApiError> {
+    snapshot.get(extension_id).ok_or_else(|| {
         ApiError::not_found("extension_not_found", format!("扩展 {extension_id} 未加载"))
     })
 }
@@ -102,14 +106,15 @@ fn decode_extension_cursor(cursor: &str) -> Result<String, ApiError> {
 }
 
 /// `GET /api/v1/extensions` 按扩展名升序读取已加载的清单声明，不含生效配置。
-/// 默认每页 20 条，最多 100 条。`cursor` 原样使用上一页的 `next_cursor`。
+/// 默认每页 20 条，最多 100 条。`cursor` 原样使用上一页的 `next_cursor`；
+/// 响应带当前目录修订号，`?revision=` 与当前值不一致时返回 409。
 ///
 /// # Errors
-/// `limit` 不是正整数或 `cursor` 无效时返回 400。
+/// `limit` 不是正整数、`cursor` 无效或修订号已过期时返回 400 / 409。
 pub async fn list_extensions(
     State(app): State<AppState>,
     params: QueryParams,
-) -> Result<Json<Page<ExtensionDeclaration>>, ApiError> {
+) -> Result<Response, ApiError> {
     let limit = match params.get("limit") {
         Some(raw) => raw
             .parse::<usize>()
@@ -121,10 +126,13 @@ pub async fn list_extensions(
     };
     let cursor = params.get("cursor").map(str::to_owned);
     let after = cursor.as_deref().map(decode_extension_cursor).transpose()?;
+    let requested_revision = query_revision(&params)?;
 
-    let mut items: Vec<_> = app
-        .engine
-        .registry
+    let snapshot = app.engine.registry.snapshot();
+    ensure_revision(requested_revision, snapshot.revision())?;
+    let revision = snapshot.revision();
+
+    let mut items: Vec<_> = snapshot
         .declarations()
         .into_values()
         .filter(|declaration| after.as_ref().is_none_or(|name| &declaration.name > name))
@@ -139,26 +147,35 @@ pub async fn list_extensions(
         None
     };
 
-    Ok(Json(Page {
+    let page = ExtensionCatalogPage {
         items,
         limit,
         cursor,
         next_cursor,
-    }))
+        revision,
+    };
+    Ok(with_catalog_revision(revision, Json(page)))
 }
 
 /// `GET /api/v1/extensions/{extension_id}`：读取扩展声明及当前可批准的范围。
+/// 支持 `?revision=` 一致性检查，响应带当前目录修订号。
 pub async fn get_extension(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
-) -> Result<Json<ExtensionDeclaration>, ApiError> {
-    app.blocking(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        let mut declaration = extension.manifest.declaration.clone();
-        declaration.capabilities = extension.capabilities().map_err(ApiError::from)?;
-        Ok(Json(declaration))
-    })
-    .await
+    params: QueryParams,
+) -> Result<Response, ApiError> {
+    let requested_revision = query_revision(&params)?;
+    let (revision, declaration) = app
+        .blocking(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            ensure_revision(requested_revision, snapshot.revision())?;
+            let extension = require_extension(&snapshot, &extension_id)?;
+            let mut declaration = extension.manifest.declaration.clone();
+            declaration.capabilities = extension.capabilities().map_err(ApiError::from)?;
+            Ok((snapshot.revision(), declaration))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, Json(declaration)))
 }
 
 fn extension_config_status(
@@ -187,36 +204,45 @@ fn visible_extension_config(
 }
 
 /// `GET /api/v1/extensions/{extension_id}/config-status`：读取非秘密生效值与每个秘密字段的存在状态。
-/// 状态包含兼容配置来源。扩展未加载时返回 404。
+/// 状态包含兼容配置来源。扩展未加载时返回 404，响应带当前目录修订号。
 pub async fn get_extension_config_status(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
-) -> Result<Json<ExtensionConfigStatus>, ApiError> {
-    app.blocking(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        let saved = engine
-            .state
-            .extension_settings(&extension_id)
-            .map_err(ApiError::from)?;
-        extension_config_status(extension, &saved).map(Json)
-    })
-    .await
+) -> Result<Response, ApiError> {
+    let (revision, status) = app
+        .blocking(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            let extension = require_extension(&snapshot, &extension_id)?;
+            let saved = engine
+                .state
+                .extension_settings(&extension_id)
+                .map_err(ApiError::from)?;
+            let status = extension_config_status(&extension, &saved)?;
+            Ok((snapshot.revision(), status))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, Json(status)))
 }
 
 /// `GET /api/v1/extensions/{extension_id}/config`：读取生效配置，不返回秘密值。
+/// 响应带当前目录修订号。
 pub async fn get_extension_config(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
-) -> Result<Json<Map<String, Value>>, ApiError> {
-    app.blocking(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        let saved = engine
-            .state
-            .extension_settings(&extension_id)
-            .map_err(ApiError::from)?;
-        visible_extension_config(extension, &saved)
-    })
-    .await
+) -> Result<Response, ApiError> {
+    let (revision, config) = app
+        .blocking(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            let extension = require_extension(&snapshot, &extension_id)?;
+            let saved = engine
+                .state
+                .extension_settings(&extension_id)
+                .map_err(ApiError::from)?;
+            let config = visible_extension_config(&extension, &saved)?;
+            Ok((snapshot.revision(), config))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, config))
 }
 
 /// `PUT /api/v1/extensions/{extension_id}/config`：整体替换已保存配置。
@@ -224,40 +250,46 @@ pub async fn get_extension_config(
 pub async fn put_extension_config(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
+    headers: HeaderMap,
     RawBody(body): RawBody,
-) -> Result<Json<Map<String, Value>>, ApiError> {
+) -> Result<Response, ApiError> {
     let incoming = parse_json::<Map<String, Value>>(&body)?;
-    app.write_extension_config(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        let mut saved = HashMap::new();
-        for (key, value) in incoming {
-            let field = extension
-                .manifest
-                .declaration
-                .config
-                .iter()
-                .find(|field| field.key == key)
-                .ok_or_else(|| ApiError::invalid_field(format!("未声明的配置项:{key}")))?;
-            if value.is_null() || value.as_str() == Some("") {
-                continue;
+    let requested_revision = request_revision(&headers)?;
+    let (revision, response) = app
+        .write_extension_config(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            ensure_revision(requested_revision, snapshot.revision())?;
+            let extension = require_extension(&snapshot, &extension_id)?;
+            let mut saved = HashMap::new();
+            for (key, value) in incoming {
+                let field = extension
+                    .manifest
+                    .declaration
+                    .config
+                    .iter()
+                    .find(|field| field.key == key)
+                    .ok_or_else(|| ApiError::invalid_field(format!("未声明的配置项:{key}")))?;
+                if value.is_null() || value.as_str() == Some("") {
+                    continue;
+                }
+                field.matches(&value).map_err(|error| {
+                    ApiError::unprocessable("invalid_config", error.to_string())
+                })?;
+                let raw = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                saved.insert(key, raw);
             }
-            field
-                .matches(&value)
-                .map_err(|error| ApiError::unprocessable("invalid_config", error.to_string()))?;
-            let raw = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
-            saved.insert(key, raw);
-        }
-        let response = visible_extension_config(extension, &saved)?;
-        engine
-            .state
-            .extension_settings_replace(&extension_id, &saved)
-            .map_err(ApiError::from)?;
-        Ok(response)
-    })
-    .await
+            let response = visible_extension_config(&extension, &saved)?;
+            engine
+                .state
+                .extension_settings_replace(&extension_id, &saved)
+                .map_err(ApiError::from)?;
+            Ok((snapshot.revision(), response))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, response))
 }
 
 /// `PATCH /api/v1/extensions/{extension_id}/config` 局部修改保存值并返回生效配置状态。
@@ -269,130 +301,161 @@ pub async fn put_extension_config(
 pub async fn patch_extension_config(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
+    headers: HeaderMap,
     RawBody(body): RawBody,
-) -> Result<Json<ExtensionConfigStatus>, ApiError> {
+) -> Result<Response, ApiError> {
     let incoming = parse_json::<Map<String, Value>>(&body)?;
-    app.write_extension_config(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        let mut saved = engine
-            .state
-            .extension_settings(&extension_id)
-            .map_err(ApiError::from)?;
-        if incoming.is_empty() {
-            return extension_config_status(extension, &saved).map(Json);
-        }
-
-        for (key, value) in incoming {
-            let field = extension
-                .manifest
-                .declaration
-                .config
-                .iter()
-                .find(|field| field.key == key)
-                .ok_or_else(|| {
-                    ApiError::unprocessable("unknown_config_key", format!("未声明的配置项:{key}"))
-                })?;
-            if value.is_null() {
-                saved.remove(&key);
-                continue;
+    let requested_revision = request_revision(&headers)?;
+    let (revision, status) = app
+        .write_extension_config(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            ensure_revision(requested_revision, snapshot.revision())?;
+            let extension = require_extension(&snapshot, &extension_id)?;
+            let mut saved = engine
+                .state
+                .extension_settings(&extension_id)
+                .map_err(ApiError::from)?;
+            if incoming.is_empty() {
+                let status = extension_config_status(&extension, &saved)?;
+                return Ok((snapshot.revision(), status));
             }
 
-            let has_declared_type = match field.value_type {
-                ConfigValueType::String
-                | ConfigValueType::Secret
-                | ConfigValueType::Url
-                | ConfigValueType::Enum => value.is_string(),
-                ConfigValueType::Number => value.is_number(),
-                ConfigValueType::Bool => value.is_boolean(),
-            };
-            field.matches(&value).map_err(|error| {
-                let message = error.to_string();
-                let error = if has_declared_type {
-                    ApiError::unprocessable("invalid_config", &message)
-                } else {
-                    ApiError::invalid_field(&message)
-                };
-                error.with_details(field_details(&key, &message))
-            })?;
-            let raw = match value {
-                Value::String(text) => text,
-                other => other.to_string(),
-            };
-            saved.insert(key, raw);
-        }
+            for (key, value) in incoming {
+                let field = extension
+                    .manifest
+                    .declaration
+                    .config
+                    .iter()
+                    .find(|field| field.key == key)
+                    .ok_or_else(|| {
+                        ApiError::unprocessable(
+                            "unknown_config_key",
+                            format!("未声明的配置项:{key}"),
+                        )
+                    })?;
+                if value.is_null() {
+                    saved.remove(&key);
+                    continue;
+                }
 
-        let response = extension_config_status(extension, &saved)?;
-        engine
-            .state
-            .extension_settings_replace(&extension_id, &saved)
-            .map_err(ApiError::from)?;
-        Ok(Json(response))
-    })
-    .await
+                let has_declared_type = match field.value_type {
+                    ConfigValueType::String
+                    | ConfigValueType::Secret
+                    | ConfigValueType::Url
+                    | ConfigValueType::Enum => value.is_string(),
+                    ConfigValueType::Number => value.is_number(),
+                    ConfigValueType::Bool => value.is_boolean(),
+                };
+                field.matches(&value).map_err(|error| {
+                    let message = error.to_string();
+                    let error = if has_declared_type {
+                        ApiError::unprocessable("invalid_config", &message)
+                    } else {
+                        ApiError::invalid_field(&message)
+                    };
+                    error.with_details(field_details(&key, &message))
+                })?;
+                let raw = match value {
+                    Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                saved.insert(key, raw);
+            }
+
+            let status = extension_config_status(&extension, &saved)?;
+            engine
+                .state
+                .extension_settings_replace(&extension_id, &saved)
+                .map_err(ApiError::from)?;
+            Ok((snapshot.revision(), status))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, Json(status)))
 }
 
 /// `GET /api/v1/extensions/{extension_id}/grants`：读取用户已经保存的批准。
+/// 响应带当前目录修订号。
 pub async fn get_extension_grants(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
-) -> Result<Json<ExtensionGrants>, ApiError> {
-    app.blocking(move |engine| {
-        require_extension(&engine.registry, &extension_id)?;
-        engine
-            .state
-            .grants_for(&extension_id)
-            .map(Json)
-            .map_err(ApiError::from)
-    })
-    .await
+) -> Result<Response, ApiError> {
+    let (revision, grants) = app
+        .blocking(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            require_extension(&snapshot, &extension_id)?;
+            let grants = engine
+                .state
+                .grants_for(&extension_id)
+                .map_err(ApiError::from)?;
+            Ok((snapshot.revision(), grants))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, Json(grants)))
 }
 
 /// `PUT /api/v1/extensions/{extension_id}/grants`：整体替换批准，拒绝超出声明的条目。
+/// 接受可选的 `x-guyu-catalog-revision`：目录已变化时返回 409。
 pub async fn put_extension_grants(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
+    headers: HeaderMap,
     RawBody(body): RawBody,
-) -> Result<Json<ExtensionGrants>, ApiError> {
+) -> Result<Response, ApiError> {
     let grants = parse_json::<ExtensionGrants>(&body)?;
-    app.blocking(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        let capabilities = extension.capabilities().map_err(ApiError::from)?;
-        validate_grants(&capabilities, &grants)
-            .map_err(|error| ApiError::unprocessable("invalid_grant", error.to_string()))?;
-        engine
-            .state
-            .grants_replace(&extension_id, &grants)
-            .map_err(ApiError::from)?;
-        Ok(Json(grants))
-    })
-    .await
+    let requested_revision = request_revision(&headers)?;
+    let (revision, grants) = app
+        .blocking(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            ensure_revision(requested_revision, snapshot.revision())?;
+            let extension = require_extension(&snapshot, &extension_id)?;
+            let capabilities = extension.capabilities().map_err(ApiError::from)?;
+            validate_grants(&capabilities, &grants)
+                .map_err(|error| ApiError::unprocessable("invalid_grant", error.to_string()))?;
+            engine
+                .state
+                .grants_replace(&extension_id, &grants)
+                .map_err(ApiError::from)?;
+            Ok((snapshot.revision(), grants))
+        })
+        .await?;
+    Ok(with_catalog_revision(revision, Json(grants)))
 }
 
 /// `POST /api/v1/extensions/{extension_id}/actions/{action_id}`：执行扩展声明的动作。
+/// 每次请求只取一份 `Arc<LoadedExtension>` 快照，避免执行中途目录切换导致动作来自不同版本。
 pub async fn run_extension_action(
     State(app): State<AppState>,
     ApiPath((extension_id, action_id)): ApiPath<(String, String)>,
-) -> Result<Json<ActionResult>, ApiError> {
-    app.blocking(move |engine| {
-        let extension = require_extension(&engine.registry, &extension_id)?;
-        if !extension
-            .manifest
-            .declaration
-            .actions
-            .iter()
-            .any(|action| action.id == action_id)
-        {
-            return Err(ApiError::not_found(
-                "action_not_found",
-                format!("扩展 {extension_id} 未声明动作 {action_id}"),
-            ));
-        }
-        let result = extension
-            .call_action(&action_id)
-            .map_err(|error| ApiError::unprocessable("action_failed", error.to_string()))?;
-        Ok(Json(ActionResult { result }))
-    })
-    .await
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let requested_revision = request_revision(&headers)?;
+    let (revision, result) = app
+        .blocking(move |engine| {
+            let snapshot = engine.registry.snapshot();
+            ensure_revision(requested_revision, snapshot.revision())?;
+            let extension = require_extension(&snapshot, &extension_id)?;
+            if !extension
+                .manifest
+                .declaration
+                .actions
+                .iter()
+                .any(|action| action.id == action_id)
+            {
+                return Err(ApiError::not_found(
+                    "action_not_found",
+                    format!("扩展 {extension_id} 未声明动作 {action_id}"),
+                ));
+            }
+            let result = extension
+                .call_action(&action_id)
+                .map_err(|error| ApiError::unprocessable("action_failed", error.to_string()))?;
+            Ok((snapshot.revision(), result))
+        })
+        .await?;
+    Ok(with_catalog_revision(
+        revision,
+        Json(ActionResult { result }),
+    ))
 }
 
 /// `GET /api/v1/profile`：读取当前默认方案。
@@ -421,8 +484,9 @@ pub async fn put_profile(
     let profile = Profile::parse(&yaml)
         .map_err(|error| ApiError::unprocessable("invalid_field", error.to_string()))?;
     app.blocking(move |engine| {
+        let snapshot = engine.registry.snapshot();
         profile
-            .check(&engine.registry.declarations())
+            .check(&snapshot.declarations())
             .map_err(|error| ApiError::unprocessable("invalid_profile", error.to_string()))?;
         engine
             .state

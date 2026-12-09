@@ -4,7 +4,7 @@ description: 宿主与扩展的配置字段、默认值，以及怎样批准扩�
 group: 使用
 groupOrder: 2
 order: 1
-updated: 2026.12.08
+updated: 2026.12.09
 ---
 
 宿主配置优先读取进程环境变量，其次是 SQLite 保存值、当前工作目录的 `.env`（模板见 `.env.example`）和内置默认值。扩展配置由各自的 manifest 声明。官方扩展优先使用扩展配置 API 保存的值，再回退到原有的宿主设置与环境变量。
@@ -36,6 +36,7 @@ updated: 2026.12.08
 | `JELLYFIN_MEDIA_ROOT` | `notifier-jellyfin` | 空 | Jellyfin 容器内看到的媒体根；与 `MEDIA_ROOT` 一致时留空 |
 | `GUYU_LISTEN_ADDR` | 宿主 | `127.0.0.1:5266` | server 的 HTTP 监听地址，可选 |
 | `GUYU_API_KEY` | 宿主 | `guyu` | `/api/v1/*` 的 Bearer Key，控制台和其他客户端通用 |
+| `GUYU_DEV_WATCH` | 宿主 | 关闭 | 开发监听开关，启动期读取。开启后轮询 `dist/extensions/<name>/.guyu-published` 标记，本地构建后自动发布并激活扩展 |
 | `GUYU_WEBHOOK_URL` | 宿主 | 空 | 事件推送的目标地址，可选；必须和 `GUYU_WEBHOOK_SECRET` 同时配置 |
 | `GUYU_WEBHOOK_SECRET` | 宿主 | 空 | Webhook 签名密钥，可选；必须和 `GUYU_WEBHOOK_URL` 同时配置 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | `decider-ai` | 空 | OpenAI 兼容接口，可选；不填则该扩展只注册不启用 |
@@ -49,7 +50,7 @@ updated: 2026.12.08
 
 ## HTTP 服务与事件推送
 
-下面四个 `GUYU_*` 变量只影响 server（`cargo run` / `guyu`）。`guyu-cli on-demand` 是 server 的 HTTP 客户端，同样要带 `GUYU_API_KEY`，但自己不监听端口；`guyu-cli doctor` 不需要 Key。`telegram-bot` 同样要带 `GUYU_API_KEY`。宿主不读取任何聊天平台的凭据，Telegram 等接入方是外部进程，自己管自己的凭据和出网，见[接入方开发指南](/docs/integration/)。
+下面的 `GUYU_*` 变量只影响 server（`cargo run` / `guyu`）。`guyu-cli on-demand` 是 server 的 HTTP 客户端，同样要带 `GUYU_API_KEY`，但自己不监听端口；`guyu-cli doctor` 不需要 Key。`telegram-bot` 同样要带 `GUYU_API_KEY`。宿主不读取任何聊天平台的凭据，Telegram 等接入方是外部进程，自己管自己的凭据和出网，见[接入方开发指南](/docs/integration/)。
 
 ### `GUYU_LISTEN_ADDR`
 
@@ -63,6 +64,13 @@ updated: 2026.12.08
 - 默认值：`guyu`——只建议在默认监听地址（`127.0.0.1:5266`，仅本机可达）下使用；改成 `0.0.0.0` 监听时启动会警告。
 - 必填：否。未配置时用默认值。`PATCH /api/v1/config` 生效后，客户端需同步更新 Key。通过环境变量或 `.env` 修改时需重启宿主。
 - 建议：至少 16 个字符的随机串，例如 `openssl rand -hex 16`。
+
+### `GUYU_DEV_WATCH`
+
+- 作用：开启本地开发监听。宿主轮询 `EXTENSIONS_DIR/<name>/.guyu-published` 标记（`scripts/build-extensions.sh` 在完整包写完后最后原子写入，内容为 `{"manifest_sha256":"<hex>","wasm_sha256":"<hex>"}`），读完整包、校验摘要后走与显式发布相同的预检和激活流程。
+- 默认值：关闭。`1` 或 `true` 开启。
+- 必填：否。**只在启动时读取**，修改后需重启宿主。
+- 注意：只自动发现本地构建出来的完整包，删除标记或目录不等于卸载扩展。默认关闭，生产环境保持关闭。开发流程见[扩展开发](/docs/extensions/#本地开发热更新)。
 
 ### `GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET`
 

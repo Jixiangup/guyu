@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, IntoElement, ParentElement as _,
     Render, SharedString, Styled as _, Subscription, Task, Window,
@@ -13,13 +15,14 @@ use gpui_kit::{
     div,
 };
 
-use guyu_client::Client;
+use guyu_client::{CatalogEvent, Client, ClientError};
 use guyu_ui::{Feedback, Heading, Workspace};
 
 use crate::{extensions::Extensions, settings::Settings, store::Store, task::Tasks};
 
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:5266";
 const CONSOLE_TITLE: &str = "Guyu 控制台";
+const CATALOG_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default, PartialEq, Eq)]
 enum Page {
@@ -53,10 +56,77 @@ struct Session {
     settings: Option<Entity<Settings>>,
     extensions: Entity<Extensions>,
     store: Option<Entity<Store>>,
+    catalog_revision: Option<u64>,
+    catalog_task: Option<Task<()>>,
     _extension_navigation: Subscription,
 }
 
 impl Session {
+    /// 建立扩展目录订阅。快照到达前不拉取扩展列表，保证首次列表与快照修订号一致。
+    ///
+    /// 旧宿主没有目录事件端点（404）时降级为手动刷新且不再重试；连接断开后固定
+    /// 2 秒后重新订阅。
+    fn subscribe_catalog(&mut self, window: &mut Window, cx: &mut Context<ConsoleApp>) {
+        let client = self.client.clone();
+        self.catalog_task = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                let failure = match client.subscribe_extension_catalog().await {
+                    Ok(mut subscription) => loop {
+                        match subscription.next().await {
+                            Ok(event) => {
+                                let revision = catalog_event_revision(&event);
+                                if view
+                                    .update_in(cx, |view, window, cx| {
+                                        if let Connection::Connected(session) = &mut view.connection
+                                        {
+                                            let advanced =
+                                                session.catalog_revision != Some(revision);
+                                            session.catalog_revision = Some(revision);
+                                            session.extensions.update(cx, |extensions, cx| {
+                                                extensions.apply_catalog_event(event, window, cx);
+                                            });
+                                            if advanced {
+                                                tracing::debug!(revision, "扩展目录修订号已更新");
+                                            }
+                                        }
+                                        cx.notify();
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(error) => break error,
+                        }
+                    },
+                    Err(error) => error,
+                };
+                let legacy = is_legacy_catalog_error(&failure);
+                if view
+                    .update_in(cx, |view, _, cx| {
+                        if let Connection::Connected(session) = &mut view.connection {
+                            session.catalog_revision = None;
+                            session.extensions.update(cx, |extensions, cx| {
+                                extensions.catalog_unavailable(cx);
+                            });
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                if legacy {
+                    tracing::debug!(%failure, "宿主不提供扩展目录事件流，扩展页降级为手动刷新");
+                    return;
+                }
+                cx.background_executor()
+                    .timer(CATALOG_RECONNECT_DELAY)
+                    .await;
+            }
+        }));
+    }
+
     fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<ConsoleApp>) {
         match &page {
             Page::Settings if self.settings.is_none() => {
@@ -78,7 +148,9 @@ impl Session {
                 }
             }
             Page::Store if self.store.is_none() => {
-                self.store = Some(cx.new(|cx| Store::new(cx, self.client.clone())));
+                let client = self.client.clone();
+                let extensions = self.extensions.clone();
+                self.store = Some(cx.new(|cx| Store::new(cx, client, extensions)));
             }
             _ => {}
         }
@@ -193,7 +265,7 @@ impl ConsoleApp {
                 view.connection = match result {
                     Ok(rows) => {
                         let tasks = cx.new(|cx| Tasks::new(window, cx, client.clone(), rows));
-                        let extensions = cx.new(|cx| Extensions::new(cx, client.clone()));
+                        let extensions = cx.new(|_| Extensions::new(client.clone()));
                         let extension_navigation =
                             cx.observe(&extensions, |view, extensions, cx| {
                                 if let Connection::Connected(session) = &mut view.connection
@@ -204,15 +276,19 @@ impl ConsoleApp {
                                 }
                                 cx.notify();
                             });
-                        Connection::Connected(Session {
+                        let mut session = Session {
                             client,
                             page: Page::default(),
                             tasks,
                             settings: None,
                             extensions,
                             store: None,
+                            catalog_revision: None,
+                            catalog_task: None,
                             _extension_navigation: extension_navigation,
-                        })
+                        };
+                        session.subscribe_catalog(window, cx);
+                        Connection::Connected(session)
                     }
                     Err(error) => {
                         view.connection_error = Some(error.to_string());
@@ -229,6 +305,10 @@ impl ConsoleApp {
     }
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Connection::Connected(session) = &mut self.connection {
+            session.catalog_task = None;
+            session.catalog_revision = None;
+        }
         self.connection = Connection::Disconnected;
         self.connection_error = None;
         self.api_key.update(cx, |input, cx| {
@@ -290,6 +370,21 @@ impl ConsoleApp {
             .header(title)
             .into_any_element()
     }
+}
+
+fn catalog_event_revision(event: &CatalogEvent) -> u64 {
+    match event {
+        CatalogEvent::Snapshot(snapshot) => snapshot.revision,
+        CatalogEvent::Changed(change) => change.revision,
+    }
+}
+
+/// 宿主没有扩展目录事件端点，例如尚未升级的旧版本或中间层返回了非 SSE 响应。
+fn is_legacy_catalog_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Http { status: 404, .. } | ClientError::InvalidResponse(_)
+    )
 }
 
 impl Render for ConsoleApp {

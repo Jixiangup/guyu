@@ -8,3 +8,5 @@ use guyu_api::{RunStatus, TaskEvent};
 let event = TaskEvent::new("42", RunStatus::Running, 40, 1_796_630_700_000);
 assert_eq!(event.progress, 40);
 ```
+
+扩展目录相关类型（`ExtensionCatalogSnapshot`、`ExtensionCatalogChange`、`PublishExtensionRequest`、`PublishExtensionResult`、`ReloadExtensionsResult`）描述目录的实时通知、本地发布与重载结果，宿主和客户端共用同一份定义。

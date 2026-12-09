@@ -42,6 +42,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
 axum = { version = "0.8", features = ["ws", "macros", "form"] }
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"

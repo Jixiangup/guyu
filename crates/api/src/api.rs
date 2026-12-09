@@ -12,11 +12,16 @@
 
 #![deny(missing_docs)]
 
+mod catalog;
 mod extension;
 mod response;
 mod store;
 mod task;
 
+pub use catalog::{
+    ExtensionCatalogChange, ExtensionCatalogPage, ExtensionCatalogSnapshot, ExtensionSummary,
+    PublishExtensionRequest, PublishExtensionResult, ReloadExtensionsResult,
+};
 pub use extension::{
     ABI, ArtifactKind, AuthorizeError, CAP_FS_LIBRARY_READ, CAP_FS_LIBRARY_WRITE,
     CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,

@@ -51,8 +51,11 @@ pub struct InstallResult {
     pub name: String,
     /// 已安装的发布版本。
     pub version: String,
-    /// 宿主重启后才能加载此版本。
+    /// 宿主重启后才能加载此版本。已成功激活时为 `false`。
     pub restart_required: bool,
+    /// 文件已写入安装目录但内存激活失败时的原因。宿主重启或重新加载可再次尝试。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_error: Option<String>,
 }
 
 /// 从官方目录安装指定扩展版本的请求。

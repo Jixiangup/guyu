@@ -4,7 +4,7 @@ description: 编写扩展声明和 WIT 入口，构建组件并用 doctor 检查
 group: 扩展
 groupOrder: 3
 order: 1
-updated: 2026.12.07
+updated: 2026.12.09
 ---
 
 扩展是宿主和业务之间的唯一接口。换搜索源、换下载器，都只动扩展，不动宿主。聊天平台不是扩展：Telegram 等接入方是外部进程，走 HTTP 接口，见[接入方开发指南](/docs/integration/)。
@@ -116,6 +116,118 @@ guyu::register_extension!(MySearch);
 4. 把 crate 加进仓库根 `Cargo.toml` 的 `members`。
 5. 在仓库根执行 `./scripts/build-extensions.sh`，将产物装到 `dist/extensions/<name>/`。
 6. 执行 `cargo run -p guyu-cli -- doctor`，确认有 `[ok] <name>`。选入方案后，还要保存配置并批准声明的能力。
+
+## 本地开发热更新
+
+宿主支持在不重启的情况下替换扩展组件。开发和调试扩展时按下面的流程走。本节对应的版本：`abi` 为 `guyu:abi@0.1.0`，宿主使用 `wasmtime` 51；`wasm-tools` 负责把 `wasm32-unknown-unknown` 产物打包成组件，升级工具链后回查本节。
+
+### 前置条件
+
+命令都在仓库根目录执行，并确认：
+
+- 已执行 `rustup target add wasm32-unknown-unknown` 和 `cargo install wasm-tools`；
+- 宿主已在另一个终端启动，例如 `cargo run -p guyu`；
+- `guyu-cli` 读到的 API Key 与宿主一致（默认依次读 `.env`、环境变量和状态库）。
+
+### 构建并发布
+
+一条命令完成构建与发布：
+
+```sh
+./scripts/dev-extension.sh search-pansou
+```
+
+它等价于先构建完整包，再用 CLI 提交：
+
+```sh
+./scripts/build-extensions.sh search-pansou
+cargo run -p guyu-cli -- extension publish search-pansou --dir dist/extensions/search-pansou
+```
+
+CLI 还支持指定其他包目录、版本号和远程宿主地址：
+
+```sh
+cargo run -p guyu-cli -- extension publish search-pansou \
+  --dir dist/extensions/search-pansou --version 0.1.0
+cargo run -p guyu-cli -- extension publish search-pansou \
+  --dir /tmp/pansou-package --url http://127.0.0.1:5266
+```
+
+宿主收到完整包后先做预检：ABI、组件能否实例化、同名扩展的契约、默认扩展、已保存配置、能力批准和全部已保存方案。预检通过后原子替换安装目录并在内存中激活，不需要重启宿主。相同内容重复发布是幂等的：不会重复加载，也不会改变目录修订号。
+
+### 开发监听开关
+
+每次改代码手动执行发布也可以。希望构建完成就自动生效时，在启动宿主时打开开发监听：
+
+```sh
+GUYU_DEV_WATCH=1 RUST_LOG=guyu=info cargo run -p guyu
+```
+
+`GUYU_DEV_WATCH` 默认关闭，**只在宿主启动时读取**，修改后要重启宿主才生效。打开后宿主轮询 `dist/extensions/<name>/.guyu-published` 标记（约每 500 毫秒，带 300 毫秒防抖），读完整包、校验摘要，再走与显式发布相同的预检和激活流程。
+
+`scripts/build-extensions.sh` 在完整包写完后最后原子写入这个标记，内容是：
+
+```json
+{"manifest_sha256":"<hex>","wasm_sha256":"<hex>"}
+```
+
+因此构建过程中不会读到半成品。需要注意：
+
+- 只新增或替换扩展时无需重启宿主；**删除标记文件或整个扩展目录不等于卸载**，已经激活的扩展会继续运行。
+- 监听失败只在宿主日志里记 `warn`，错误保留到下次成功。修复后重新执行构建即可触发；也可以手动重试：
+
+  ```sh
+  cargo run -p guyu-cli -- extension reload
+  ```
+
+  `extension reload` 让宿主重新扫描安装目录并激活磁盘上的版本，没有变化时输出「没有需要激活的变化」。等价的 HTTP 请求是：
+
+  ```sh
+  curl --fail-with-body -sS -X POST http://127.0.0.1:5266/api/v1/extensions/reload \
+    -H "Authorization: Bearer $GUYU_API_KEY"
+  ```
+
+### 运行中的任务与版本
+
+- 每轮任务执行开始时固定一份扩展快照，同一轮的步骤解析、并行组和补全路径不会混用新旧版本；正在执行的 WASM 调用继续按旧版本返回，不会被打断。
+- 暂停后恢复、重试或确认候选之后的续跑属于**新一轮**，允许使用新版本。首版不承诺跨暂停或进程重启精确续用旧二进制，重启后按磁盘上已激活的版本加载。
+- 影响旧产物续跑的 `kind`、`input`、`output`、`produces`、`accepts` 变更会被拒绝热切换，并返回可定位的字段原因，见下一节。
+- 同名替换、回退和自动重载都不会扩大已有能力批准；新能力或扩大范围需要重新批准。配置、KV 和能力批准记录保持原样，不自动迁移或清空。
+
+### 同名替换的限制
+
+宿主用 `name` 标识扩展，同名替换只允许实现细节变化。方案、已保存配置和授权都按扩展契约保存，因此以下声明字段任一变化都会被拒绝，返回 422 `extension_contract_changed`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `kind` | 宿主的适配类型 |
+| `input` / `output` | 步骤之间交接的数据类型 |
+| `produces` | 产出的文件格式 |
+| `accepts` | 可接受的输入格式 |
+
+要改这些字段，请用新的 `name` 建扩展，更新方案后再处理旧扩展。
+
+预检还会校验已保存的状态，失败时磁盘与内存都不变，旧版本继续可用：
+
+| 错误码 | 状态码 | 含义与处理 |
+| --- | --- | --- |
+| `incompatible_abi` | 422 | ABI 与宿主不一致。确认 `abi` 是 `guyu:abi@0.1.0`，并对照宿主使用的 `wasmtime` 51 重建 |
+| `invalid_package` | 422 | WASM 组件损坏或无法实例化。用 `wasm-tools validate --features all` 检查，并确认没有换用 `cargo-component` |
+| `duplicate_extension` | 409 | 包里的扩展名与安装目录中其他扩展重复 |
+| `default_conflict` | 422 | 包声明的默认扩展与现有默认冲突 |
+| `incompatible_config` | 422 | 已保存配置与新的 `config` 声明不兼容，报错会列出键与原因。按提示修正配置后重试，保存值不会被清空 |
+| `incompatible_grant` | 422 | 已保存的能力批准与新的 `capabilities` 声明不兼容，不会静默扩大既有批准范围。按声明重新批准 |
+| `incompatible_profile` | 422 | 已保存的方案与该扩展的新声明不兼容，报错会指出方案名。先更新方案 |
+| `extension_catalog_changed` | 409 | 请求携带的目录修订号已过期。重新读取目录后用新修订号重试 |
+
+### 商店安装与激活状态
+
+从商店安装扩展时，宿主下载并校验完整包后立即激活，通常不需要重启。安装结果 `InstallResult` 里：
+
+- `restart_required: false`：扩展已经激活，控制台会直接看到它；
+- `restart_required: true` 且 `activation_error` 非空：文件已写入安装目录，但内存激活失败。按错误原因修复后执行 `cargo run -p guyu-cli -- extension reload` 或重启宿主重试，磁盘上的包不会丢。
+
+发布请求、目录事件流和目录修订号的 HTTP 契约见 [API 参考](/api/)。更细的排障见[运行与排障](/docs/operations/#扩展发布或激活失败)。
 
 ## 改 WIT 的代价
 

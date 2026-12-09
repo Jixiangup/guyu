@@ -4,7 +4,7 @@ description: 任务卡住、转存失败、扫不到文件时，按这个顺序�
 group: 使用
 groupOrder: 2
 order: 2
-updated: 2026.12.07
+updated: 2026.12.09
 ---
 
 用任务的 `status`、`step` 和每集记录定位故障，再查看宿主日志。
@@ -53,6 +53,44 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
 ### 扩展能力未获批准
 
 从 `GET /api/v1/extensions/{extension_id}/grants` 检查出错扩展的批准。更换配置 URL 后，先读扩展声明查看有效范围，再提交新的批准。下载和上传还需要相应的暂存能力。[配置与批准步骤](/docs/configuration/#配置并批准扩展)
+
+### 扩展发布或激活失败
+
+本地发布、商店安装和 `extension reload` 走同一套预检。失败时按状态区分处理，磁盘和内存的实际情况以宿主返回为准。
+
+**预检失败（磁盘没有变化，旧版本继续可用）**：`extension publish` 会打印错误码，按码处理：
+
+| 错误码 | 含义 | 处理 |
+| --- | --- | --- |
+| `extension_contract_changed` | 同名替换改了 `kind`、`input`、`output`、`produces` 或 `accepts` | 用新的扩展名，更新方案后再替换 |
+| `incompatible_abi` | 扩展 ABI 与宿主不一致（当前 `guyu:abi@0.1.0`、`wasmtime` 51） | 对齐版本重新构建，见[扩展开发](/docs/extensions/#本地开发热更新) |
+| `invalid_package` | WASM 不是可实例化的组件 | 用 `wasm-tools validate --features all` 检查，确认没有用 `cargo-component` 打包 |
+| `duplicate_extension` / `default_conflict` | 扩展名或默认扩展与现有目录冲突 | 修改声明，或清理安装目录里的旧包后重试 |
+| `incompatible_config` | 已保存配置与新的 `config` 声明不兼容 | 报错会列出键与原因；按提示修正配置后重试，保存值不会被清空 |
+| `incompatible_grant` | 已保存的批准与新的 `capabilities` 声明不兼容 | 按新声明重新批准；审批范围不会被悄悄扩大 |
+| `incompatible_profile` | 已保存方案与该扩展的新声明不兼容 | 报错会指出方案名，先更新该方案 |
+| `extension_catalog_changed` | 请求携带的目录修订号已过期 | 重新读取 `GET /api/v1/extensions`，用新的 `revision` 重试 |
+
+**已落盘但未激活**：`extension publish` 返回 `activated=false` 并打印原因；商店安装返回 `restart_required=true` 与 `activation_error`。此时安装目录里已经是新包，但内存里还是旧版本。先按原因修复，再执行：
+
+```sh
+cargo run -p guyu-cli -- extension reload
+```
+
+没有可激活的变化时输出「没有需要激活的变化」。等价的 HTTP 请求是 `POST /api/v1/extensions/reload`。仍然失败时重启宿主；启动时会先恢复中断的磁盘发布，再加载扩展。
+
+**崩溃恢复与回滚备份**：发布过程把完整包写到 `<EXTENSIONS_DIR>/.guyu-install-staging/`，先写 `activate-<name>.json` 日志，再把旧目录移到暂存区的 `previous-...`，然后原子替换到位。宿主启动时按日志恢复未完成的发布：新包已经到位的保留新包并清理备份；没到位但有旧版本备份的回滚到旧版本；首次安装没有备份的清理半成品。如果暂存区里残留 `previous-<name>-...` 目录，说明上次发布被打断，可先保留作回滚，确认新版本可用后再手动删除。
+
+**核对磁盘与内存**：
+
+```sh
+curl --fail-with-body -sS http://127.0.0.1:5266/api/v1/extensions \
+  -H "Authorization: Bearer $GUYU_API_KEY"
+```
+
+响应里的 `revision` 是内存中已激活的目录修订号。每个安装目录里的 `.guyu-package.json` 记录 `name`、`version`、`content_hash` 和来源，`.guyu-published` 是构建脚本写下的最近发布标记（内容为 `manifest_sha256` 与 `wasm_sha256`）。三者对不上说明磁盘与内存不一致，执行一次 `extension reload` 让宿主重新扫描。
+
+**开发者监听开关**：`GUYU_DEV_WATCH=1` 只在宿主启动时读取，运行中修改要重启宿主才生效；默认关闭，生产环境不要打开。它只轮询 `dist/extensions/<name>/.guyu-published`，删除标记或目录**不等于卸载**扩展；监听失败只记 `warn`，修复后重新构建一次即可。开发流程见[扩展开发](/docs/extensions/#本地开发热更新)。
 
 ### 转存一直失败
 

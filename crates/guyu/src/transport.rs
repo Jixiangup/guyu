@@ -13,6 +13,7 @@ use guyu_core::ScheduleStatus;
 
 use crate::{
     config::{Config, DEFAULT_API_KEY},
+    devwatch,
     engine::Engine,
     events::{BusOptions, EventBus},
     http::{AppState, router},
@@ -59,6 +60,11 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
         global_webhook.clone(),
         WebhookOptions::default(),
     )?;
+
+    // 开发监听只有在启动期开关打开时才运行；句柄丢弃后任务随 runtime 结束。
+    if config.dev_watch {
+        devwatch::spawn(engine.registry.clone(), config.extensions_dir.clone());
+    }
 
     let listener = TcpListener::bind(config.listen_addr)
         .await

@@ -20,7 +20,9 @@ use guyu_core::{
 
 use crate::config::Config;
 use crate::events::event_of;
-use crate::extension::{DownloadProgressFn, EngineHandle, ExtensionRegistry, LoadedExtension};
+use crate::extension::{
+    DownloadProgressFn, EngineHandle, ExtensionRegistry, ExtensionSnapshot, LoadedExtension,
+};
 use crate::state::{State, TaskError, TaskRecord, TaskStepOutput, now_ms};
 
 /// 提交前就被拒绝的任务：请求本身不合法或当前环境没法安全地执行它。
@@ -165,7 +167,15 @@ impl Engine {
 
     /// 补全任务依赖元数据扩展。没有它就拒绝：不知道缺哪几集时，转存会把整个分享一次存进网盘。
     pub fn check_request(&self, req: &TaskRequest) -> Result<(), RequestRejected> {
-        if is_completion(req) && self.registry.by_kind(ExtensionKind::Metadata).is_empty() {
+        self.check_request_with(&self.registry.snapshot(), req)
+    }
+
+    fn check_request_with(
+        &self,
+        snapshot: &ExtensionSnapshot,
+        req: &TaskRequest,
+    ) -> Result<(), RequestRejected> {
+        if is_completion(req) && snapshot.by_kind(ExtensionKind::Metadata).is_empty() {
             return Err(RequestRejected {
                 code: "episode_required",
                 message: "tv/anime 任务需要指定 episode；不指定就是补全任务，要求安装 metadata 扩展（如 metadata-tmdb）来查出缺哪几集".to_string(),
@@ -176,9 +186,10 @@ impl Engine {
 
     /// 同步启动并执行任务（on-demand / CLI 用）
     pub fn start_task_sync(&self, req: TaskRequest) -> Result<String> {
-        self.check_request(&req)?;
+        let snapshot = self.registry.snapshot();
+        self.check_request_with(&snapshot, &req)?;
         let id = self.state.create_task(&req)?;
-        if let Err(error) = self.run_task(&id) {
+        if let Err(error) = self.run_with_snapshot(&id, &snapshot) {
             if !self.reload(&id)?.schedule.is_terminal() {
                 self.mark_failed(&id, &error.to_string())?;
             }
@@ -248,15 +259,29 @@ impl Engine {
 
     /// 按保存的方案继续执行，直到完成、挂起等待选择或遇到错误。
     ///
+    /// 整轮执行固定在同一份扩展快照上：热重载只影响之后新开始的任务，不会让一轮任务
+    /// 前半段用旧扩展、后半段用新扩展。
+    ///
     /// # Errors
     /// 方案步骤缺失、持久产物不完整或扩展调用失败时，返回带步骤上下文的错误。
     pub fn run_task(&self, id: &str) -> Result<()> {
+        let snapshot = self.registry.snapshot();
+        self.run_with_snapshot(id, &snapshot)
+    }
+
+    fn run_with_snapshot(&self, id: &str, snapshot: &ExtensionSnapshot) -> Result<()> {
         let mut record = self.reload(id)?;
         if record.schedule.is_terminal() || record.schedule == ScheduleStatus::Parked {
             return Ok(());
         }
         if is_completion(&record.req) {
-            return self.run_completion(id, &record.req);
+            if !self.run_completion(id, &record.req, snapshot)? {
+                return Ok(());
+            }
+            record = self.reload(id)?;
+            if record.schedule.is_terminal() || record.schedule == ScheduleStatus::Parked {
+                return Ok(());
+            }
         }
         let profile = record.profile.clone();
         let start = resume_index(&record, &profile)?;
@@ -264,7 +289,7 @@ impl Engine {
             let names = step_names(step);
             let representative = names.first().context("方案步骤没有扩展")?;
             let (progress, end) = step_progress(index, profile.steps.len());
-            if let Some(extension) = self.registry.get(representative) {
+            if let Some(extension) = snapshot.get(representative) {
                 self.state.set_task_step_with_label(
                     id,
                     index,
@@ -274,7 +299,7 @@ impl Engine {
             } else {
                 self.state.set_task_step_at(id, index, representative)?;
             }
-            let group = self.resolve_step(&profile, index, &names)?;
+            let group = self.resolve_step(snapshot, &profile, index, &names)?;
             let declaration = &group
                 .first()
                 .context("方案步骤没有扩展")?
@@ -291,7 +316,15 @@ impl Engine {
             )?;
             let request = attempt_request(&record)?;
             let output = self
-                .run_step(&record, &request, &group, declaration, progress, end)
+                .run_step(
+                    snapshot,
+                    &record,
+                    &request,
+                    &group,
+                    declaration,
+                    progress,
+                    end,
+                )
                 .with_context(|| {
                     format!(
                         "方案「{}」第 {} 步（{}）失败",
@@ -322,16 +355,17 @@ impl Engine {
         )
     }
 
-    fn resolve_step<'a>(
-        &'a self,
+    fn resolve_step(
+        &self,
+        snapshot: &ExtensionSnapshot,
         profile: &Profile,
         index: usize,
         names: &[&str],
-    ) -> Result<Vec<&'a LoadedExtension>> {
+    ) -> Result<Vec<Arc<LoadedExtension>>> {
         let group = names
             .iter()
             .map(|name| {
-                self.registry.get(name).with_context(|| {
+                snapshot.get(name).with_context(|| {
                     format!(
                         "方案「{}」第 {} 步需要扩展 {name}，请安装并加载该扩展",
                         profile.name,
@@ -363,7 +397,7 @@ impl Engine {
             .and_then(|previous| profile.steps.get(previous))
             && let Some(producer) = step_names(previous)
                 .into_iter()
-                .find_map(|name| self.registry.get(name))
+                .find_map(|name| snapshot.get(name))
         {
             let producer = &producer.manifest.declaration;
             if !producer.output.can_feed(declaration.input) {
@@ -390,9 +424,10 @@ impl Engine {
 
     fn run_step(
         &self,
+        snapshot: &ExtensionSnapshot,
         record: &TaskRecord,
         request: &TaskRequest,
-        group: &[&LoadedExtension],
+        group: &[Arc<LoadedExtension>],
         declaration: &ExtensionDeclaration,
         progress: u8,
         end: u8,
@@ -436,7 +471,7 @@ impl Engine {
                 let candidates = step_candidates(record, request)?;
                 let chosen = match record.chosen.clone() {
                     Some(chosen) => chosen,
-                    None => match self.decide(group, request, &candidates)? {
+                    None => match self.decide(snapshot, group, request, &candidates)? {
                         Decision::Pick(chosen) => chosen,
                         Decision::AwaitUser => {
                             // 直链起步也要先把候选落库，确认接口才能核对选项。
@@ -556,7 +591,8 @@ impl Engine {
 
     fn decide(
         &self,
-        group: &[&LoadedExtension],
+        snapshot: &ExtensionSnapshot,
+        group: &[Arc<LoadedExtension>],
         request: &TaskRequest,
         candidates: &[Candidate],
     ) -> Result<Decision> {
@@ -575,7 +611,7 @@ impl Engine {
             .filter(|name| !name.is_empty())
         {
             let name = normalize_decider(strategy);
-            let extension = self.require_decider(&name)?;
+            let extension = self.require_decider(snapshot, &name)?;
             return extension.call_decide(context);
         }
         let decisions = group
@@ -585,9 +621,12 @@ impl Engine {
         Ok(merge_decisions(&decisions))
     }
 
-    fn require_decider(&self, name: &str) -> Result<&LoadedExtension> {
-        let extension = self
-            .registry
+    fn require_decider(
+        &self,
+        snapshot: &ExtensionSnapshot,
+        name: &str,
+    ) -> Result<Arc<LoadedExtension>> {
+        let extension = snapshot
             .get(name)
             .with_context(|| format!("决策扩展 {name} 未安装或未构建"))?;
         let declaration = &extension.manifest.declaration;
@@ -601,7 +640,7 @@ impl Engine {
 
     fn transfer_files(
         &self,
-        group: &[&LoadedExtension],
+        group: &[Arc<LoadedExtension>],
         request: &TaskRequest,
         candidate: &Candidate,
         episodes: &[u32],
@@ -629,7 +668,7 @@ impl Engine {
     fn download_files(
         &self,
         id: &str,
-        group: &[&LoadedExtension],
+        group: &[Arc<LoadedExtension>],
         remote: &[CloudFile],
         episodes: &[u32],
         start: u8,
@@ -768,7 +807,13 @@ impl Engine {
     /// 补全任务：查元数据算出缺哪些集，写进这一个任务，然后走同一条方案。
     ///
     /// 不再为每一集建子任务。一次最多处理 [`Config::complete_limit`] 集，剩下的留在完成消息里。
-    fn run_completion(&self, id: &str, req: &TaskRequest) -> Result<()> {
+    /// 返回 `true` 表示缺集已写好，调用方应继续执行同一份快照里的方案步骤。
+    fn run_completion(
+        &self,
+        id: &str,
+        req: &TaskRequest,
+        snapshot: &ExtensionSnapshot,
+    ) -> Result<bool> {
         self.update(
             id,
             ScheduleStatus::Running,
@@ -779,7 +824,7 @@ impl Engine {
             None,
         )?;
 
-        let info = match self.lookup_series(req) {
+        let info = match self.lookup_series(snapshot, req) {
             Ok(info) => info,
             Err(error) => {
                 let msg = format!("查询剧集元数据失败:{error:#}");
@@ -803,7 +848,7 @@ impl Engine {
                 info.latest_aired
             );
             self.update(id, ScheduleStatus::Done, 100, Some(&msg), None, None, None)?;
-            return Ok(());
+            return Ok(false);
         }
 
         let batch: Vec<u32> = missing
@@ -821,11 +866,11 @@ impl Engine {
         }
         self.update(id, ScheduleStatus::Queued, 10, Some(&msg), None, None, None)?;
         info!("任务 {id} 改为一次补全:{msg}");
-        self.run_task(id)
+        Ok(true)
     }
 
-    fn lookup_series(&self, req: &TaskRequest) -> Result<SeriesInfo> {
-        let metadata = self.registry.require(ExtensionKind::Metadata, None)?;
+    fn lookup_series(&self, snapshot: &ExtensionSnapshot, req: &TaskRequest) -> Result<SeriesInfo> {
+        let metadata = snapshot.require(ExtensionKind::Metadata, None)?;
         let params = req.decision_params.as_deref().unwrap_or("{}");
         metadata.call_lookup(&req.title, req.kind, params)
     }
@@ -965,7 +1010,8 @@ impl Engine {
             .get("fallback")
             .and_then(|f| f.as_str())
             .unwrap_or("decider-auto");
-        let decider = self.require_decider(fallback)?;
+        let snapshot = self.registry.snapshot();
+        let decider = self.require_decider(&snapshot, fallback)?;
         warn!(task_id = %id, extension = fallback, "等待选择超时，调用兜底决策");
         let ctx = DecisionContext {
             task: attempt_request(&rec)?,

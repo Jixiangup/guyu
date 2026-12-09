@@ -1,18 +1,26 @@
 //! WASM 运行时：组件加载、宿主能力（kv/http/log/filesystem）实现、按 kind 调用扩展。
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
+use guyu_api::{
+    ExtensionCatalogSnapshot, ExtensionSummary, InstallResult, PublishExtensionResult,
+    ReloadExtensionsResult,
+};
 use guyu_core::{
-    AuthorizeError, Candidate, CapabilityRequest, CloudFile, ConfigValueType, Decision,
+    ABI, AuthorizeError, Candidate, CapabilityRequest, CloudFile, ConfigValueType, Decision,
     DecisionContext, DownloadedFile, ExtensionDeclaration, ExtensionKind, ExtensionManifest, Grant,
-    HostFact, MediaKind, PublishedFile, SearchQuery, SeriesInfo, authorize,
+    HostFact, MediaKind, Profile, PublishedFile, SearchQuery, SeriesInfo, authorize,
     kernel::{
         CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,
         CAP_HTTP_FETCH, CAP_KV_SELF,
@@ -23,7 +31,8 @@ use guyu_wasm_abi as abi;
 use guyu_wasm_abi::extension::guyu::abi::types as wit;
 
 use crate::config::Config;
-use crate::manifests::load_manifests;
+use crate::installer::InstallerError;
+use crate::manifests::{LoadedManifest, load_manifests};
 use crate::state::State;
 
 /// 每次扩展调用的燃料预算（防死循环）。
@@ -483,9 +492,117 @@ impl_host_traits!(extension, true);
 /// 单次上传请求的总超时（秒）。
 const UPLOAD_TIMEOUT_SECS: u64 = 4 * 60 * 60;
 
-/// 一个已加载的扩展组件
+/// 扩展包的来源，写入安装目录的 `.guyu-package.json`，重启后用来区分商店安装与本地发布。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageSource {
+    /// 官方商店安装。
+    Store,
+    /// 本地显式发布，包括 HTTP 上传与开发监听。
+    Local,
+    /// 旧版本布局，目录里没有发布记录。
+    Legacy,
+}
+
+/// 安装目录中记录包来源与内容摘要的元数据文件名。
+pub const PACKAGE_METADATA_FILE: &str = ".guyu-package.json";
+
+/// 发布到安装目录的包元数据，用于磁盘与内存的版本、来源和内容摘要核对。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageMetadata {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub content_hash: String,
+    pub source: PackageSource,
+    pub published: bool,
+}
+
+/// 一个待激活的完整扩展包：清单原始字节、组件原始字节、可选版本与来源。
+#[derive(Debug, Clone)]
+pub struct CandidatePackage {
+    pub manifest: Vec<u8>,
+    pub wasm: Vec<u8>,
+    pub version: Option<String>,
+    pub source: PackageSource,
+}
+
+impl CandidatePackage {
+    /// 清单字节与组件字节拼接后的 SHA-256（小写十六进制），用于重复发布判定。
+    pub fn content_hash(&self) -> String {
+        content_hash(&self.manifest, &self.wasm)
+    }
+}
+
+/// 内容摘要 = sha256(manifest 原始字节 || wasm 原始字节)。
+pub(crate) fn content_hash(manifest: &[u8], wasm: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(manifest);
+    hasher.update(wasm);
+    hex::encode(hasher.finalize())
+}
+
+/// 激活候选包对目录的影响。`changed == false` 表示内容与当前快照相同，没有递增修订号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivationReport {
+    pub revision: u64,
+    pub changed: bool,
+}
+
+/// 预检、发布或激活失败。`PublishedNotActive` 明确区分「磁盘已换、内存未激活」的中间状态。
+#[derive(Debug)]
+pub enum PublishError {
+    /// 预检失败：磁盘与内存都没有改变，调用方可修正后重试。
+    Rejected { code: &'static str, message: String },
+    /// 包已原子发布到安装目录，但内存快照没有提交；重启或重新加载可再次激活。
+    PublishedNotActive {
+        code: &'static str,
+        message: String,
+        path: PathBuf,
+    },
+    /// 本地存储、配置或状态读取失败。
+    Storage(String),
+}
+
+impl PublishError {
+    /// 稳定的错误码，HTTP 层据此决定状态码。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Rejected { code, .. } | Self::PublishedNotActive { code, .. } => code,
+            Self::Storage(_) => "extension_storage_error",
+        }
+    }
+
+    /// 给人看的错误说明。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Rejected { message, .. }
+            | Self::PublishedNotActive { message, .. }
+            | Self::Storage(message) => message,
+        }
+    }
+
+    fn rejected(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Rejected {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+/// 一个已加载的扩展组件。激活后不可变，快照替换时未变化的实例通过 `Arc` 复用。
 pub struct LoadedExtension {
     pub manifest: ExtensionManifest,
+    pub version: Option<String>,
+    pub content_hash: String,
     component: Component,
     engine: WasmEngine,
     state: Arc<State>,
@@ -504,8 +621,9 @@ fn build_engine() -> Result<WasmEngine> {
 
 pub(crate) fn validate_component(bytes: &[u8]) -> Result<()> {
     let engine = build_engine()?;
+    // `Component::new` 同时接受 wasm 二进制与 WAT 文本，测试夹具用后者。
     let component =
-        Component::from_binary(&engine, bytes).map_err(|error| anyhow!("组件编译失败：{error}"))?;
+        Component::new(&engine, bytes).map_err(|error| anyhow!("组件编译失败：{error}"))?;
     let linker = extension_linker(&engine)?;
     let instance = linker
         .instantiate_pre(&component)
@@ -525,18 +643,49 @@ fn extension_linker(engine: &WasmEngine) -> Result<Linker<HostState>> {
 }
 
 impl LoadedExtension {
+    /// 从安装目录读取并加载一个扩展。`version` 来自目录里的发布记录，旧布局为 `None`。
     fn load(
-        component_path: &std::path::Path,
+        loaded: &LoadedManifest,
+        version: Option<String>,
+        state: Arc<State>,
+        config: Arc<RwLock<Config>>,
+        http: Arc<reqwest::blocking::Client>,
+    ) -> Result<Self> {
+        let wasm = loaded.read_component()?;
+        Self::from_bytes(
+            loaded.manifest.clone(),
+            &loaded.manifest_raw,
+            version,
+            &wasm,
+            state,
+            config,
+            http,
+        )
+        .with_context(|| format!("检查组件 ABI 失败:{}", loaded.component_path.display()))
+    }
+
+    /// 从内存字节构建扩展：编译组件、校验导入导出 ABI，并记录内容摘要。
+    ///
+    /// # Errors
+    /// 组件不是合法的 WASM 组件或导入导出不符合宿主 ABI 时返回错误。
+    pub fn from_bytes(
         manifest: ExtensionManifest,
+        manifest_raw: &[u8],
+        version: Option<String>,
+        wasm: &[u8],
         state: Arc<State>,
         config: Arc<RwLock<Config>>,
         http: Arc<reqwest::blocking::Client>,
     ) -> Result<Self> {
         let engine = build_engine()?;
-        let component = Component::from_file(&engine, component_path)
-            .map_err(|error| anyhow!("加载组件失败 {}:{error}", component_path.display()))?;
+        let declaration_name = manifest.declaration.name.clone();
+        // 与 validate_component 一致：同时接受 wasm 二进制与 WAT 文本。
+        let component =
+            Component::new(&engine, wasm).map_err(|error| anyhow!("组件编译失败：{error}"))?;
         let extension = Self {
             manifest,
+            version,
+            content_hash: content_hash(manifest_raw, wasm),
             component,
             engine,
             state,
@@ -549,7 +698,7 @@ impl LoadedExtension {
             .map_err(|_| anyhow!("读取扩展生效配置失败"))?;
         extension
             .instantiate(&config, Default::default(), None)
-            .with_context(|| format!("检查组件 ABI 失败:{}", component_path.display()))?;
+            .with_context(|| format!("检查扩展 {declaration_name} 组件 ABI 失败"))?;
         drop(config);
         Ok(extension)
     }
@@ -822,14 +971,140 @@ impl LoadedExtension {
     }
 }
 
-/// 扩展注册表：按 kind 与名字索引
-pub struct ExtensionRegistry {
-    extensions: HashMap<String, LoadedExtension>,
+/// 一份不可变的已激活扩展集合。任务的一次运行、请求的一次处理都固定在同一份快照上，
+/// 因此热重载只替换快照，不会让进行中的任务一半用旧扩展、一半用新扩展。
+pub struct ExtensionSnapshot {
+    extensions: BTreeMap<String, Arc<LoadedExtension>>,
     defaults: HashMap<ExtensionKind, String>,
+    revision: u64,
+    catalog: Arc<ExtensionCatalogSnapshot>,
+}
+
+impl ExtensionSnapshot {
+    fn build(
+        extensions: BTreeMap<String, Arc<LoadedExtension>>,
+        defaults: HashMap<ExtensionKind, String>,
+        revision: u64,
+    ) -> Self {
+        let catalog = Arc::new(ExtensionCatalogSnapshot {
+            revision,
+            extensions: extensions
+                .values()
+                .map(|extension| ExtensionSummary {
+                    name: extension.manifest.declaration.name.clone(),
+                    label: extension.manifest.declaration.label.clone(),
+                    page: extension.manifest.declaration.console.page,
+                    version: extension.version.clone(),
+                })
+                .collect(),
+        });
+        Self {
+            extensions,
+            defaults,
+            revision,
+            catalog,
+        }
+    }
+
+    /// 本快照的目录修订号；内容相同的重复发布不会改变它。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 按扩展名取已激活的扩展；拿到的 `Arc` 在快照被替换后仍然可用。
+    pub fn get(&self, name: &str) -> Option<Arc<LoadedExtension>> {
+        self.extensions.get(name).cloned()
+    }
+
+    /// 按 kind 取扩展：显式名字优先，其次默认扩展。
+    ///
+    /// # Errors
+    /// 显式名字不存在，或该 kind 没有默认扩展时返回带扩展名/种类的错误。
+    pub fn require(&self, kind: ExtensionKind, name: Option<&str>) -> Result<Arc<LoadedExtension>> {
+        if let Some(name) = name {
+            return self
+                .extensions
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow!("扩展 {name} 未安装或未构建"));
+        }
+        let Some(default) = self.defaults.get(&kind) else {
+            anyhow::bail!("没有可用的 {} 扩展（扩展目录为空？）", kind.as_str());
+        };
+        self.extensions
+            .get(default)
+            .cloned()
+            .ok_or_else(|| anyhow!("默认 {} 扩展 {default} 未找到", kind.as_str()))
+    }
+
+    /// 该 kind 的所有扩展，按名字排序。
+    pub fn by_kind(&self, kind: ExtensionKind) -> Vec<Arc<LoadedExtension>> {
+        self.extensions
+            .values()
+            .filter(|extension| extension.manifest.kind == kind)
+            .cloned()
+            .collect()
+    }
+
+    /// 已激活扩展的调度声明，用来校验已保存方案的输入输出。
+    pub fn declarations(&self) -> BTreeMap<String, ExtensionDeclaration> {
+        self.extensions
+            .iter()
+            .map(|(name, extension)| (name.clone(), extension.manifest.declaration.clone()))
+            .collect()
+    }
+
+    /// 已激活扩展数量。
+    pub fn count(&self) -> usize {
+        self.extensions.len()
+    }
+
+    /// 诊断用的 `(name, kind)` 摘要，按名字排序。
+    pub fn summaries(&self) -> Vec<(String, String)> {
+        self.extensions
+            .values()
+            .map(|extension| {
+                (
+                    extension.manifest.declaration.name.clone(),
+                    format!(
+                        "kind={}{}",
+                        extension.manifest.kind.as_str(),
+                        if extension.manifest.default {
+                            " (default)"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// 供目录订阅与 HTTP 响应使用的公开快照；同一份内存快照只构建一次。
+    pub fn catalog(&self) -> Arc<ExtensionCatalogSnapshot> {
+        self.catalog.clone()
+    }
+}
+
+/// 扩展注册表：持有不可变快照，发布/激活串行化，目录变化通过 watch 通道广播。
+///
+/// 读取方只拿 `Arc<ExtensionSnapshot>`/`Arc<LoadedExtension>`，不在持锁期间执行 WASM 或 IO。
+pub struct ExtensionRegistry {
+    snapshot: RwLock<Arc<ExtensionSnapshot>>,
+    state: Option<Arc<State>>,
     config: Option<Arc<RwLock<Config>>>,
+    http: Option<Arc<reqwest::blocking::Client>>,
+    catalog: watch::Sender<Arc<ExtensionCatalogSnapshot>>,
+    publish_gate: Mutex<()>,
+    commit_gate: Mutex<()>,
+    last_watch_error: Mutex<Option<String>>,
 }
 
 impl ExtensionRegistry {
+    /// 扫描安装目录并构建初始快照。
+    ///
+    /// # Errors
+    /// 扩展目录无法读取、清单/组件无效、重名或同种类存在多个默认扩展时返回错误。
     pub fn load(config: &Config, state: Arc<State>) -> Result<Self> {
         let http = Arc::new(
             reqwest::blocking::Client::builder()
@@ -838,9 +1113,9 @@ impl ExtensionRegistry {
                 .build()
                 .context("创建 HTTP 客户端失败")?,
         );
-        let manifests = load_manifests(&config.extensions_dir)?;
         let shared_config = Arc::new(RwLock::new(config.clone()));
-        let mut extensions = HashMap::new();
+        let manifests = load_manifests(&config.extensions_dir)?;
+        let mut extensions = BTreeMap::new();
         let mut defaults = HashMap::new();
         for loaded in manifests {
             let name = loaded.manifest.declaration.name.clone();
@@ -848,24 +1123,72 @@ impl ExtensionRegistry {
             if extensions.contains_key(&name) {
                 bail!("重复安装扩展 {name}");
             }
+            let metadata = read_package_metadata(loaded.component_path.parent());
+            let version = metadata.as_ref().and_then(|entry| entry.version.clone());
             let extension = LoadedExtension::load(
-                &loaded.component_path,
-                loaded.manifest,
+                &loaded,
+                version,
                 state.clone(),
                 shared_config.clone(),
                 http.clone(),
             )?;
+            if let Some(metadata) = &metadata
+                && metadata.content_hash != extension.content_hash
+            {
+                tracing::warn!(
+                    extension = %name,
+                    recorded = %metadata.content_hash,
+                    actual = %extension.content_hash,
+                    "扩展目录内容与发布记录不一致，按磁盘文件加载"
+                );
+            }
             if extension.manifest.default && defaults.insert(kind, name.clone()).is_some() {
                 bail!("{kind:?} 存在多个默认扩展");
             }
             tracing::info!(extension = %name, ?kind, "已加载扩展");
-            extensions.insert(name, extension);
+            extensions.insert(name, Arc::new(extension));
         }
+        let snapshot = Arc::new(ExtensionSnapshot::build(extensions, defaults, 1));
+        let catalog = watch::Sender::new(snapshot.catalog());
         Ok(Self {
-            extensions,
-            defaults,
+            snapshot: RwLock::new(snapshot),
+            state: Some(state),
             config: Some(shared_config),
+            http: Some(http),
+            catalog,
+            publish_gate: Mutex::new(()),
+            commit_gate: Mutex::new(()),
+            last_watch_error: Mutex::new(None),
         })
+    }
+
+    /// 不含任何扩展的注册表，用于只验证 HTTP 层的测试与示例；初始修订号为 1。
+    pub fn empty() -> Self {
+        let snapshot = Arc::new(ExtensionSnapshot::build(BTreeMap::new(), HashMap::new(), 1));
+        let catalog = watch::Sender::new(snapshot.catalog());
+        Self {
+            snapshot: RwLock::new(snapshot),
+            state: None,
+            config: None,
+            http: None,
+            catalog,
+            publish_gate: Mutex::new(()),
+            commit_gate: Mutex::new(()),
+            last_watch_error: Mutex::new(None),
+        }
+    }
+
+    /// 当前不可变快照。调用方应按需取一次并贯穿整个任务/请求。
+    pub fn snapshot(&self) -> Arc<ExtensionSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 订阅目录快照；每次激活新快照都会推送一次完整目录。
+    pub fn subscribe(&self) -> watch::Receiver<Arc<ExtensionCatalogSnapshot>> {
+        self.catalog.subscribe()
     }
 
     /// 更新官方扩展兼容配置的来源，保留用户批准记录。
@@ -878,75 +1201,700 @@ impl ExtensionRegistry {
         Ok(())
     }
 
-    /// 返回已加载扩展的调度声明，用来校验已保存方案的输入输出。
-    pub fn declarations(&self) -> BTreeMap<String, ExtensionDeclaration> {
-        self.extensions
-            .iter()
-            .map(|(name, extension)| (name.clone(), extension.manifest.declaration.clone()))
-            .collect()
+    /// 最近一次后台监听/重载失败的原因；成功后由监听器清除。
+    pub fn last_watch_error(&self) -> Option<String> {
+        self.last_watch_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    /// 不含任何扩展的注册表，用于只验证 HTTP 层的测试与示例。
-    pub fn empty() -> Self {
-        Self {
-            extensions: HashMap::new(),
-            defaults: HashMap::new(),
-            config: None,
+    /// 记录后台监听/重载失败，供 `GET /extensions` 排障展示。
+    pub fn note_watch_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        tracing::warn!(%message, "扩展热重载失败");
+        *self
+            .last_watch_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(message);
+    }
+
+    /// 清除后台监听错误（恢复成功后调用）。
+    pub fn clear_watch_error(&self) {
+        *self
+            .last_watch_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    // ---------- 发布与激活 ----------
+
+    /// 只改内存快照：编译并预检候选包后提交，磁盘上的文件已由调用方写好。
+    ///
+    /// # Errors
+    /// 候选包无效、与既有契约/授权/方案/配置冲突，或提交期间目录变化时返回错误；
+    /// 预检失败时内存与磁盘都不会改变。
+    pub fn activate_candidate(
+        &self,
+        package: CandidatePackage,
+    ) -> Result<ActivationReport, PublishError> {
+        let prepared = self.prepare_candidate(&package)?;
+        self.activate_prepared(&prepared)
+    }
+
+    /// 完整本地发布：预检 → 磁盘原子发布（同名替换，坏包不覆盖上一版）→ 内存提交。
+    ///
+    /// # Errors
+    /// 预检失败返回 [`PublishError::Rejected`] 且不落盘；落盘成功后内存提交失败返回
+    /// [`PublishError::PublishedNotActive`]，此时重启或重载可重新激活。
+    pub fn publish_local(
+        &self,
+        package: CandidatePackage,
+    ) -> Result<PublishExtensionResult, PublishError> {
+        // 先按清单取出名字和内容摘要：相同内容重复发布直接返回，不重新编译组件。
+        let manifest = parse_manifest_bytes(&package.manifest)?;
+        let name = manifest.declaration.name;
+        let content_hash = package.content_hash();
+        let current = self.snapshot();
+        if let Some(existing) = current.extensions.get(&name)
+            && existing.content_hash == content_hash
+        {
+            return Ok(no_op_result(existing, current.revision()));
+        }
+
+        let prepared = self.prepare_candidate(&package)?;
+        let _publish = self.lock_publish()?;
+        let current = self.snapshot();
+        if let Some(existing) = current.extensions.get(&prepared.name)
+            && existing.content_hash == prepared.content_hash
+        {
+            // 预检期间别的发布已经提交了同一内容：仍按幂等处理，不递增修订号。
+            return Ok(no_op_result(existing, current.revision()));
+        }
+
+        let config = self.config_snapshot()?;
+        self.check_compatibility(&current, &prepared)?;
+        let path = publish_to_install_dir(&config, &prepared.name, &package, true)
+            .map_err(map_installer_error)?;
+
+        match self.commit(&current, &prepared) {
+            Ok(revision) => Ok(PublishExtensionResult {
+                name: prepared.name,
+                version: prepared.version,
+                content_hash: prepared.content_hash,
+                revision,
+                activated: true,
+                changed: true,
+                error: None,
+            }),
+            Err(error) => Err(PublishError::PublishedNotActive {
+                code: error.code(),
+                message: error.message().to_string(),
+                path,
+            }),
         }
     }
 
-    pub fn count(&self) -> usize {
-        self.extensions.len()
-    }
-
-    pub fn summaries(&self) -> Vec<(String, String)> {
-        let mut out: Vec<_> = self
+    /// 商店安装：目标目录必须不存在（沿用拒绝覆盖规则）→ 磁盘发布 → 内存激活。
+    ///
+    /// 已发布但激活失败时返回 `Ok(InstallResult { restart_required: true, activation_error })`，
+    /// 让调用方明确知道文件已写入、需要重试或重启。
+    ///
+    /// # Errors
+    /// 候选包无效或预检/落盘失败时返回错误；落盘前失败磁盘与内存都不变。
+    pub fn install_store_package(
+        &self,
+        package: CandidatePackage,
+    ) -> Result<InstallResult, PublishError> {
+        let manifest = parse_manifest_bytes(&package.manifest)?;
+        if self
+            .snapshot()
             .extensions
-            .values()
-            .map(|p| {
-                (
-                    p.manifest.declaration.name.clone(),
-                    format!(
-                        "kind={}{}",
-                        p.manifest.kind.as_str(),
-                        if p.manifest.default { " (default)" } else { "" }
-                    ),
-                )
-            })
-            .collect();
-        out.sort();
-        out
+            .contains_key(&manifest.declaration.name)
+        {
+            return Err(PublishError::rejected(
+                "duplicate_extension",
+                format!(
+                    "扩展 {} 已激活，商店安装不覆盖已有版本",
+                    manifest.declaration.name
+                ),
+            ));
+        }
+
+        let prepared = self.prepare_candidate(&package)?;
+        let _publish = self.lock_publish()?;
+        let current = self.snapshot();
+        if current.extensions.contains_key(&prepared.name) {
+            return Err(PublishError::rejected(
+                "duplicate_extension",
+                format!("扩展 {} 已激活，商店安装不覆盖已有版本", prepared.name),
+            ));
+        }
+
+        let config = self.config_snapshot()?;
+        self.check_compatibility(&current, &prepared)?;
+        publish_to_install_dir(&config, &prepared.name, &package, false)
+            .map_err(map_installer_error)?;
+
+        let version = prepared.version.clone().unwrap_or_default();
+        let name = prepared.name.clone();
+        let activation_error = self
+            .commit(&current, &prepared)
+            .err()
+            .map(|error| format!("扩展已写入安装目录但未能激活：{error}"));
+        Ok(InstallResult {
+            name,
+            version,
+            restart_required: activation_error.is_some(),
+            activation_error,
+        })
     }
 
-    pub fn get(&self, name: &str) -> Option<&LoadedExtension> {
-        self.extensions.get(name)
-    }
+    /// 重新扫描安装目录并激活磁盘上的版本；用于崩溃恢复与手动重试。
+    /// 返回每个实际发生变化的扩展；没有变化时 `extensions` 为空、修订号不变。
+    ///
+    /// # Errors
+    /// 无法读取配置或安装目录、或启动时恢复未完成发布失败时返回错误。
+    pub fn reload_from_disk(&self) -> Result<ReloadExtensionsResult, PublishError> {
+        let config = self.config_snapshot()?;
+        if let Err(error) = recover_pending_publications(&config) {
+            let message = format!("恢复未完成的扩展发布失败：{error}");
+            self.note_watch_error(&message);
+            return Err(PublishError::Storage(message));
+        }
 
-    /// 按 kind 取扩展：显式名字优先，其次默认扩展
-    pub fn require(&self, kind: ExtensionKind, name: Option<&str>) -> Result<&LoadedExtension> {
-        if let Some(name) = name {
-            return self
+        let mut results = Vec::new();
+        let mut seen = BTreeSet::new();
+        for path in installed_package_dirs(&config.extensions_dir)? {
+            let package = match read_package_dir(&path) {
+                Ok(package) => package,
+                Err(error) => {
+                    self.note_watch_error(format!("读取扩展目录 {} 失败：{error}", path.display()));
+                    continue;
+                }
+            };
+            let Ok(manifest) = parse_manifest_bytes(&package.manifest) else {
+                self.note_watch_error(format!("扩展目录 {} 的清单无效，已跳过", path.display()));
+                continue;
+            };
+            let name = manifest.declaration.name;
+            if !seen.insert(name.clone()) {
+                self.note_watch_error(format!("安装目录中存在重复的扩展 {name}"));
+                continue;
+            }
+            if self
+                .snapshot()
                 .extensions
-                .get(name)
-                .ok_or_else(|| anyhow!("扩展 {name} 未安装或未构建"));
+                .get(&name)
+                .is_some_and(|existing| existing.content_hash == package.content_hash())
+            {
+                continue;
+            }
+
+            let prepared = match self.prepare_candidate(&package) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.note_watch_error(format!("扩展 {name} 无法激活：{error}"));
+                    results.push(failed_reload_result(
+                        &name,
+                        &package,
+                        &error,
+                        self.snapshot().revision(),
+                    ));
+                    continue;
+                }
+            };
+            match self.activate_prepared(&prepared) {
+                Ok(report) if report.changed => results.push(PublishExtensionResult {
+                    name: prepared.name,
+                    version: prepared.version,
+                    content_hash: prepared.content_hash,
+                    revision: report.revision,
+                    activated: true,
+                    changed: true,
+                    error: None,
+                }),
+                Ok(_) => {}
+                Err(error) => {
+                    self.note_watch_error(format!("扩展 {name} 无法激活：{error}"));
+                    results.push(failed_reload_result(
+                        &name,
+                        &package,
+                        &error,
+                        self.snapshot().revision(),
+                    ));
+                }
+            }
         }
-        let Some(default) = self.defaults.get(&kind) else {
-            anyhow::bail!("没有可用的 {} 扩展（扩展目录为空？）", kind.as_str());
-        };
-        self.extensions
-            .get(default)
-            .ok_or_else(|| anyhow!("默认 {} 扩展 {default} 未找到", kind.as_str()))
+        results.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(ReloadExtensionsResult {
+            revision: self.snapshot().revision(),
+            extensions: results,
+        })
     }
 
-    /// 该 kind 的所有扩展，按名字排序
-    pub fn by_kind(&self, kind: ExtensionKind) -> Vec<&LoadedExtension> {
-        let mut out: Vec<_> = self
+    // ---------- 内部步骤 ----------
+
+    fn prepare_candidate(
+        &self,
+        package: &CandidatePackage,
+    ) -> Result<PreparedCandidate, PublishError> {
+        let manifest = parse_manifest_bytes(&package.manifest)?;
+        let name = manifest.declaration.name.clone();
+        validate_component(&package.wasm).map_err(|error| {
+            PublishError::rejected(
+                "invalid_package",
+                format!("扩展 {name} 的组件无效：{error:#}"),
+            )
+        })?;
+        let loaded = LoadedExtension::from_bytes(
+            manifest,
+            &package.manifest,
+            package.version.clone(),
+            &package.wasm,
+            self.state()?,
+            self.shared_config()?,
+            self.http_client()?,
+        )
+        .map_err(|error| {
+            PublishError::rejected(
+                "invalid_package",
+                format!("扩展 {name} 无法加载：{error:#}"),
+            )
+        })?;
+        Ok(PreparedCandidate {
+            name,
+            version: package.version.clone(),
+            content_hash: package.content_hash(),
+            loaded: Arc::new(loaded),
+        })
+    }
+
+    fn activate_prepared(
+        &self,
+        prepared: &PreparedCandidate,
+    ) -> Result<ActivationReport, PublishError> {
+        let _publish = self.lock_publish()?;
+        let current = self.snapshot();
+        if current
             .extensions
-            .values()
-            .filter(|p| p.manifest.kind == kind)
-            .collect();
-        out.sort_by_key(|p| p.manifest.declaration.name.as_str());
-        out
+            .get(&prepared.name)
+            .is_some_and(|existing| existing.content_hash == prepared.content_hash)
+        {
+            return Ok(ActivationReport {
+                revision: current.revision(),
+                changed: false,
+            });
+        }
+        self.check_compatibility(&current, prepared)?;
+        let revision = self.commit(&current, prepared)?;
+        Ok(ActivationReport {
+            revision,
+            changed: true,
+        })
+    }
+
+    /// 在 `commit_gate` 下复核最新快照、方案与配置后替换快照并广播新目录。
+    fn commit(
+        &self,
+        base: &ExtensionSnapshot,
+        prepared: &PreparedCandidate,
+    ) -> Result<u64, PublishError> {
+        let _commit = self.lock_commit()?;
+        let current = self.snapshot();
+        if current.revision() != base.revision() {
+            return Err(PublishError::rejected(
+                "extension_catalog_changed",
+                "扩展目录在发布过程中已变化，请重试",
+            ));
+        }
+        // 方案与配置可能在预检后、提交前被保存，提交前再核一次。
+        self.check_compatibility(&current, prepared)?;
+
+        let mut extensions = current.extensions.clone();
+        let previous = extensions.insert(prepared.name.clone(), prepared.loaded.clone());
+        let mut defaults = current.defaults.clone();
+        if let Some(previous) = &previous
+            && previous.manifest.default
+        {
+            defaults.remove(&previous.manifest.kind);
+        }
+        if prepared.loaded.manifest.default {
+            defaults.insert(prepared.loaded.manifest.kind, prepared.name.clone());
+        }
+
+        let revision = current.revision().saturating_add(1);
+        let next = Arc::new(ExtensionSnapshot::build(extensions, defaults, revision));
+        {
+            let mut slot = self
+                .snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = next.clone();
+        }
+        self.catalog.send_replace(next.catalog());
+        Ok(revision)
+    }
+
+    /// 兼容性预检：同名契约、默认冲突、已保存配置、既有授权与全部已保存方案。
+    fn check_compatibility(
+        &self,
+        current: &ExtensionSnapshot,
+        prepared: &PreparedCandidate,
+    ) -> Result<(), PublishError> {
+        let candidate = &prepared.loaded.manifest;
+        let name = &prepared.name;
+
+        if let Some(existing) = current.extensions.get(name) {
+            let previous = &existing.manifest;
+            let mut changed = Vec::new();
+            if previous.kind != candidate.kind {
+                changed.push("kind");
+            }
+            if previous.declaration.input != candidate.declaration.input {
+                changed.push("input");
+            }
+            if previous.declaration.output != candidate.declaration.output {
+                changed.push("output");
+            }
+            if previous.declaration.produces != candidate.declaration.produces {
+                changed.push("produces");
+            }
+            if previous.declaration.accepts != candidate.declaration.accepts {
+                changed.push("accepts");
+            }
+            if !changed.is_empty() {
+                return Err(PublishError::rejected(
+                    "extension_contract_changed",
+                    format!(
+                        "扩展 {name} 的 {} 与已激活版本不一致；同名替换只允许改实现，不能改调度契约",
+                        changed.join("、")
+                    ),
+                ));
+            }
+        }
+
+        if candidate.default
+            && let Some(default) = current.defaults.get(&candidate.kind)
+            && default != name
+        {
+            return Err(PublishError::rejected(
+                "default_conflict",
+                format!(
+                    "{} 已经有默认扩展 {default}，不能再把 {name} 设为默认",
+                    candidate.kind.as_str()
+                ),
+            ));
+        }
+
+        let state = self.state()?;
+        let config = self.config_snapshot()?;
+        let saved = state.extension_settings(name).map_err(|error| {
+            PublishError::Storage(format!("读取扩展 {name} 的已保存配置失败：{error:#}"))
+        })?;
+        check_saved_config(&candidate.declaration, &saved)?;
+
+        let grants = state.grants_for(name).map_err(|error| {
+            PublishError::Storage(format!("读取扩展 {name} 的既有授权失败：{error:#}"))
+        })?;
+        if !grants.is_empty() {
+            let values =
+                configured_values(&config, &candidate.declaration, &saved).map_err(|error| {
+                    PublishError::rejected(
+                        "incompatible_config",
+                        format!("扩展 {name} 的已保存配置无法按新声明解析：{error:#}"),
+                    )
+                })?;
+            let capabilities = effective_capabilities(&candidate.declaration, &values);
+            validate_grants(&capabilities, &grants).map_err(|error| {
+                PublishError::rejected(
+                    "incompatible_grant",
+                    format!("扩展 {name} 的既有能力批准不再适用（不能扩大已批准范围）：{error}"),
+                )
+            })?;
+        }
+
+        let current_declarations = current.declarations();
+        let mut declarations = current_declarations.clone();
+        declarations.insert(name.clone(), candidate.declaration.clone());
+        for (profile_name, profile) in self.saved_profiles()? {
+            // 只拦「原本能跑、发布后跑不了」的方案；已因其它扩展缺失而失效的方案不归这次发布负责。
+            if profile.check(&current_declarations).is_err() {
+                continue;
+            }
+            profile.check(&declarations).map_err(|error| {
+                PublishError::rejected(
+                    "incompatible_profile",
+                    format!("方案「{profile_name}」与扩展 {name} 的新版本不兼容：{error}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn saved_profiles(&self) -> Result<Vec<(String, Profile)>, PublishError> {
+        let state = self.state()?;
+        let conn = state.conn();
+        let mut statement = conn
+            .prepare("SELECT name, body FROM profile")
+            .map_err(|error| PublishError::Storage(format!("准备读取已保存方案失败：{error}")))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| PublishError::Storage(format!("查询已保存方案失败：{error}")))?;
+        let mut profiles = Vec::new();
+        for row in rows {
+            let (name, body) = row
+                .map_err(|error| PublishError::Storage(format!("读取已保存方案行失败：{error}")))?;
+            let profile = match Profile::parse(&body) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    // 正文损坏与本次发布无关，交给方案接口报错；这里只记录，不阻塞扩展发布。
+                    tracing::warn!(profile = %name, %error, "已保存方案正文无法解析，跳过预检");
+                    continue;
+                }
+            };
+            profiles.push((name, profile));
+        }
+        Ok(profiles)
+    }
+
+    fn lock_publish(&self) -> Result<MutexGuard<'_, ()>, PublishError> {
+        self.publish_gate
+            .lock()
+            .map_err(|_| PublishError::Storage("扩展发布锁已损坏，请重启宿主".into()))
+    }
+
+    fn lock_commit(&self) -> Result<MutexGuard<'_, ()>, PublishError> {
+        self.commit_gate
+            .lock()
+            .map_err(|_| PublishError::Storage("扩展提交锁已损坏，请重启宿主".into()))
+    }
+
+    fn state(&self) -> Result<Arc<State>, PublishError> {
+        self.state
+            .clone()
+            .ok_or_else(|| PublishError::Storage("扩展注册表没有运行时状态，无法发布扩展".into()))
+    }
+
+    fn shared_config(&self) -> Result<Arc<RwLock<Config>>, PublishError> {
+        self.config
+            .clone()
+            .ok_or_else(|| PublishError::Storage("扩展注册表没有生效配置，无法发布扩展".into()))
+    }
+
+    fn config_snapshot(&self) -> Result<Config, PublishError> {
+        self.shared_config()?
+            .read()
+            .map(|config| config.clone())
+            .map_err(|_| PublishError::Storage("读取扩展生效配置失败".into()))
+    }
+
+    fn http_client(&self) -> Result<Arc<reqwest::blocking::Client>, PublishError> {
+        self.http
+            .clone()
+            .ok_or_else(|| PublishError::Storage("扩展注册表没有 HTTP 客户端，无法加载扩展".into()))
+    }
+}
+
+struct PreparedCandidate {
+    name: String,
+    version: Option<String>,
+    content_hash: String,
+    loaded: Arc<LoadedExtension>,
+}
+
+fn no_op_result(existing: &LoadedExtension, revision: u64) -> PublishExtensionResult {
+    PublishExtensionResult {
+        name: existing.manifest.declaration.name.clone(),
+        version: existing.version.clone(),
+        content_hash: existing.content_hash.clone(),
+        revision,
+        activated: true,
+        changed: false,
+        error: None,
+    }
+}
+
+fn failed_reload_result(
+    name: &str,
+    package: &CandidatePackage,
+    error: &PublishError,
+    revision: u64,
+) -> PublishExtensionResult {
+    PublishExtensionResult {
+        name: name.to_string(),
+        version: package.version.clone(),
+        content_hash: package.content_hash(),
+        revision,
+        activated: false,
+        changed: false,
+        error: Some(format!("{error}")),
+    }
+}
+
+/// 解析候选包的清单字节，并把 ABI 不匹配与其它清单错误区分开。
+fn parse_manifest_bytes(bytes: &[u8]) -> Result<ExtensionManifest, PublishError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        PublishError::rejected("invalid_package", format!("扩展清单不是 UTF-8：{error}"))
+    })?;
+    if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(text)
+        && let Some(abi) = value.get("abi").and_then(serde_yaml::Value::as_str)
+        && abi != ABI
+    {
+        return Err(PublishError::rejected(
+            "incompatible_abi",
+            format!("扩展要求 ABI {abi}，当前宿主支持 {ABI}"),
+        ));
+    }
+    ExtensionManifest::parse(text).map_err(|error| {
+        PublishError::rejected("invalid_package", format!("扩展清单无效：{error:#}"))
+    })
+}
+
+/// 已保存配置按新声明逐项校验：未知键与类型不匹配都列出来，不迁移、不清空。
+fn check_saved_config(
+    declaration: &ExtensionDeclaration,
+    saved: &HashMap<String, String>,
+) -> Result<(), PublishError> {
+    let mut problems = Vec::new();
+    for (key, raw) in saved {
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(field) = declaration.config.iter().find(|field| &field.key == key) else {
+            problems.push(format!("配置项 {key} 在新声明里已不存在"));
+            continue;
+        };
+        let value = match field.value_type {
+            ConfigValueType::Number | ConfigValueType::Bool => {
+                match serde_json::from_str::<serde_json::Value>(raw) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        let expected = if field.value_type == ConfigValueType::Number {
+                            "数字"
+                        } else {
+                            "布尔值"
+                        };
+                        problems.push(format!("配置项 {key} 的值 {raw:?} 不是合法{expected}"));
+                        continue;
+                    }
+                }
+            }
+            _ => serde_json::Value::String(raw.clone()),
+        };
+        if let Err(error) = field.matches(&value) {
+            problems.push(error.to_string());
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(PublishError::rejected(
+        "incompatible_config",
+        format!(
+            "扩展 {} 的已保存配置与新版本不兼容：{}",
+            declaration.name,
+            problems.join("；")
+        ),
+    ))
+}
+
+/// 读取安装目录里由 installer 写下的包元数据；不存在或损坏时当作旧布局，不拒绝加载。
+fn read_package_metadata(dir: Option<&Path>) -> Option<PackageMetadata> {
+    let path = dir?.join(PACKAGE_METADATA_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "读取扩展发布记录失败");
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(metadata) => Some(metadata),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "扩展发布记录无法解析");
+            None
+        }
+    }
+}
+
+/// 安装目录下每个扩展子目录，忽略以 `.` 开头的目录（包括发布暂存区）。
+fn installed_package_dirs(root: &Path) -> Result<Vec<PathBuf>, PublishError> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(PublishError::Storage(format!(
+                "读取扩展安装目录 {} 失败：{error}",
+                root.display()
+            )));
+        }
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            PublishError::Storage(format!("读取扩展安装目录 {} 失败：{error}", root.display()))
+        })?;
+        let file_name = entry.file_name();
+        if file_name.to_str().is_some_and(|name| name.starts_with('.')) {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|error| {
+            PublishError::Storage(format!(
+                "检查扩展目录 {} 失败：{error}",
+                entry.path().display()
+            ))
+        })?;
+        if file_type.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+// ---------- installer 磁盘发布接口的唯一边界 ----------
+// installer 的实现可能随集成调整签名；对不齐时只改这几个包装函数。
+
+fn publish_to_install_dir(
+    config: &Config,
+    name: &str,
+    package: &CandidatePackage,
+    replace: bool,
+) -> std::result::Result<PathBuf, InstallerError> {
+    crate::installer::publish_to_install_dir(config, name, package, replace)
+}
+
+fn read_package_dir(path: &Path) -> std::result::Result<CandidatePackage, InstallerError> {
+    crate::installer::read_package_dir(path)
+}
+
+fn recover_pending_publications(
+    config: &Config,
+) -> std::result::Result<Vec<String>, InstallerError> {
+    crate::installer::recover_pending_publications(config)
+}
+
+fn map_installer_error(error: InstallerError) -> PublishError {
+    match error {
+        InstallerError::AlreadyInstalled(message) => {
+            PublishError::rejected("duplicate_extension", message)
+        }
+        InstallerError::Incompatible(message) => {
+            PublishError::rejected("incompatible_abi", message)
+        }
+        InstallerError::InvalidPackage(message) | InstallerError::InvalidIndex(message) => {
+            PublishError::rejected("invalid_package", message)
+        }
+        InstallerError::InvalidSelection(message) | InstallerError::NotFound(message) => {
+            PublishError::rejected("invalid_package", message)
+        }
+        InstallerError::Source(message) | InstallerError::Storage(message) => {
+            PublishError::Storage(message)
+        }
     }
 }
 

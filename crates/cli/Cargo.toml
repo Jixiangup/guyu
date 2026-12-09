@@ -11,6 +11,7 @@ path = "src/cli.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 guyu-core = { path = "../core" }
 guyu-host = { package = "guyu", path = "../guyu" }

@@ -19,6 +19,18 @@ if ! command -v wasm-tools >/dev/null 2>&1; then
     exit 1
 fi
 
+# 计算文件 SHA-256。macOS 与 Linux 各有一个常用命令。
+hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        echo "缺少 sha256sum 或 shasum，无法写扩展发布标记" >&2
+        exit 1
+    fi
+}
+
 if [ "$#" -gt 0 ]; then
     names="$*"
 else
@@ -43,6 +55,14 @@ for name in $names; do
     cp "$dir/manifest.yaml" "$out/manifest.yaml"
     wasm-tools component new "$binary" -o "$out/$name.wasm"
     wasm-tools validate --features all "$out/$name.wasm"
+
+    # 完整包写完后最后写发布标记：宿主开发监听只认这个标记，不监听正在被覆盖的
+    # manifest.yaml 和 .wasm，避免读到半成品。标记用临时文件原子替换。
+    manifest_sha="$(hash_file "$out/manifest.yaml")"
+    wasm_sha="$(hash_file "$out/$name.wasm")"
+    printf '{"manifest_sha256":"%s","wasm_sha256":"%s"}\n' "$manifest_sha" "$wasm_sha" \
+        > "$out/.guyu-published.tmp"
+    mv "$out/.guyu-published.tmp" "$out/.guyu-published"
 
     echo "   已安装 $out/$name.wasm"
 done

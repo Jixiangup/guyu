@@ -52,8 +52,9 @@ fn read_config(engine: &crate::Engine) -> Result<Config, ApiError> {
         .map_err(|_| ApiError::internal("无法读取扩展安装目录"))
 }
 
+/// 已加载（已激活）或已写入磁盘、等待激活的扩展都算已安装，和接口文档一致。
 fn installed(config: &Config, registry: &ExtensionRegistry, name: &str) -> bool {
-    registry.get(name).is_some() || config.extensions_dir.join(name).exists()
+    registry.snapshot().get(name).is_some() || config.extensions_dir.join(name).exists()
 }
 
 pub(super) async fn list_extensions(
@@ -140,6 +141,8 @@ pub(super) async fn get_extension(
     .await
 }
 
+/// 下载并校验完整包后交给注册表落盘并立即激活；只有内存激活成功时
+/// `restart_required` 才为 `false`，已落盘未激活会带 `activation_error`。
 pub(super) async fn install_extension(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
@@ -149,7 +152,13 @@ pub(super) async fn install_extension(
     let result = app
         .blocking(move |engine| {
             let config = read_config(engine)?;
-            installer::install(&config, &extension_id, &request.version).map_err(store_error)
+            let package =
+                installer::fetch_store_package_official(&config, &extension_id, &request.version)
+                    .map_err(store_error)?;
+            engine
+                .registry
+                .install_store_package(package)
+                .map_err(super::catalog::publish_error)
         })
         .await?;
     let location = format!("/api/v1/store-extensions/{}", result.name);

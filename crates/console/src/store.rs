@@ -1,6 +1,6 @@
 use gpui_kit::{
-    AsyncApp, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task,
-    Window,
+    AsyncApp, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Task, Window,
     component::{Disableable as _, button::Button, h_flex, v_flex},
     div,
 };
@@ -8,6 +8,8 @@ use guyu_api::StoreExtension;
 use guyu_ui::{Feedback, ListRow, MutedText, PageHeader};
 
 use guyu_client::{Client, ClientError};
+
+use crate::extensions::Extensions;
 
 #[derive(Default)]
 enum Catalog {
@@ -19,6 +21,7 @@ enum Catalog {
 
 pub(crate) struct Store {
     client: Client,
+    extensions: Entity<Extensions>,
     catalog: Catalog,
     pending: Option<(String, String)>,
     feedback: Option<(String, bool)>,
@@ -26,9 +29,15 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn new(cx: &mut Context<Self>, client: Client) -> Self {
+    /// `extensions` 用于安装成功后立即刷新扩展页，另一条同步路径是目录 SSE 事件。
+    pub(crate) fn new(
+        cx: &mut Context<Self>,
+        client: Client,
+        extensions: Entity<Extensions>,
+    ) -> Self {
         let mut view = Self {
             client,
+            extensions,
             catalog: Catalog::Loading,
             pending: None,
             feedback: None,
@@ -71,25 +80,41 @@ impl Store {
             let result = client.install_store_extension(&name, &version).await;
             if let Err(error) = view.update(cx, |view, cx| {
                 view.pending = None;
+                if let Ok(installed) = &result {
+                    if let Catalog::Loaded(entries) = &mut view.catalog
+                        && let Some(entry) = entries
+                            .iter_mut()
+                            .find(|entry| entry.name == installed.name)
+                    {
+                        entry.installed = true;
+                    }
+                    // 宿主已在响应前完成激活；立即刷新，另一条同步路径是目录 SSE。
+                    view.extensions.update(cx, |extensions, cx| extensions.refresh(cx));
+                }
                 view.feedback = Some(match result {
-                    Ok(installed) => {
-                        if let Catalog::Loaded(entries) = &mut view.catalog
-                            && let Some(entry) = entries
-                                .iter_mut()
-                                .find(|entry| entry.name == installed.name)
-                        {
-                            entry.installed = true;
-                        }
-                        let message = if installed.restart_required {
+                    Ok(installed) => match installed.activation_error {
+                        Some(reason) => (
+                            format!(
+                                "{} {} 已写入磁盘，但激活失败：{reason}。修复后可重启 Guyu 或重新加载扩展再试。",
+                                installed.name, installed.version
+                            ),
+                            true,
+                        ),
+                        None if installed.restart_required => (
                             format!(
                                 "{} {} 已安装。重启 Guyu 后可在扩展页配置和授权。",
                                 installed.name, installed.version
-                            )
-                        } else {
-                            format!("{} {} 已安装。", installed.name, installed.version)
-                        };
-                        (message, false)
-                    }
+                            ),
+                            false,
+                        ),
+                        None => (
+                            format!(
+                                "{} {} 已安装并已生效，可在扩展页配置和授权。",
+                                installed.name, installed.version
+                            ),
+                            false,
+                        ),
+                    },
                     Err(error) => (error.to_string(), true),
                 });
                 cx.notify();

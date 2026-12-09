@@ -142,7 +142,7 @@ async fn extensions_list_requires_auth_and_paginates_by_name() -> Result<()> {
     let empty_page = get(&support::harness().app, listing).await;
     assert_eq!(
         empty_page.json(),
-        json!({"items": [], "limit": 20, "cursor": null, "next_cursor": null})
+        json!({"items": [], "limit": 20, "cursor": null, "next_cursor": null, "revision": 1})
     );
     for (query, code) in [
         ("limit=0", "invalid_field"),

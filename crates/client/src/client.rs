@@ -1,6 +1,10 @@
 //! Guyu 的异步 HTTP 和 SSE 客户端。应用调用 [`Client`]，响应类型由 [`guyu_api`]
 //! 提供。原生客户端自带网络执行器，浏览器版本使用 Fetch。
 //!
+//! 任务事件流用 [`Client::subscribe_tasks`] 订阅；扩展目录用
+//! [`Client::subscribe_extension_catalog`] 订阅，首次收到完整快照，之后收到变更通知。
+//! 两者断开后都需要调用方重新订阅。
+//!
 //! # Examples
 //!
 //! ```rust
@@ -16,29 +20,41 @@
 
 use std::{collections::BTreeMap, fmt, pin::Pin, time::Duration};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt};
 use reqwest::{Method, RequestBuilder, Response, header};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use url::Host;
 use url::Url;
 
-use guyu_api::{ActionResult, ConfigPatch, CreateTaskRequest, ErrorEnvelope, InstallRequest};
+use guyu_api::{
+    ActionResult, ConfigPatch, CreateTaskRequest, ErrorEnvelope, InstallRequest,
+    PublishExtensionRequest,
+};
 pub use guyu_api::{
-    Candidate, ConfigView, ErrorObject as ApiError, ExtensionConfigStatus, ExtensionDeclaration,
-    ExtensionGrants, Grant, InstallResult, MediaKind, Page, Profile, RunStatus, StoreExtension,
-    TaskEvent, TaskRow,
+    Candidate, ConfigView, ErrorObject as ApiError, ExtensionCatalogChange, ExtensionCatalogPage,
+    ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
+    ExtensionSummary, Grant, InstallResult, MediaKind, Page, Profile, PublishExtensionResult,
+    ReloadExtensionsResult, RunStatus, StoreExtension, TaskEvent, TaskRow,
 };
 
 const TASKS_PATH: &str = "/api/v1/tasks";
 const EVENTS_PATH: &str = "/api/v1/events/stream";
 const EXTENSIONS_PATH: &str = "/api/v1/extensions";
+const EXTENSION_EVENTS_PATH: &str = "/api/v1/extensions/events/stream";
+const PUBLISH_EXTENSION_PATH: &str = "/api/v1/extensions/publish";
+const RELOAD_EXTENSIONS_PATH: &str = "/api/v1/extensions/reload";
 const STORE_EXTENSIONS_PATH: &str = "/api/v1/store-extensions";
 const PROFILE_PATH: &str = "/api/v1/profile";
 const CONFIG_PATH: &str = "/api/v1/config";
+const TASK_EVENT: &str = "task";
+const CATALOG_EVENT: &str = "catalog";
+const CATALOG_REVISION_HEADER: &str = "x-guyu-catalog-revision";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 const STORE_LIST_TIMEOUT: Duration = Duration::from_secs(75);
 const STORE_INSTALL_TIMEOUT: Duration = Duration::from_secs(210);
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,7 +96,7 @@ pub enum ClientError {
     InvalidResponse(String),
     /// SSE 流中有损坏或超限的事件。
     InvalidEvent(String),
-    /// 等待任务事件流握手或心跳超时。
+    /// 等待事件流握手或心跳超时。
     StreamTimeout,
     /// SSE 流结束。重新订阅会收到宿主的新快照。
     StreamClosed,
@@ -119,9 +135,9 @@ impl fmt::Display for ClientError {
                 Ok(())
             }
             Self::InvalidResponse(error) => write!(formatter, "无法读取 Guyu 响应：{error}"),
-            Self::InvalidEvent(error) => write!(formatter, "无法读取 Guyu 任务事件：{error}"),
-            Self::StreamTimeout => formatter.write_str("连接 Guyu 任务事件流超时"),
-            Self::StreamClosed => formatter.write_str("Guyu 任务事件连接已断开"),
+            Self::InvalidEvent(error) => write!(formatter, "无法读取 Guyu 事件流：{error}"),
+            Self::StreamTimeout => formatter.write_str("连接 Guyu 事件流超时"),
+            Self::StreamClosed => formatter.write_str("Guyu 事件流连接已断开"),
         }
     }
 }
@@ -257,7 +273,26 @@ impl Client {
         let request = self
             .request(Method::GET, self.url(EVENTS_PATH))
             .header(header::ACCEPT, "text/event-stream");
-        open_subscription(request).await
+        Ok(TaskSubscription {
+            events: open_subscription(request, TASK_EVENT, "未收到任务事件流").await?,
+        })
+    }
+
+    /// 打开扩展目录的 SSE 订阅。宿主先发送当前完整目录快照，之后发送目录变更。
+    /// 订阅建立后，可以用快照里的 `revision` 调用 [`Client::list_catalog_extensions`]
+    /// 拉取同一修订号下的完整声明列表。
+    ///
+    /// # Errors
+    /// 握手失败、HTTP 状态异常或响应媒体类型不符时返回错误。断开后须重新订阅。
+    pub async fn subscribe_extension_catalog(
+        &self,
+    ) -> Result<ExtensionCatalogSubscription, ClientError> {
+        let request = self
+            .request(Method::GET, self.url(EXTENSION_EVENTS_PATH))
+            .header(header::ACCEPT, "text/event-stream");
+        Ok(ExtensionCatalogSubscription {
+            events: open_subscription(request, CATALOG_EVENT, "未收到扩展目录事件流").await?,
+        })
     }
 
     /// 读取按扩展名升序排列的一页已加载扩展。`cursor` 使用上一页返回的游标。
@@ -271,6 +306,30 @@ impl Client {
     ) -> Result<Page<ExtensionDeclaration>, ClientError> {
         self.list_page(EXTENSIONS_PATH, limit, cursor, REQUEST_TIMEOUT)
             .await
+    }
+
+    /// 读取一页扩展声明以及该页所属的目录修订号。`cursor` 使用上一页返回的游标；
+    /// `revision` 提供时宿主会拒绝不同于该修订号的请求，避免翻页期间混入两份快照。
+    ///
+    /// # Errors
+    /// 页大小或游标不合法、宿主返回 409（目录已变化）、请求失败或响应无法解析时返回错误。
+    /// 409 以 [`ClientError::Http`] 原样返回，调用方应重新订阅或重新拉取目录。
+    pub async fn list_catalog_extensions(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        revision: Option<u64>,
+    ) -> Result<ExtensionCatalogPage<ExtensionDeclaration>, ClientError> {
+        let mut request = self
+            .request(Method::GET, self.url(EXTENSIONS_PATH))
+            .query(&[("limit", limit)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        if let Some(revision) = revision {
+            request = request.query(&[("revision", revision)]);
+        }
+        request_json(request).await
     }
 
     /// 读取一页官方商店扩展，以及各版本与当前宿主的兼容状态。
@@ -332,6 +391,35 @@ impl Client {
         request_json(self.request(Method::GET, url)).await
     }
 
+    /// 读取扩展声明，并返回产生该声明的目录修订号。`revision` 提供时要求宿主返回同一
+    /// 修订号的声明，避免读到更新后的目录。
+    ///
+    /// # Errors
+    /// 扩展 ID 无效、宿主返回 409（目录已变化）、扩展未加载、请求失败、响应无法解析或
+    /// 缺少 `x-guyu-catalog-revision` 响应头时返回错误。
+    pub async fn get_extension_at(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+    ) -> Result<(ExtensionDeclaration, u64), ClientError> {
+        let mut url = self.extension_url(id, &[])?;
+        if let Some(revision) = revision {
+            url.query_pairs_mut()
+                .append_pair("revision", &revision.to_string());
+        }
+        let (declaration, headers) =
+            request_json_with_headers(self.request(Method::GET, url), REQUEST_TIMEOUT).await?;
+        let revision = headers
+            .get(CATALOG_REVISION_HEADER)
+            .ok_or_else(|| ClientError::InvalidResponse("扩展响应缺少目录修订号".to_owned()))?
+            .to_str()
+            .map_err(|_| ClientError::InvalidResponse("目录修订号不是可见 ASCII".to_owned()))?
+            .trim()
+            .parse()
+            .map_err(|_| ClientError::InvalidResponse("目录修订号不是整数".to_owned()))?;
+        Ok((declaration, revision))
+    }
+
     /// 读取扩展的非秘密生效值与秘密字段的设置状态。
     ///
     /// # Errors
@@ -357,6 +445,26 @@ impl Client {
         request_json(self.request(Method::PATCH, url).json(values)).await
     }
 
+    /// 在指定目录修订号下局部更新扩展配置。宿主发现当前修订号已经变化时拒绝写入，
+    /// 调用方应重新读取目录后再提交。
+    ///
+    /// # Errors
+    /// 扩展未加载、字段校验未通过、目录已变化（409）或请求失败时返回错误。
+    /// 409 以 [`ClientError::Http`] 原样返回。
+    pub async fn patch_extension_config_at(
+        &self,
+        id: &str,
+        values: &Map<String, Value>,
+        revision: u64,
+    ) -> Result<ExtensionConfigStatus, ClientError> {
+        let url = self.extension_url(id, &["config"])?;
+        let request = self
+            .request(Method::PATCH, url)
+            .header(CATALOG_REVISION_HEADER, revision)
+            .json(values);
+        request_json(request).await
+    }
+
     /// 读取扩展已保存的能力批准。
     ///
     /// # Errors
@@ -379,6 +487,25 @@ impl Client {
         request_json(self.request(Method::PUT, url).json(grants)).await
     }
 
+    /// 在指定目录修订号下整体替换扩展的能力批准。未包含的项目将撤销。
+    ///
+    /// # Errors
+    /// 扩展未加载、批准超出当前可申请的范围、目录已变化（409）或请求失败时返回错误。
+    /// 409 以 [`ClientError::Http`] 原样返回。
+    pub async fn put_extension_grants_at(
+        &self,
+        id: &str,
+        grants: &ExtensionGrants,
+        revision: u64,
+    ) -> Result<ExtensionGrants, ClientError> {
+        let url = self.extension_url(id, &["grants"])?;
+        let request = self
+            .request(Method::PUT, url)
+            .header(CATALOG_REVISION_HEADER, revision)
+            .json(grants);
+        request_json(request).await
+    }
+
     /// 执行扩展声明的动作，返回扩展提供的结果文本。
     ///
     /// # Errors
@@ -394,6 +521,64 @@ impl Client {
         let url = self.extension_url(id, &["actions", action_id])?;
         let response: ActionResult = request_json(self.request(Method::POST, url)).await?;
         Ok(response.result)
+    }
+
+    /// 在指定目录修订号下执行扩展动作。宿主会固定使用该修订号的扩展快照。
+    ///
+    /// # Errors
+    /// 动作 ID 无效、扩展或动作不存在、目录已变化（409）、动作执行失败或请求失败时
+    /// 返回错误。409 以 [`ClientError::Http`] 原样返回。
+    pub async fn run_extension_action_at(
+        &self,
+        id: &str,
+        action_id: &str,
+        revision: u64,
+    ) -> Result<String, ClientError> {
+        if !valid_segment(action_id) {
+            return Err(ClientError::InvalidActionId);
+        }
+        let url = self.extension_url(id, &["actions", action_id])?;
+        let request = self
+            .request(Method::POST, url)
+            .header(CATALOG_REVISION_HEADER, revision);
+        let response: ActionResult = request_json(request).await?;
+        Ok(response.result)
+    }
+
+    /// 把本机构建好的完整扩展包提交给宿主，由宿主预检并原子发布，返回发布结果。
+    /// 清单是 `manifest.yaml` 的完整文本，组件字节在请求里进行标准 base64 编码。
+    ///
+    /// # Errors
+    /// 预检拒绝（422 或 409）、宿主不可用或请求失败时返回错误。已落盘但未激活时仍返回
+    /// [`PublishExtensionResult`]，其中 `activated` 为 `false` 且带 `error`。
+    pub async fn publish_extension(
+        &self,
+        manifest: &str,
+        wasm: &[u8],
+        version: Option<&str>,
+    ) -> Result<PublishExtensionResult, ClientError> {
+        let request = self
+            .request(Method::POST, self.url(PUBLISH_EXTENSION_PATH))
+            .json(&PublishExtensionRequest {
+                manifest: manifest.to_owned(),
+                wasm: STANDARD.encode(wasm),
+                version: version.map(str::to_owned),
+            });
+        request_json_with_timeout(request, PUBLISH_TIMEOUT).await
+    }
+
+    /// 让宿主重新扫描安装目录并激活磁盘上的扩展，返回本次发生变化的扩展。
+    /// 没有变化时结果里的 `extensions` 为空且 `revision` 不变。
+    ///
+    /// # Errors
+    /// 宿主重载失败或请求失败时返回错误。
+    pub async fn reload_extensions(&self) -> Result<ReloadExtensionsResult, ClientError> {
+        // 重新激活可能要编译多个 WASM 组件，用和发布相同的超时，避免正常重载被 20 秒截断。
+        request_json_with_timeout(
+            self.request(Method::POST, self.url(RELOAD_EXTENSIONS_PATH)),
+            PUBLISH_TIMEOUT,
+        )
+        .await
     }
 
     /// 读取宿主当前默认方案。
@@ -585,7 +770,21 @@ async fn request_json_with_timeout<T: DeserializeOwned + Send + 'static>(
     request: RequestBuilder,
     timeout: Duration,
 ) -> Result<T, ClientError> {
-    let work = async move { read_json(send(request.timeout(timeout)).await?).await };
+    request_json_with_headers(request, timeout)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn request_json_with_headers<T: DeserializeOwned + Send + 'static>(
+    request: RequestBuilder,
+    timeout: Duration,
+) -> Result<(T, header::HeaderMap), ClientError> {
+    let work = async move {
+        let response = send(request.timeout(timeout)).await?;
+        let headers = response.headers().clone();
+        let value = read_json(response).await?;
+        Ok((value, headers))
+    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut worker = Worker(runtime()?.spawn(work));
@@ -596,11 +795,15 @@ async fn request_json_with_timeout<T: DeserializeOwned + Send + 'static>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type EventStream = Pin<Box<dyn Stream<Item = Result<TaskEvent, ClientError>> + Send>>;
+type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 #[cfg(target_arch = "wasm32")]
-type EventStream = Pin<Box<dyn Stream<Item = Result<TaskEvent, ClientError>>>>;
+type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>>>>;
 
-async fn parse_events(request: RequestBuilder) -> Result<EventStream, ClientError> {
+async fn parse_events<T: DeserializeOwned + Send + 'static>(
+    request: RequestBuilder,
+    event_name: &'static str,
+    missing_stream: &'static str,
+) -> Result<EventStream<T>, ClientError> {
     let response = send(request).await?;
     let content_type = response
         .headers()
@@ -608,7 +811,7 @@ async fn parse_events(request: RequestBuilder) -> Result<EventStream, ClientErro
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next());
     if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream")) {
-        return Err(ClientError::InvalidResponse("未收到任务事件流".to_owned()));
+        return Err(ClientError::InvalidResponse(missing_stream.to_owned()));
     }
 
     let stream = response
@@ -624,9 +827,9 @@ async fn parse_events(request: RequestBuilder) -> Result<EventStream, ClientErro
         Ok(chunk)
     });
     Ok(Box::pin(stream.eventsource().filter_map(
-        |item| async move {
+        move |item| async move {
             match item {
-                Ok(event) if event.event == "task" => Some(
+                Ok(event) if event.event == event_name => Some(
                     serde_json::from_str(&event.data)
                         .map_err(|error| ClientError::InvalidEvent(error.to_string())),
                 ),
@@ -685,25 +888,29 @@ impl EventBudget {
     }
 }
 
-/// 一条任务事件订阅。丢弃后关闭流。在桌面端同时取消对应的工作任务。
-#[must_use = "丢弃订阅会关闭任务事件流"]
-pub struct TaskSubscription {
+/// 扩展目录订阅下发的事件。首次事件是完整快照，之后是变更通知。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CatalogEvent {
+    /// 建立订阅时下发的完整目录快照。
+    Snapshot(ExtensionCatalogSnapshot),
+    /// 之后发生的一次目录变更，只包含变化的扩展名和新修订号。
+    Changed(ExtensionCatalogChange),
+}
+
+struct EventSubscription<T> {
     #[cfg(not(target_arch = "wasm32"))]
-    events: tokio::sync::mpsc::Receiver<Result<TaskEvent, ClientError>>,
+    events: tokio::sync::mpsc::Receiver<Result<T, ClientError>>,
     #[cfg(not(target_arch = "wasm32"))]
     _worker: Worker<()>,
     #[cfg(target_arch = "wasm32")]
-    events: Option<EventStream>,
+    events: Option<EventStream<T>>,
     #[cfg(not(target_arch = "wasm32"))]
     closed: bool,
 }
 
-impl TaskSubscription {
-    /// 等待下一条任务事件。忽略心跳和其他事件类型。
-    ///
-    /// # Errors
-    /// 读取失败或流结束时返回错误，调用方可以重新订阅获取新快照。
-    pub async fn next(&mut self) -> Result<TaskEvent, ClientError> {
+impl<T: DeserializeOwned + Send + 'static> EventSubscription<T> {
+    async fn next(&mut self) -> Result<T, ClientError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.closed {
@@ -733,19 +940,30 @@ impl TaskSubscription {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn open_subscription(request: RequestBuilder) -> Result<TaskSubscription, ClientError> {
-    Ok(TaskSubscription {
-        events: Some(parse_events(request).await?),
+async fn open_subscription<T: DeserializeOwned + Send + 'static>(
+    request: RequestBuilder,
+    event_name: &'static str,
+    missing_stream: &'static str,
+) -> Result<EventSubscription<T>, ClientError> {
+    Ok(EventSubscription {
+        events: Some(parse_events(request, event_name, missing_stream).await?),
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn open_subscription(request: RequestBuilder) -> Result<TaskSubscription, ClientError> {
+async fn open_subscription<T: DeserializeOwned + Send + 'static>(
+    request: RequestBuilder,
+    event_name: &'static str,
+    missing_stream: &'static str,
+) -> Result<EventSubscription<T>, ClientError> {
     let runtime = runtime()?;
     let mut handshake = Worker(runtime.spawn(async move {
-        tokio::time::timeout(REQUEST_TIMEOUT, parse_events(request))
-            .await
-            .map_err(|_| ClientError::StreamTimeout)?
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            parse_events(request, event_name, missing_stream),
+        )
+        .await
+        .map_err(|_| ClientError::StreamTimeout)?
     }));
     let mut stream = (&mut handshake.0).await.map_err(worker_error)??;
 
@@ -758,11 +976,43 @@ async fn open_subscription(request: RequestBuilder) -> Result<TaskSubscription, 
             }
         }
     }));
-    Ok(TaskSubscription {
+    Ok(EventSubscription {
         events,
         _worker: worker,
         closed: false,
     })
+}
+
+/// 一条任务事件订阅。丢弃后关闭流。在桌面端同时取消对应的工作任务。
+#[must_use = "丢弃订阅会关闭任务事件流"]
+pub struct TaskSubscription {
+    events: EventSubscription<TaskEvent>,
+}
+
+impl TaskSubscription {
+    /// 等待下一条任务事件。忽略心跳和其他事件类型。
+    ///
+    /// # Errors
+    /// 读取失败或流结束时返回错误，调用方可以重新订阅获取新快照。
+    pub async fn next(&mut self) -> Result<TaskEvent, ClientError> {
+        self.events.next().await
+    }
+}
+
+/// 一条扩展目录订阅。丢弃后关闭流。在桌面端同时取消对应的工作任务。
+#[must_use = "丢弃订阅会关闭扩展目录事件流"]
+pub struct ExtensionCatalogSubscription {
+    events: EventSubscription<CatalogEvent>,
+}
+
+impl ExtensionCatalogSubscription {
+    /// 等待下一条目录事件。忽略心跳和其他事件类型。
+    ///
+    /// # Errors
+    /// 读取失败或流结束时返回错误，调用方可以重新订阅以获取新的完整快照。
+    pub async fn next(&mut self) -> Result<CatalogEvent, ClientError> {
+        self.events.next().await
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

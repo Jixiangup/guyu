@@ -1,5 +1,6 @@
 //! 官方扩展目录及仅新增的安装服务。控制台或 CLI 可查询固定目录，并请求安装其中的版本。
-//! 宿主目录扫描在重启时发现安装结果。安装只验证组件及其 ABI，不执行组件或授予能力。
+//! 发布管线把完整包写入安装目录：先落暂存区，再按激活日志原子换位，崩溃后由
+//! `recover_pending_publications` 收尾。安装只验证组件及其 ABI，不执行组件或授予能力。
 //!
 //! # Examples
 //!
@@ -15,18 +16,24 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
 
 use guyu_core::{ABI, ExtensionManifest};
 use reqwest::{blocking::Client, redirect::Policy};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::{Config, extension::validate_component, load_manifests};
+use crate::{
+    Config,
+    extension::{
+        CandidatePackage, PACKAGE_METADATA_FILE, PackageMetadata, PackageSource, validate_component,
+    },
+    load_manifests,
+};
 
 const RELEASE_BASE: &str = "https://github.com/Jixiangup/guyu/releases/download";
 const INDEX_URL: &str =
@@ -34,10 +41,13 @@ const INDEX_URL: &str =
 const RELEASE_CDN: &str = "release-assets.githubusercontent.com";
 const REPOSITORY_ID: &str = "1484609036";
 const INDEX_LIMIT: u64 = 256 * 1024;
-const MANIFEST_LIMIT: u64 = 64 * 1024;
-const WASM_LIMIT: u64 = 32 * 1024 * 1024;
+pub(crate) const MANIFEST_LIMIT: u64 = 64 * 1024;
+pub(crate) const WASM_LIMIT: u64 = 32 * 1024 * 1024;
 const STAGING_NAME: &str = ".guyu-install-staging";
 const MANIFEST_NAME: &str = "manifest.yaml";
+const JOURNAL_PREFIX: &str = "activate-";
+const STAGED_PREFIX: &str = "package-";
+const PREVIOUS_PREFIX: &str = "previous-";
 static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 
 type Result<T> = std::result::Result<T, InstallerError>;
@@ -90,6 +100,17 @@ struct StoreIndex {
     extensions: Vec<StoreExtension>,
 }
 
+/// 与包目录同级的激活日志。写到它意味着换位可能已经开始，崩溃恢复据此收尾。
+#[derive(Debug, Serialize, Deserialize)]
+struct ActivationJournal {
+    name: String,
+    /// 暂存区里待换位的完整包目录名。
+    staged: String,
+    /// 已被移走的旧版本目录名；首次安装为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<String>,
+}
+
 /// 读取 GitHub Release 中的官方扩展目录，并用当前宿主 ABI 标记版本兼容性。
 /// 此调用阻塞。它仅访问公开目录，不创建本地文件。
 ///
@@ -120,8 +141,28 @@ pub fn install_with_fetch(
     config: &Config,
     name: &str,
     version: &str,
-    mut fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
+    fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
 ) -> Result<InstallResult> {
+    let package = fetch_store_package(config, name, version, fetch)?;
+    publish_to_install_dir(config, name, &package, false)?;
+    Ok(InstallResult {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        restart_required: true,
+        activation_error: None,
+    })
+}
+
+/// 商店安装的下载与校验阶段：只返回完整包，不写安装目录。
+///
+/// # Errors
+/// 名称或版本无效、目录未列出、ABI 不兼容、下载失败或产物校验失败时返回对应错误。
+pub(crate) fn fetch_store_package(
+    _config: &Config,
+    name: &str,
+    version: &str,
+    mut fetch: impl FnMut(&str, u64) -> Result<Vec<u8>>,
+) -> Result<CandidatePackage> {
     if !valid_name(name) || !valid_version(version) {
         return Err(InstallerError::InvalidSelection(format!(
             "无效的扩展名或版本：{name:?} {version:?}，请使用目录中的名称和 X.Y.Z 版本"
@@ -147,9 +188,6 @@ pub fn install_with_fetch(
         )));
     }
 
-    let root = &config.extensions_dir;
-    let destination = root.join(name);
-    require_missing(&destination)?;
     let manifest_url = format!("{RELEASE_BASE}/v{version}/{name}.manifest.yaml");
     let wasm_url = format!("{RELEASE_BASE}/v{version}/{name}.wasm");
     let manifest_bytes = fetch(&manifest_url, release.manifest.size)?;
@@ -157,19 +195,422 @@ pub fn install_with_fetch(
     let wasm_bytes = fetch(&wasm_url, release.wasm.size)?;
     check_artifact(&wasm_bytes, &release.wasm, "WASM 组件")?;
 
-    stage_and_publish(
-        root,
-        &destination,
-        name,
-        release,
-        &manifest_bytes,
-        &wasm_bytes,
-    )?;
-    Ok(InstallResult {
-        name: name.to_owned(),
-        version: version.to_owned(),
-        restart_required: true,
+    check_manifest(&manifest_bytes, release, name)?;
+    validate_component(&wasm_bytes).map_err(|error| {
+        InstallerError::InvalidPackage(format!("扩展 {name} 的组件或 ABI 无效：{error:#}"))
+    })?;
+
+    Ok(CandidatePackage {
+        manifest: manifest_bytes,
+        wasm: wasm_bytes,
+        version: Some(version.to_owned()),
+        source: PackageSource::Store,
     })
+}
+
+/// 商店安装的官方来源下载器：生产路径用官方 HTTPS 客户端调用
+/// [`fetch_store_package`]，HTTP 层不再直接走 [`install`]。
+pub(crate) fn fetch_store_package_official(
+    config: &Config,
+    name: &str,
+    version: &str,
+) -> Result<CandidatePackage> {
+    let client = official_client()?;
+    fetch_store_package(config, name, version, |url, limit| {
+        fetch(&client, url, limit)
+    })
+}
+
+/// 把完整包原子写入安装目录。暂存与换位过程写激活日志，进程崩溃后由
+/// [`recover_pending_publications`] 收尾；校验失败的包不会动到已有目录。
+///
+/// `replace == false` 时目标已存在返回 [`InstallerError::AlreadyInstalled`]；
+/// `replace == true` 允许同名替换，旧目录先移到暂存区，新目录 rename 到位后才删除备份。
+///
+/// # Errors
+/// 包本身无效、路径冲突或文件操作失败时返回错误；成功时返回最终目录。
+pub(crate) fn publish_to_install_dir(
+    config: &Config,
+    name: &str,
+    package: &CandidatePackage,
+    replace: bool,
+) -> Result<PathBuf> {
+    if !valid_name(name) {
+        return Err(InstallerError::InvalidSelection(format!(
+            "无效的扩展名：{name:?}"
+        )));
+    }
+    let manifest = package_manifest(name, package)?;
+    let root = &config.extensions_dir;
+    let destination = root.join(name);
+    let staging_root = staging_root(root)?;
+
+    // 进程内串行检查启动时的约束，文件系统的独占重命名仍负责拒绝覆盖。
+    let _lock = PUBLISH_LOCK
+        .lock()
+        .map_err(|_| InstallerError::Storage("无法锁定扩展发布操作".into()))?;
+
+    let destination_exists = match fs::symlink_metadata(&destination) {
+        Ok(_) if !replace => {
+            // 卸载前的安装只允许新增：任何已存在的路径（包括符号链接）都拒绝覆盖。
+            return Err(InstallerError::AlreadyInstalled(format!(
+                "扩展安装路径已存在：{}",
+                destination.display()
+            )));
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(InstallerError::Storage(format!(
+                "扩展安装路径不能是符号链接：{}",
+                destination.display()
+            )));
+        }
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => {
+            return Err(InstallerError::Storage(format!(
+                "扩展安装路径不是目录：{}",
+                destination.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(storage_error("检查扩展安装路径失败", &destination, error)),
+    };
+    if !destination_exists {
+        check_conflicts(root, &manifest, None)?;
+    }
+
+    let staged_name = format!("{STAGED_PREFIX}{:016x}", fastrand::u64(..));
+    let staged = staging_root.join(&staged_name);
+    fs::create_dir(&staged).map_err(|error| storage_error("创建扩展暂存包失败", &staged, error))?;
+    let prepared = (|| {
+        let manifest_path = staged.join(MANIFEST_NAME);
+        let wasm_path = staged.join(format!("{name}.wasm"));
+        write_artifact(&manifest_path, &package.manifest)?;
+        write_artifact(&wasm_path, &package.wasm)?;
+
+        let marker = PackageMetadata {
+            name: name.to_owned(),
+            version: package.version.clone(),
+            content_hash: package.content_hash(),
+            source: package.source,
+            published: true,
+        };
+        let marker_bytes = serde_json::to_vec(&marker)
+            .map_err(|error| InstallerError::Storage(format!("扩展包元数据序列化失败：{error}")))?;
+        write_artifact(&staged.join(PACKAGE_METADATA_FILE), &marker_bytes)?;
+        sync_directory(&staged)
+            .map_err(|error| storage_error("同步暂存包目录失败", &staged, error))?;
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        cleanup_staged(&staged);
+        return Err(error);
+    }
+
+    let previous_name =
+        destination_exists.then(|| format!("{PREVIOUS_PREFIX}{:016x}", fastrand::u64(..)));
+    let journal = ActivationJournal {
+        name: name.to_owned(),
+        staged: staged_name.clone(),
+        previous: previous_name.clone(),
+    };
+    let journal_path = staging_root.join(format!("{JOURNAL_PREFIX}{name}.json"));
+    if let Err(error) = write_journal(&staging_root, &journal_path, &journal) {
+        cleanup_staged(&staged);
+        return Err(error);
+    }
+
+    let previous = previous_name
+        .as_ref()
+        .map(|previous_name| staging_root.join(previous_name));
+    if let Some(previous) = &previous
+        && let Err(error) = fs::rename(&destination, previous)
+    {
+        cleanup_staged(&staged);
+        if let Err(cleanup_error) = remove_journal(&journal_path) {
+            tracing::warn!(extension = %name, "清理扩展激活日志失败：{cleanup_error}");
+        }
+        return Err(storage_error("移走旧扩展目录失败", &destination, error));
+    }
+
+    if let Err(error) = fs::rename(&staged, &destination) {
+        // 新目录没能到位：尽量把旧版本放回去，日志保留给下次启动兜底。
+        if let Some(previous) = &previous {
+            if let Err(rollback_error) = fs::rename(previous, &destination) {
+                tracing::warn!(
+                    extension = %name,
+                    "扩展发布失败且旧目录回滚失败：{rollback_error}"
+                );
+            } else if let Err(error) = remove_journal(&journal_path) {
+                tracing::warn!(extension = %name, "扩展回滚后清理激活日志失败：{error}");
+            }
+        } else if let Err(error) = remove_journal(&journal_path) {
+            tracing::warn!(extension = %name, "扩展发布失败后清理激活日志失败：{error}");
+        }
+        return Err(storage_error("原子发布扩展失败", &destination, error));
+    }
+
+    if let Err(error) = sync_directory(root) {
+        // 目录已换位但持久化到磁盘失败：保留日志，下次启动按日志提交。
+        return Err(InstallerError::Storage(format!(
+            "扩展已发布到 {} 但无法同步安装目录，请重启宿主触发恢复或核查安装结果：{error}",
+            destination.display()
+        )));
+    }
+
+    if let Some(previous) = &previous {
+        remove_path(previous)?;
+    }
+    if let Err(error) = remove_journal(&journal_path) {
+        tracing::warn!(extension = %name, "扩展已发布但清理激活日志失败：{error}");
+    }
+    sync_directory(&staging_root)
+        .map_err(|error| storage_error("同步扩展暂存目录失败", &staging_root, error))?;
+
+    Ok(destination)
+}
+
+/// 启动时按激活日志恢复未完成的发布：目标目录完整就提交，否则回滚旧目录。
+/// 返回本次真正收尾过的扩展名，便于启动日志说明恢复结果。
+///
+/// # Errors
+/// 暂存区不是目录或文件操作失败时返回错误；单条日志内容损坏时只告警并跳过。
+pub(crate) fn recover_pending_publications(config: &Config) -> Result<Vec<String>> {
+    let root = &config.extensions_dir;
+    let staging_root = root.join(STAGING_NAME);
+    let metadata = match fs::symlink_metadata(&staging_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(storage_error("检查扩展暂存目录失败", &staging_root, error)),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(InstallerError::Storage(format!(
+            "扩展暂存路径不是目录：{}",
+            staging_root.display()
+        )));
+    }
+
+    let mut journals = Vec::new();
+    for entry in fs::read_dir(&staging_root)
+        .map_err(|error| storage_error("读取扩展暂存目录失败", &staging_root, error))?
+    {
+        let entry =
+            entry.map_err(|error| storage_error("读取扩展暂存目录项失败", &staging_root, error))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(JOURNAL_PREFIX) || !name.ends_with(".json") {
+            continue;
+        }
+        journals.push(entry.path());
+    }
+    journals.sort();
+
+    let mut recovered = Vec::new();
+    for journal_path in journals {
+        let journal = match read_journal(&journal_path) {
+            Ok(journal) => journal,
+            Err(error) => {
+                tracing::warn!(
+                    journal = %journal_path.display(),
+                    "忽略无法解析的扩展激活日志：{error}"
+                );
+                continue;
+            }
+        };
+        if !valid_name(&journal.name) {
+            tracing::warn!(
+                journal = %journal_path.display(),
+                "忽略扩展名非法的激活日志"
+            );
+            continue;
+        }
+        if recover_one(&staging_root, &journal)? {
+            recovered.push(journal.name.clone());
+        }
+    }
+    if !recovered.is_empty() {
+        sync_directory(root).map_err(|error| storage_error("同步扩展安装目录失败", root, error))?;
+        sync_directory(&staging_root)
+            .map_err(|error| storage_error("同步扩展暂存目录失败", &staging_root, error))?;
+    }
+    Ok(recovered)
+}
+
+/// 读取一个完整的扩展包目录：`manifest.yaml` + 恰好一个 `.wasm`，忽略隐藏条目。
+/// `reload_from_disk` 与恢复流程共用；源类型与版本来自 `.guyu-package.json`。
+///
+/// # Errors
+/// 目录不可读、清单无法解析、缺少或存在多个 WASM 文件时返回错误。
+pub(crate) fn read_package_dir(path: &Path) -> Result<CandidatePackage> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| storage_error("检查扩展包目录失败", path, error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展包路径不是普通目录：{}",
+            path.display()
+        )));
+    }
+
+    let manifest_path = path.join(MANIFEST_NAME);
+    let manifest = read_limited(&manifest_path, MANIFEST_LIMIT)?;
+    let text = std::str::from_utf8(&manifest).map_err(|error| {
+        InstallerError::InvalidPackage(format!(
+            "扩展包 {} 的清单不是 UTF-8：{error}",
+            path.display()
+        ))
+    })?;
+    ExtensionManifest::parse(text)
+        .map_err(|error| InstallerError::InvalidPackage(format!("扩展包清单无效：{error}")))?;
+
+    let mut components = Vec::new();
+    for entry in
+        fs::read_dir(path).map_err(|error| storage_error("读取扩展包目录失败", path, error))?
+    {
+        let entry = entry.map_err(|error| storage_error("读取扩展包目录项失败", path, error))?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let file_path = entry.path();
+        if file_path
+            .extension()
+            .is_some_and(|extension| extension == "wasm")
+        {
+            components.push(file_path);
+        }
+    }
+    if components.len() != 1 {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展包 {} 必须恰好包含一个 .wasm 文件，实际找到 {} 个",
+            path.display(),
+            components.len()
+        )));
+    }
+    let wasm = read_limited(&components[0], WASM_LIMIT)?;
+
+    let marker_path = path.join(PACKAGE_METADATA_FILE);
+    let marker = match fs::symlink_metadata(&marker_path) {
+        Ok(_) => {
+            let bytes = read_limited(&marker_path, MANIFEST_LIMIT)?;
+            let marker: PackageMetadata = serde_json::from_slice(&bytes).map_err(|error| {
+                InstallerError::InvalidPackage(format!(
+                    "扩展包元数据 {} 无效：{error}",
+                    marker_path.display()
+                ))
+            })?;
+            Some(marker)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(storage_error("检查扩展包元数据失败", &marker_path, error)),
+    };
+
+    let version = marker.as_ref().and_then(|marker| marker.version.clone());
+    let source = marker
+        .map(|marker| marker.source)
+        .unwrap_or(PackageSource::Legacy);
+    Ok(CandidatePackage {
+        manifest,
+        wasm,
+        version,
+        source,
+    })
+}
+
+fn recover_one(staging_root: &Path, journal: &ActivationJournal) -> Result<bool> {
+    let root = staging_root
+        .parent()
+        .ok_or_else(|| InstallerError::InvalidPackage("扩展暂存目录没有父目录".into()))?;
+    if !valid_staging_entry(&journal.staged)
+        || journal
+            .previous
+            .as_deref()
+            .is_some_and(|previous| !valid_staging_entry(previous))
+    {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展 {} 的激活日志包含非法暂存路径",
+            journal.name
+        )));
+    }
+    let destination = root.join(&journal.name);
+    let staged = staging_root.join(&journal.staged);
+    let previous = journal
+        .previous
+        .as_ref()
+        .map(|previous| staging_root.join(previous));
+
+    if read_package_dir(&destination).is_ok() {
+        // 新包已经 rename 到位（或旧包还在原处），目标可用：保留目标，清理暂存与备份。
+        if staged.is_dir() {
+            remove_path(&staged)?;
+        }
+        if let Some(previous) = &previous
+            && previous.is_dir()
+        {
+            remove_path(previous)?;
+        }
+        remove_journal(&staging_root.join(format!("{JOURNAL_PREFIX}{}.json", journal.name)))?;
+        tracing::info!(extension = %journal.name, "扩展发布日志已提交");
+        return Ok(true);
+    }
+
+    if let Some(previous) = &previous
+        && previous.is_dir()
+    {
+        // 旧目录已移走、新目录没到位：回滚旧版本，保证最后一个可用版本仍可加载。
+        remove_any(&destination)?;
+        fs::rename(previous, &destination)
+            .map_err(|error| storage_error("回滚旧扩展目录失败", &destination, error))?;
+        if staged.is_dir() {
+            remove_path(&staged)?;
+        }
+        remove_journal(&staging_root.join(format!("{JOURNAL_PREFIX}{}.json", journal.name)))?;
+        tracing::warn!(extension = %journal.name, "扩展发布未完成，已回滚到上一个可用版本");
+        return Ok(true);
+    }
+
+    // 首次安装：没有旧版本可回滚，清掉半成品即可。
+    if staged.is_dir() {
+        remove_path(&staged)?;
+    }
+    remove_any(&destination)?;
+    remove_journal(&staging_root.join(format!("{JOURNAL_PREFIX}{}.json", journal.name)))?;
+    tracing::warn!(extension = %journal.name, "扩展首次发布未完成，已清理暂存包");
+    Ok(true)
+}
+
+fn package_manifest(name: &str, package: &CandidatePackage) -> Result<ExtensionManifest> {
+    if package.manifest.is_empty() || package.manifest.len() as u64 > MANIFEST_LIMIT {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展 {name} 的清单大小必须在 1 到 {MANIFEST_LIMIT} 字节之间"
+        )));
+    }
+    if package.wasm.is_empty() || package.wasm.len() as u64 > WASM_LIMIT {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展 {name} 的组件大小必须在 1 到 {WASM_LIMIT} 字节之间"
+        )));
+    }
+    let text = std::str::from_utf8(&package.manifest).map_err(|error| {
+        InstallerError::InvalidPackage(format!("扩展 {name} 的清单不是 UTF-8：{error}"))
+    })?;
+    let manifest = ExtensionManifest::parse(text).map_err(|error| {
+        InstallerError::InvalidPackage(format!("扩展 {name} 的清单无效：{error}"))
+    })?;
+    if manifest.declaration.name != name {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展清单中的名称与目标目录不符：{name}"
+        )));
+    }
+    if manifest.declaration.abi != ABI {
+        return Err(InstallerError::Incompatible(format!(
+            "扩展 {name} 需要 ABI {}，当前宿主支持 {ABI}",
+            manifest.declaration.abi
+        )));
+    }
+    Ok(manifest)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -423,33 +864,15 @@ fn check_manifest(bytes: &[u8], release: &StoreVersion, name: &str) -> Result<Ex
     Ok(manifest)
 }
 
-fn require_missing(destination: &Path) -> Result<()> {
-    match fs::symlink_metadata(destination) {
-        Ok(_) => Err(InstallerError::AlreadyInstalled(format!(
-            "扩展安装路径已存在：{}",
-            destination.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(storage_error("检查扩展安装路径失败", destination, error)),
-    }
-}
-
-fn stage_and_publish(
-    root: &Path,
-    destination: &Path,
-    name: &str,
-    release: &StoreVersion,
-    manifest_bytes: &[u8],
-    wasm_bytes: &[u8],
-) -> Result<()> {
+fn staging_root(root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(root).map_err(|error| storage_error("创建扩展目录失败", root, error))?;
     let staging_root = root.join(STAGING_NAME);
     match fs::create_dir(&staging_root) {
-        Ok(()) => (),
+        Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = fs::symlink_metadata(&staging_root)
                 .map_err(|error| storage_error("检查扩展暂存目录失败", &staging_root, error))?;
-            if !metadata.is_dir() {
+            if !metadata.file_type().is_dir() {
                 return Err(InstallerError::Storage(format!(
                     "扩展暂存路径不是目录：{}",
                     staging_root.display()
@@ -458,59 +881,17 @@ fn stage_and_publish(
         }
         Err(error) => return Err(storage_error("创建扩展暂存目录失败", &staging_root, error)),
     }
-
-    // 扫描器只查看根目录的一层子目录，崩溃时不会加载遗留的暂存包。
-    let staged = tempfile::Builder::new()
-        .prefix("package-")
-        .tempdir_in(&staging_root)
-        .map_err(|error| storage_error("创建扩展暂存包失败", &staging_root, error))?;
-    let manifest_path = staged.path().join(MANIFEST_NAME);
-    let wasm_path = staged.path().join(format!("{name}.wasm"));
-    write_artifact(&manifest_path, manifest_bytes)?;
-    write_artifact(&wasm_path, wasm_bytes)?;
-    let manifest = check_manifest(
-        &read_staged(&manifest_path, release.manifest.size)?,
-        release,
-        name,
-    )?;
-    let staged_wasm = read_staged(&wasm_path, release.wasm.size)?;
-    check_artifact(&staged_wasm, &release.wasm, "暂存 WASM 组件")?;
-    validate_component(&staged_wasm).map_err(|error| {
-        InstallerError::InvalidPackage(format!("扩展 {name} 的组件或 ABI 无效：{error:#}"))
-    })?;
-    sync_directory(staged.path())
-        .map_err(|error| storage_error("同步暂存包目录失败", staged.path(), error))?;
-
-    // 进程内串行检查启动时的约束，文件系统的独占重命名仍负责拒绝覆盖。
-    let _lock = PUBLISH_LOCK
-        .lock()
-        .map_err(|_| InstallerError::Storage("无法锁定扩展发布操作".into()))?;
-    require_missing(destination)?;
-    check_conflicts(root, &manifest)?;
-    atomic_publish(staged.path(), destination).map_err(|error| {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
-        ) {
-            InstallerError::AlreadyInstalled(format!(
-                "扩展安装路径已存在：{}",
-                destination.display()
-            ))
-        } else {
-            storage_error("原子发布扩展失败", destination, error)
-        }
-    })?;
-    sync_directory(root).map_err(|error| {
-        storage_error("扩展已发布但无法同步安装目录，请核查安装结果", root, error)
-    })?;
-    Ok(())
+    Ok(staging_root)
 }
 
-fn check_conflicts(root: &Path, manifest: &ExtensionManifest) -> Result<()> {
+fn check_conflicts(root: &Path, manifest: &ExtensionManifest, skip: Option<&Path>) -> Result<()> {
     let installed = load_manifests(root).map_err(|error| {
         InstallerError::Storage(format!("检查现有扩展失败，请先修复扩展目录：{error:#}"))
     })?;
     for existing in installed {
+        if skip.is_some_and(|skip| existing.component_path.starts_with(skip)) {
+            continue;
+        }
         if existing.manifest.declaration.name == manifest.declaration.name {
             return Err(InstallerError::AlreadyInstalled(format!(
                 "扩展 {} 已安装",
@@ -528,11 +909,67 @@ fn check_conflicts(root: &Path, manifest: &ExtensionManifest) -> Result<()> {
     Ok(())
 }
 
-fn read_staged(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn write_journal(
+    staging_root: &Path,
+    journal_path: &Path,
+    journal: &ActivationJournal,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(journal)
+        .map_err(|error| InstallerError::Storage(format!("扩展激活日志序列化失败：{error}")))?;
+    let temporary = staging_root.join(format!(
+        ".{JOURNAL_PREFIX}{}.{:016x}.tmp",
+        journal.name,
+        fastrand::u64(..)
+    ));
+    write_artifact(&temporary, &bytes)?;
+    fs::rename(&temporary, journal_path).map_err(|error| {
+        if let Err(cleanup_error) = fs::remove_file(&temporary) {
+            tracing::warn!(
+                "清理扩展激活日志临时文件失败 {}：{cleanup_error}",
+                temporary.display()
+            );
+        }
+        storage_error("写入扩展激活日志失败", journal_path, error)
+    })?;
+    sync_directory(staging_root)
+        .map_err(|error| storage_error("同步扩展暂存目录失败", staging_root, error))
+}
+
+/// 激活日志里的目录名只能是暂存区下的一层普通名字，防止坏日志把恢复引到别处。
+fn valid_staging_entry(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.starts_with('.')
+}
+
+fn read_journal(path: &Path) -> Result<ActivationJournal> {
+    let bytes = read_limited(path, MANIFEST_LIMIT)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        InstallerError::InvalidPackage(format!("扩展激活日志 {} 无效：{error}", path.display()))
+    })
+}
+
+fn remove_journal(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(storage_error("删除扩展激活日志失败", path, error)),
+    }
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(|error| storage_error("读取暂存文件失败", path, error))?;
+        .map_err(|error| storage_error("读取扩展文件失败", path, error))?;
+    if bytes.len() as u64 > limit {
+        return Err(InstallerError::InvalidPackage(format!(
+            "扩展文件超过 {limit} 字节：{}",
+            path.display()
+        )));
+    }
     Ok(bytes)
 }
 
@@ -544,6 +981,35 @@ fn write_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|error| storage_error("持久化扩展文件失败", path, error))
 }
 
+fn cleanup_staged(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!("清理扩展暂存包失败 {}：{error}", path.display());
+    }
+}
+
+fn remove_path(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(storage_error("删除扩展暂存目录失败", path, error)),
+    }
+}
+
+fn remove_any(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => remove_path(path),
+        Ok(_) => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(storage_error("删除扩展路径失败", path, error)),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(storage_error("检查扩展路径失败", path, error)),
+    }
+}
+
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
@@ -552,26 +1018,6 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn sync_directory(_: &Path) -> io::Result<()> {
     Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn atomic_publish(source: &Path, destination: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
-}
-
-#[cfg(windows)]
-fn atomic_publish(source: &Path, destination: &Path) -> io::Result<()> {
-    // Windows 的 std::fs::rename 不会覆盖任何已存在的目录。
-    fs::rename(source, destination)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn atomic_publish(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "当前平台没有独占目录重命名实现",
-    ))
 }
 
 fn storage_error(operation: &str, path: &Path, error: io::Error) -> InstallerError {

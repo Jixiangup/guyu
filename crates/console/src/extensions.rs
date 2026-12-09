@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
@@ -22,15 +25,23 @@ use guyu_api::{
 };
 use serde_json::{Map, Number, Value};
 
-use guyu_client::{Client, ClientError, ExtensionConfigStatus, ExtensionGrants};
+use guyu_client::{
+    CatalogEvent, Client, ClientError, ExtensionConfigStatus, ExtensionGrants, ExtensionSummary,
+};
 use guyu_ui::{Feedback, Heading, MutedText, PageHeader};
 
 const PAGE_SIZE: usize = 20;
+const LIST_ATTEMPTS: u8 = 4;
+const DETAIL_ATTEMPTS: u8 = 4;
+const RETRY_DELAY: Duration = Duration::from_millis(150);
 
-struct ExtensionSummary {
-    name: String,
-    label: String,
-    page: bool,
+/// 扩展目录的同步方式。`Connecting` 表示订阅结果尚未返回；`Legacy` 表示宿主没有目录
+/// 事件端点（或连接暂时断开），只能手动刷新旧接口。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogMode {
+    Connecting,
+    Live,
+    Legacy,
 }
 
 enum Load<T> {
@@ -42,6 +53,21 @@ enum Load<T> {
 struct Selection {
     extension_id: String,
     detail: Load<Box<ExtensionDetail>>,
+    revision: Option<u64>,
+    stale: bool,
+    discard_draft: bool,
+}
+
+enum DetailOutcome {
+    Applied,
+    Retry,
+    Abandoned,
+}
+
+enum ListOutcome {
+    Applied,
+    Retry,
+    Abandoned,
 }
 
 #[derive(PartialEq, Eq)]
@@ -106,8 +132,13 @@ struct Setting {
 
 pub(crate) struct Extensions {
     client: Client,
+    mode: CatalogMode,
+    revision: Option<u64>,
     list: Load<Vec<ExtensionSummary>>,
     list_page: usize,
+    list_error: Option<String>,
+    refreshing_live: bool,
+    refreshing_legacy: bool,
     selection: Option<Selection>,
     operation: Option<Operation>,
     request: Option<Task<()>>,
@@ -115,37 +146,83 @@ pub(crate) struct Extensions {
 }
 
 impl Extensions {
-    /// 打开当前服务器的扩展列表，离开控制台后会取消未完成的读取。
-    pub(crate) fn new(cx: &mut Context<Self>, client: Client) -> Self {
-        let mut view = Self {
+    /// 打开当前服务器的扩展列表。目录订阅建立前保持加载状态，由会话在订阅成功后
+    /// 通过 [`Self::apply_catalog_event`] 或 [`Self::catalog_unavailable`] 推进。
+    pub(crate) fn new(client: Client) -> Self {
+        Self {
             client,
+            mode: CatalogMode::Connecting,
+            revision: None,
             list: Load::Loading,
             list_page: 0,
+            list_error: None,
+            refreshing_live: false,
+            refreshing_legacy: false,
             selection: None,
             operation: None,
             request: None,
             list_request: None,
-        };
-        view.refresh(cx);
-        view
+        }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.list = Load::Loading;
-        self.list_page = 0;
-        let client = self.client.clone();
-        self.list_request = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let result = load_extensions(&client).await;
-            if let Err(error) = view.update(cx, |view, cx| {
-                view.list = match result {
-                    Ok(list) => Load::Ready(list),
-                    Err(error) => Load::Failed(format!("无法读取扩展列表。{error}")),
-                };
-                cx.notify();
-            }) {
-                tracing::debug!(%error, "扩展列表返回时页面已关闭");
+    /// 处理目录订阅事件。快照用于首次订阅与重连，变更通知按修订号去重。
+    pub(crate) fn apply_catalog_event(
+        &mut self,
+        event: CatalogEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            CatalogEvent::Snapshot(snapshot) => {
+                self.mode = CatalogMode::Live;
+                self.revision = Some(snapshot.revision);
+                self.list = Load::Ready(snapshot.extensions);
+                self.list_error = None;
+                self.list_page = 0;
+                self.refresh_live(cx);
+                self.reconcile_selection(window, cx);
             }
-        }));
+            CatalogEvent::Changed(change) => {
+                if self.mode != CatalogMode::Live {
+                    return;
+                }
+                if self
+                    .revision
+                    .is_some_and(|revision| change.revision <= revision)
+                {
+                    return;
+                }
+                self.revision = Some(change.revision);
+                self.refresh_live(cx);
+
+                let Some(selection) = &self.selection else {
+                    cx.notify();
+                    return;
+                };
+                let extension_id = selection.extension_id.clone();
+                if change.removed.iter().any(|name| name == &extension_id) {
+                    self.selection = None;
+                    self.request = None;
+                } else if change.changed.iter().any(|name| name == &extension_id) {
+                    self.reload_selected(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// SSE 订阅失败或断开时降级：保留旧数据，改用手动刷新与旧接口。
+    pub(crate) fn catalog_unavailable(&mut self, cx: &mut Context<Self>) {
+        if self.mode == CatalogMode::Legacy {
+            return;
+        }
+        self.mode = CatalogMode::Legacy;
+        self.revision = None;
+        self.refreshing_live = false;
+        self.list_error = None;
+        if !matches!(self.list, Load::Ready(_)) {
+            self.refresh_legacy(cx);
+        }
         cx.notify();
     }
 
@@ -182,40 +259,339 @@ impl Extensions {
         self.selection = Some(Selection {
             extension_id: extension_id.clone(),
             detail: Load::Loading,
+            revision: None,
+            stale: false,
+            discard_draft: false,
         });
+        self.start_detail_load(extension_id, window, cx);
+        cx.notify();
+        true
+    }
+
+    /// 目录变化后重新读取选中扩展。存在未保存草稿时只标记过期，不覆盖控件。
+    fn reload_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.as_ref() else {
+            return;
+        };
+        let extension_id = selection.extension_id.clone();
+        if matches!(&selection.detail, Load::Ready(detail) if detail.has_changes(cx)) {
+            if let Some(selection) = self.selection.as_mut() {
+                selection.stale = true;
+            }
+            cx.notify();
+            return;
+        }
+        if matches!(selection.detail, Load::Loading) {
+            return;
+        }
+        self.start_detail_load(extension_id, window, cx);
+    }
+
+    /// 用户确认丢弃草稿后强制重取详情。
+    fn force_reload_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.as_mut() else {
+            return;
+        };
+        let extension_id = selection.extension_id.clone();
+        selection.stale = false;
+        selection.discard_draft = true;
+        selection.detail = Load::Loading;
+        self.start_detail_load(extension_id, window, cx);
+        cx.notify();
+    }
+
+    /// 快照到达后核对选中项是否仍在目录里，以及详情是否属于当前修订号。
+    fn reconcile_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = &self.selection else {
+            cx.notify();
+            return;
+        };
+        let extension_id = selection.extension_id.clone();
+        let present = match &self.list {
+            Load::Ready(list) => list.iter().any(|extension| extension.name == extension_id),
+            _ => true,
+        };
+        if !present {
+            self.selection = None;
+            self.request = None;
+            cx.notify();
+            return;
+        }
+        if selection.revision != self.revision {
+            self.reload_selected(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_detail_load(
+        &mut self,
+        extension_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.client.clone();
         self.request = Some(cx.spawn_in(window, async move |view, cx| {
-            let (declaration, config, grants) = futures_util::join!(
-                client.get_extension(&extension_id),
-                client.get_extension_config(&extension_id),
-                client.get_extension_grants(&extension_id),
-            );
-            let result =
-                declaration.and_then(|declaration| config.map(|config| (declaration, config)));
-            if let Err(error) = view.update_in(cx, |view, window, cx| {
-                let Some(selection) = view.selection.as_mut() else {
+            let mut attempts = 0u8;
+            loop {
+                let Ok((mode, revision)) = view.update(cx, |view, _| (view.mode, view.revision))
+                else {
                     return;
                 };
-                if selection.extension_id != extension_id {
-                    return;
+                let live = mode == CatalogMode::Live;
+                let result = fetch_detail(&client, &extension_id, live, revision).await;
+                let outcome = view.update_in(cx, |view, window, cx| {
+                    let Some(selection) = view.selection.as_mut() else {
+                        return DetailOutcome::Abandoned;
+                    };
+                    if selection.extension_id != extension_id {
+                        return DetailOutcome::Abandoned;
+                    }
+                    match result {
+                        Err(error) => {
+                            if live && is_catalog_changed(&error) {
+                                return DetailOutcome::Retry;
+                            }
+                            if view.mode != mode {
+                                return DetailOutcome::Retry;
+                            }
+                            selection.detail = Load::Failed(format!("无法读取扩展详情。{error}"));
+                            selection.stale = false;
+                            selection.discard_draft = false;
+                            cx.notify();
+                            DetailOutcome::Applied
+                        }
+                        Ok(response) => {
+                            let revision_stale = live
+                                && response
+                                    .revision
+                                    .is_some_and(|revision| Some(revision) != view.revision);
+                            let mode_changed = (view.mode == CatalogMode::Live) != live;
+                            let has_draft = !selection.discard_draft
+                                && matches!(&selection.detail, Load::Ready(detail) if detail.has_changes(cx));
+                            if has_draft {
+                                selection.stale = true;
+                                cx.notify();
+                                return DetailOutcome::Applied;
+                            }
+                            if revision_stale || mode_changed {
+                                return DetailOutcome::Retry;
+                            }
+                            selection.detail = Load::Ready(Box::new(ExtensionDetail::new(
+                                response.declaration,
+                                response.config,
+                                grant_result(response.grants),
+                                window,
+                                cx,
+                            )));
+                            selection.revision = response.revision;
+                            selection.stale = false;
+                            selection.discard_draft = false;
+                            cx.notify();
+                            DetailOutcome::Applied
+                        }
+                    }
+                });
+                match outcome {
+                    Ok(DetailOutcome::Retry) if attempts < DETAIL_ATTEMPTS => {
+                        attempts += 1;
+                        cx.background_executor().timer(RETRY_DELAY).await;
+                    }
+                    Ok(DetailOutcome::Retry) => {
+                        if let Err(error) = view.update_in(cx, |view, _, cx| {
+                            if let Some(selection) = view.selection.as_mut()
+                                && selection.extension_id == extension_id
+                            {
+                                let has_draft = matches!(&selection.detail, Load::Ready(detail) if detail.has_changes(cx));
+                                if has_draft {
+                                    selection.stale = true;
+                                } else {
+                                    selection.detail = Load::Failed(
+                                        "扩展目录持续变化，无法读取一致的详情。请重新载入。"
+                                            .to_owned(),
+                                    );
+                                }
+                                cx.notify();
+                            }
+                        }) {
+                            tracing::debug!(%error, "扩展详情重试结果到达时页面已关闭");
+                        }
+                        return;
+                    }
+                    Ok(DetailOutcome::Applied) | Ok(DetailOutcome::Abandoned) => return,
+                    Err(error) => {
+                        tracing::debug!(%error, "扩展详情结果到达时页面已关闭");
+                        return;
+                    }
                 }
-                selection.detail = match result {
-                    Ok((declaration, config)) => Load::Ready(Box::new(ExtensionDetail::new(
-                        declaration,
-                        config,
-                        grant_result(grants),
-                        window,
-                        cx,
-                    ))),
-                    Err(error) => Load::Failed(format!("无法读取扩展详情。{error}")),
-                };
-                cx.notify();
-            }) {
-                tracing::debug!(%error, "扩展详情返回时页面已关闭");
             }
         }));
         cx.notify();
-        true
+    }
+
+    /// 手动刷新扩展列表；实时目录可用时按当前修订号读取，否则回退旧接口。
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.mode == CatalogMode::Live {
+            self.refresh_live(cx);
+        } else {
+            self.refresh_legacy(cx);
+        }
+    }
+
+    fn refresh_live(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing_live || self.mode != CatalogMode::Live {
+            return;
+        }
+        if self.revision.is_none() {
+            return;
+        }
+        self.refreshing_live = true;
+        self.list_error = None;
+        let client = self.client.clone();
+        self.list_request = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
+            let mut attempts = 0u8;
+            loop {
+                let Ok((mode, revision)) = view.update(cx, |view, _| (view.mode, view.revision))
+                else {
+                    return;
+                };
+                if mode != CatalogMode::Live {
+                    if let Err(error) = view.update(cx, |view, cx| {
+                        view.refreshing_live = false;
+                        cx.notify();
+                    }) {
+                        tracing::debug!(%error, "扩展列表返回时页面已关闭");
+                    }
+                    return;
+                }
+                let Some(revision) = revision else {
+                    if let Err(error) = view.update(cx, |view, cx| {
+                        view.refreshing_live = false;
+                        cx.notify();
+                    }) {
+                        tracing::debug!(%error, "扩展列表返回时页面已关闭");
+                    }
+                    return;
+                };
+                let result = load_catalog_extensions(&client, revision).await;
+                let outcome = view.update(cx, |view, cx| {
+                    if view.mode != CatalogMode::Live {
+                        view.refreshing_live = false;
+                        cx.notify();
+                        return ListOutcome::Abandoned;
+                    }
+                    if view.revision != Some(revision) {
+                        return ListOutcome::Retry;
+                    }
+                    view.refreshing_live = false;
+                    match result {
+                        Ok(list) => {
+                            view.apply_list(list);
+                            view.list_error = None;
+                        }
+                        Err(error) => {
+                            view.list_error = Some(format!("无法刷新扩展列表。{error}"));
+                            if !matches!(view.list, Load::Ready(_)) {
+                                view.list = Load::Failed(format!("无法读取扩展列表。{error}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                    ListOutcome::Applied
+                });
+                match outcome {
+                    Ok(ListOutcome::Retry) if attempts < LIST_ATTEMPTS => {
+                        attempts += 1;
+                        cx.background_executor().timer(RETRY_DELAY).await;
+                    }
+                    Ok(ListOutcome::Retry) => {
+                        if let Err(error) = view.update(cx, |view, cx| {
+                            view.refreshing_live = false;
+                            view.list_error = Some("扩展目录持续变化，请稍后重试。".to_owned());
+                            cx.notify();
+                        }) {
+                            tracing::debug!(%error, "扩展列表重试结果到达时页面已关闭");
+                        }
+                        return;
+                    }
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::debug!(%error, "扩展列表结果到达时页面已关闭");
+                        return;
+                    }
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn refresh_legacy(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing_legacy {
+            return;
+        }
+        self.refreshing_legacy = true;
+        self.list_error = None;
+        if !matches!(self.list, Load::Ready(_)) {
+            self.list = Load::Loading;
+        }
+        let client = self.client.clone();
+        self.list_request = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
+            let result = load_legacy_extensions(&client).await;
+            if let Err(error) = view.update(cx, |view, cx| {
+                view.refreshing_legacy = false;
+                // 期间目录订阅已恢复时，实时列表会以快照和修订号为准，丢弃旧接口结果。
+                if view.mode == CatalogMode::Live {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(list) => view.apply_list(list),
+                    Err(error) => {
+                        view.list_error = Some(format!("无法刷新扩展列表。{error}"));
+                        if !matches!(view.list, Load::Ready(_)) {
+                            view.list = Load::Failed(format!("无法读取扩展列表。{error}"));
+                        }
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!(%error, "扩展列表返回时页面已关闭");
+            }
+        }));
+        cx.notify();
+    }
+
+    fn is_refreshing(&self) -> bool {
+        self.refreshing_live || self.refreshing_legacy
+    }
+
+    /// 用最新列表替换旧数据，并把选中项与分页收敛到新集合。
+    fn apply_list(&mut self, list: Vec<ExtensionSummary>) {
+        let last_page = list.len().saturating_sub(1) / PAGE_SIZE;
+        self.list_page = self.list_page.min(last_page);
+        if let Some(selection) = &self.selection
+            && !list
+                .iter()
+                .any(|extension| extension.name == selection.extension_id)
+        {
+            self.selection = None;
+            self.request = None;
+        }
+        self.list = Load::Ready(list);
+    }
+
+    fn edits_blocked(&self) -> bool {
+        self.operation.is_some()
+            || self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.stale)
+    }
+
+    /// 目录在提交期间发生变化：保留草稿，但暂停保存并提示重新载入。
+    fn mark_stale(&mut self) {
+        if let Some(selection) = self.selection.as_mut() {
+            selection.stale = true;
+        }
     }
 
     fn detail_mut(&mut self) -> Option<&mut ExtensionDetail> {
@@ -236,7 +612,7 @@ impl Extensions {
     }
 
     fn save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+        if self.edits_blocked() {
             return;
         }
         let Some(detail) = self.detail_mut() else {
@@ -252,10 +628,19 @@ impl Extensions {
         }
 
         let extension_id = detail.declaration.name.clone();
+        let revision = self.revision;
         let client = self.client.clone();
         self.operation = Some(Operation::SaveConfig);
         self.request = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = client.patch_extension_config(&extension_id, &patch).await;
+            let result = match revision {
+                Some(revision) => {
+                    client
+                        .patch_extension_config_at(&extension_id, &patch, revision)
+                        .await
+                }
+                None => client.patch_extension_config(&extension_id, &patch).await,
+            };
+            let catalog_changed = is_catalog_changed_result(&result);
             let capabilities = if result.is_ok() {
                 Some(client.get_extension(&extension_id).await)
             } else {
@@ -263,6 +648,11 @@ impl Extensions {
             };
             if let Err(error) = view.update_in(cx, |view, window, cx| {
                 view.operation = None;
+                if catalog_changed {
+                    view.mark_stale();
+                    view.refresh(cx);
+                    view.reload_selected(window, cx);
+                }
                 if let Some(detail) = view.detail_mut() {
                     match result {
                         Ok(config) => {
@@ -280,6 +670,12 @@ impl Extensions {
                                 None => {}
                             }
                         }
+                        Err(_) if catalog_changed => {
+                            detail.config_feedback.error = Some(
+                                "扩展目录已更新，本次保存未生效。请重新载入扩展详情后再试。"
+                                    .to_owned(),
+                            );
+                        }
                         Err(error) => {
                             detail.config_feedback.error = Some(format!("无法保存配置。{error}"));
                         }
@@ -293,8 +689,8 @@ impl Extensions {
         cx.notify();
     }
 
-    fn save_grants(&mut self, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+    fn save_grants(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits_blocked() {
             return;
         }
         let Some(detail) = self.detail_mut() else {
@@ -309,17 +705,37 @@ impl Extensions {
         let extension_id = detail.declaration.name.clone();
         let grants = grants.edited.clone();
         detail.grant_feedback = OperationFeedback::default();
+        let revision = self.revision;
         let client = self.client.clone();
         self.operation = Some(Operation::SaveGrants);
-        self.request = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let result = client.put_extension_grants(&extension_id, &grants).await;
-            if let Err(error) = view.update(cx, |view, cx| {
+        self.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = match revision {
+                Some(revision) => {
+                    client
+                        .put_extension_grants_at(&extension_id, &grants, revision)
+                        .await
+                }
+                None => client.put_extension_grants(&extension_id, &grants).await,
+            };
+            let catalog_changed = is_catalog_changed_result(&result);
+            if let Err(error) = view.update_in(cx, |view, window, cx| {
                 view.operation = None;
+                if catalog_changed {
+                    view.mark_stale();
+                    view.refresh(cx);
+                    view.reload_selected(window, cx);
+                }
                 if let Some(detail) = view.detail_mut() {
                     match result {
                         Ok(saved) => {
                             detail.grants = Load::Ready(GrantDraft::new(saved));
                             detail.grant_feedback.message = Some("授权已保存".into());
+                        }
+                        Err(_) if catalog_changed => {
+                            detail.grant_feedback.error = Some(
+                                "扩展目录已更新，本次保存未生效。请重新载入扩展详情后再试。"
+                                    .to_owned(),
+                            );
                         }
                         Err(error) => {
                             detail.grant_feedback.error = Some(format!("无法保存授权。{error}"));
@@ -334,8 +750,14 @@ impl Extensions {
         cx.notify();
     }
 
-    fn run_action(&mut self, action_id: String, label: String, cx: &mut Context<Self>) {
-        if self.operation.is_some() {
+    fn run_action(
+        &mut self,
+        action_id: String,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edits_blocked() {
             return;
         }
         let Some(detail) = self.detail_mut() else {
@@ -343,12 +765,26 @@ impl Extensions {
         };
         detail.action_feedback = OperationFeedback::default();
         let extension_id = detail.declaration.name.clone();
+        let revision = self.revision;
         let client = self.client.clone();
         self.operation = Some(Operation::RunAction(action_id.clone()));
-        self.request = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let result = client.run_extension_action(&extension_id, &action_id).await;
-            if let Err(error) = view.update(cx, |view, cx| {
+        self.request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = match revision {
+                Some(revision) => {
+                    client
+                        .run_extension_action_at(&extension_id, &action_id, revision)
+                        .await
+                }
+                None => client.run_extension_action(&extension_id, &action_id).await,
+            };
+            let catalog_changed = is_catalog_changed_result(&result);
+            if let Err(error) = view.update_in(cx, |view, window, cx| {
                 view.operation = None;
+                if catalog_changed {
+                    view.mark_stale();
+                    view.refresh(cx);
+                    view.reload_selected(window, cx);
+                }
                 if let Some(detail) = view.detail_mut() {
                     match result {
                         Ok(result) if result.is_empty() => {
@@ -356,6 +792,11 @@ impl Extensions {
                         }
                         Ok(result) => {
                             detail.action_feedback.message = Some(format!("{label}结果\n{result}"));
+                        }
+                        Err(_) if catalog_changed => {
+                            detail.action_feedback.error = Some(format!(
+                                "扩展目录已更新，没有执行「{label}」。请重新载入扩展详情后再试。"
+                            ));
                         }
                         Err(error) => {
                             detail.action_feedback.error =
@@ -378,7 +819,7 @@ impl Extensions {
         checked: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.operation.is_some() {
+        if self.edits_blocked() {
             return;
         }
         let Some(detail) = self.detail_mut() else {
@@ -429,6 +870,9 @@ impl Extensions {
     }
 
     fn toggle_reset(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.edits_blocked() {
+            return;
+        }
         if let Some(detail) = self.detail_mut()
             && let Some(setting) = detail
                 .fields
@@ -445,7 +889,7 @@ impl Extensions {
     fn render_list(&self, cx: &Context<Self>) -> AnyElement {
         match &self.list {
             Load::Loading => {
-                MutedText::new("extensions-loading", "正在读取已加载的扩展").into_any_element()
+                MutedText::new("extensions-loading", "正在读取扩展目录").into_any_element()
             }
             Load::Failed(error) => {
                 Feedback::error("extensions-list-error", error.clone()).into_any_element()
@@ -523,6 +967,27 @@ impl Extensions {
                         })),
                 ),
             )
+            .when(selection.stale, |content| {
+                content.child(
+                    v_flex()
+                        .gap_2()
+                        .child(Feedback::error(
+                            "extension-detail-stale",
+                            "扩展目录已更新，当前内容可能已过期。保存已暂停；重新载入会丢弃未保存的修改。",
+                        ))
+                        .child(
+                            h_flex().child(
+                                Button::new("extension-detail-reload")
+                                    .outline()
+                                    .label("重新载入（丢弃草稿）")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.force_reload_selected(window, cx);
+                                    })),
+                            ),
+                        ),
+                )
+            })
             .child(match &selection.detail {
                 Load::Loading => MutedText::new("extension-detail-loading", "正在读取扩展详情")
                     .into_any_element(),
@@ -575,7 +1040,7 @@ impl Extensions {
     }
 
     fn render_config(&self, detail: &ExtensionDetail, cx: &Context<Self>) -> impl IntoElement {
-        let busy = self.operation.is_some();
+        let busy = self.edits_blocked();
         let saving = self.operation == Some(Operation::SaveConfig);
         let mut previous_group = None;
 
@@ -727,7 +1192,7 @@ impl Extensions {
     }
 
     fn render_grants(&self, detail: &ExtensionDetail, cx: &Context<Self>) -> impl IntoElement {
-        let busy = self.operation.is_some();
+        let busy = self.edits_blocked();
         let saving = self.operation == Some(Operation::SaveGrants);
         v_flex()
             .gap_3()
@@ -754,7 +1219,9 @@ impl Extensions {
                                 .label("保存授权")
                                 .loading(saving)
                                 .disabled(busy || grants.saved == grants.edited)
-                                .on_click(cx.listener(|view, _, _, cx| view.save_grants(cx))),
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.save_grants(window, cx)),
+                                ),
                         ),
                     )
                     .child(detail.grant_feedback.render("extension-grant-feedback"))
@@ -830,6 +1297,7 @@ impl Extensions {
     }
 
     fn render_actions(&self, detail: &ExtensionDetail, cx: &Context<Self>) -> impl IntoElement {
+        let busy = self.edits_blocked();
         v_flex()
             .gap_3()
             .child(Heading::section("extension-actions-heading", "操作"))
@@ -838,8 +1306,10 @@ impl Extensions {
                 let label = action.label.clone();
                 Button::new(SharedString::from(format!("extension-action-{id}"))).outline().label(label.clone())
                     .loading(matches!(&self.operation, Some(Operation::RunAction(running)) if running == &id))
-                    .disabled(self.operation.is_some())
-                    .on_click(cx.listener(move |view, _, _, cx| view.run_action(id.clone(), label.clone(), cx)))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.run_action(id.clone(), label.clone(), window, cx)
+                    }))
             })))
             .child(detail.action_feedback.render("extension-action-feedback"))
     }
@@ -856,9 +1326,21 @@ impl Render for Extensions {
                         Button::new("extensions-refresh")
                             .ghost()
                             .label("刷新")
-                            .disabled(matches!(self.list, Load::Loading))
+                            .loading(self.is_refreshing())
+                            .disabled(self.is_refreshing())
                             .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
                     ),
+                )
+                .when(self.mode == CatalogMode::Legacy, |content| {
+                    content.child(MutedText::new(
+                        "extensions-catalog-offline",
+                        "实时目录不可用（服务器版本较旧或连接已断开），可手动刷新。新安装或发布的扩展可能需要重启 Guyu 后才会出现。",
+                    ))
+                })
+                .children(
+                    self.list_error
+                        .clone()
+                        .map(|error| Feedback::error("extensions-refresh-error", error)),
                 )
                 .child(self.render_list(cx))
                 .into_any_element(),
@@ -1130,21 +1612,23 @@ impl GrantDraft {
     }
 }
 
-async fn load_extensions(client: &Client) -> Result<Vec<ExtensionSummary>, ClientError> {
+/// 实时目录：按首次快照的修订号翻页读取完整声明，翻页期间修订号必须一致。
+async fn load_catalog_extensions(
+    client: &Client,
+    revision: u64,
+) -> Result<Vec<ExtensionSummary>, ClientError> {
     let mut list = Vec::new();
     let mut cursor = None;
     let mut seen_cursors = BTreeSet::new();
     let mut seen_extensions = BTreeSet::new();
     loop {
-        let page = client.list_extensions(100, cursor.as_deref()).await?;
+        let page = client
+            .list_catalog_extensions(100, cursor.as_deref(), Some(revision))
+            .await?;
         list.extend(page.items.into_iter().filter_map(|declaration| {
             seen_extensions
                 .insert(declaration.name.clone())
-                .then_some(ExtensionSummary {
-                    name: declaration.name,
-                    label: declaration.label,
-                    page: declaration.console.page,
-                })
+                .then_some(summary_from_declaration(declaration))
         }));
         let Some(next) = page.next_cursor else {
             return Ok(list);
@@ -1156,6 +1640,103 @@ async fn load_extensions(client: &Client) -> Result<Vec<ExtensionSummary>, Clien
         }
         cursor = Some(next);
     }
+}
+
+/// 旧宿主（或目录订阅断开）的列表读取，不携带修订号。
+async fn load_legacy_extensions(client: &Client) -> Result<Vec<ExtensionSummary>, ClientError> {
+    let mut list = Vec::new();
+    let mut cursor = None;
+    let mut seen_cursors = BTreeSet::new();
+    let mut seen_extensions = BTreeSet::new();
+    loop {
+        let page = client.list_extensions(100, cursor.as_deref()).await?;
+        list.extend(page.items.into_iter().filter_map(|declaration| {
+            seen_extensions
+                .insert(declaration.name.clone())
+                .then_some(summary_from_declaration(declaration))
+        }));
+        let Some(next) = page.next_cursor else {
+            return Ok(list);
+        };
+        if !seen_cursors.insert(next.clone()) {
+            return Err(ClientError::InvalidResponse(
+                "扩展列表返回了重复游标".into(),
+            ));
+        }
+        cursor = Some(next);
+    }
+}
+
+fn summary_from_declaration(declaration: ExtensionDeclaration) -> ExtensionSummary {
+    ExtensionSummary {
+        name: declaration.name,
+        label: declaration.label,
+        page: declaration.console.page,
+        version: None,
+    }
+}
+
+struct DetailResponse {
+    declaration: ExtensionDeclaration,
+    revision: Option<u64>,
+    config: ExtensionConfigStatus,
+    grants: Result<ExtensionGrants, ClientError>,
+}
+
+/// 读取选中扩展的声明、配置与授权。实时目录下声明必须与请求修订号一致。
+async fn fetch_detail(
+    client: &Client,
+    extension_id: &str,
+    live: bool,
+    revision: Option<u64>,
+) -> Result<DetailResponse, ClientError> {
+    if live {
+        let Some(revision) = revision else {
+            return Err(ClientError::InvalidResponse(
+                "实时目录缺少修订号，无法读取扩展详情。".into(),
+            ));
+        };
+        let (declaration, config, grants) = futures_util::join!(
+            client.get_extension_at(extension_id, Some(revision)),
+            client.get_extension_config(extension_id),
+            client.get_extension_grants(extension_id),
+        );
+        let (declaration, revision) = declaration?;
+        Ok(DetailResponse {
+            declaration,
+            revision: Some(revision),
+            config: config?,
+            grants,
+        })
+    } else {
+        let (declaration, config, grants) = futures_util::join!(
+            client.get_extension(extension_id),
+            client.get_extension_config(extension_id),
+            client.get_extension_grants(extension_id),
+        );
+        Ok(DetailResponse {
+            declaration: declaration?,
+            revision: None,
+            config: config?,
+            grants,
+        })
+    }
+}
+
+/// 宿主的目录修订号前置检查拒绝写请求。
+fn is_catalog_changed(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Http {
+            status: 409,
+            error: Some(body),
+            ..
+        } if body.code == "extension_catalog_changed"
+    )
+}
+
+fn is_catalog_changed_result<T>(result: &Result<T, ClientError>) -> bool {
+    result.as_ref().err().is_some_and(is_catalog_changed)
 }
 
 fn grant_result(result: Result<ExtensionGrants, ClientError>) -> Load<GrantDraft> {

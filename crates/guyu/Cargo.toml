@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 axum.workspace = true
 dotenvy.workspace = true
 fastrand.workspace = true
@@ -31,7 +32,6 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
-tempfile = "3"
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -43,6 +43,10 @@ wasmtime.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+base64.workspace = true
+sha2.workspace = true
+guyu-client.workspace = true
+tempfile = "3"
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "0.28"

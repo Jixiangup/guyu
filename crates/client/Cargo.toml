@@ -13,6 +13,7 @@ rust-version = "1.100"
 path = "src/client.rs"
 
 [dependencies]
+base64.workspace = true
 eventsource-stream = "0.2.3"
 futures-util.workspace = true
 guyu-api.workspace = true

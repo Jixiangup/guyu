@@ -3578,10 +3578,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "dotenvy",
  "fastrand",
  "futures-util",
  "guyu-api",
+ "guyu-client",
  "guyu-core",
  "guyu-wasm-abi",
  "hex",
@@ -3623,6 +3625,7 @@ name = "guyu-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "guyu",
  "guyu-core",
@@ -3636,6 +3639,7 @@ dependencies = [
 name = "guyu-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "eventsource-stream",
  "futures-util",
  "guyu-api",

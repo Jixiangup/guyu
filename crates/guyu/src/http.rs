@@ -7,6 +7,7 @@
 //!
 //! 用 `tower::ServiceExt::oneshot` 不监听端口即可调用路由，见 `crates/guyu/tests/`。
 
+mod catalog;
 pub mod error;
 pub mod settings;
 mod store;
@@ -199,6 +200,14 @@ pub fn router(app: AppState) -> Router {
             get(settings::get_profile).put(settings::put_profile),
         )
         .route("/extensions", get(settings::list_extensions))
+        // 静态段路由放在参数段之前：axum 0.8 本身优先匹配静态段，显式顺序留作意图说明。
+        .route("/extensions/events/stream", get(catalog::catalog_events))
+        .route(
+            "/extensions/publish",
+            post(catalog::publish_extension)
+                .layer(DefaultBodyLimit::max(catalog::PUBLISH_BODY_LIMIT)),
+        )
+        .route("/extensions/reload", post(catalog::reload_extensions))
         .route("/store-extensions", get(store::list_extensions))
         .route(
             "/store-extensions/{extension_id}",

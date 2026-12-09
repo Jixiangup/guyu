@@ -129,8 +129,8 @@ fn publishes_raw_files_loadable_by_existing_registry() -> Result<()> {
     let state = Arc::new(State::open_in_memory()?);
     assert!(state.grants_for(NAME)?.is_empty());
     let registry = ExtensionRegistry::load(&config, state)?;
-    assert_eq!(registry.count(), 1);
-    assert!(registry.get(NAME).is_some());
+    assert_eq!(registry.snapshot().count(), 1);
+    assert!(registry.snapshot().get(NAME).is_some());
     Ok(())
 }
 

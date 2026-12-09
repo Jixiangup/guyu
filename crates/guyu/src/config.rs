@@ -74,6 +74,10 @@ pub struct Config {
     /// webhook 签名密钥（HMAC-SHA256 的 key）。环境变量 `GUYU_WEBHOOK_SECRET`；无默认值；
     /// 仅在配置了 `GUYU_WEBHOOK_URL` 时必填。
     pub webhook_secret: Option<String>,
+    /// 开发监听开关。环境变量 `GUYU_DEV_WATCH`，`1`/`true` 开启，默认关闭；
+    /// 只在启动期读取，可通过 [`SETTABLE_KEYS`] 之外的 `.env` 或环境变量设置。
+    /// 开启后宿主轮询扩展目录里的 `.guyu-published` 标记并热激活构建产物。
+    pub dev_watch: bool,
     /// 补全任务（不带集号的 tv/anime 任务）一次最多补多少集。环境变量 `GUYU_COMPLETE_LIMIT`；
     /// 默认 [`DEFAULT_COMPLETE_LIMIT`]；可选；取值 1 到 [`MAX_COMPLETE_LIMIT`]。每一集约 1 到 2 GB，
     /// 缺得多就多跑几次任务，而不是一次全拉。
@@ -147,6 +151,9 @@ impl Config {
                 })?,
         };
 
+        let dev_watch =
+            opt("GUYU_DEV_WATCH").is_some_and(|raw| raw == "1" || raw.eq_ignore_ascii_case("true"));
+
         Ok(Self {
             media_root: dir("MEDIA_ROOT", "media"),
             extensions_dir: dir("EXTENSIONS_DIR", "dist/extensions"),
@@ -156,6 +163,7 @@ impl Config {
             api_key: opt("GUYU_API_KEY"),
             webhook_url: opt("GUYU_WEBHOOK_URL"),
             webhook_secret: opt("GUYU_WEBHOOK_SECRET"),
+            dev_watch,
             complete_limit,
             base_envs: envs.clone(),
             envs,

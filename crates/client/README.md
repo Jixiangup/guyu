@@ -12,3 +12,5 @@ async fn list(api_key: &str) -> Result<(), guyu_client::ClientError> {
     Ok(())
 }
 ```
+
+扩展目录支持实时订阅与本地发布：`subscribe_extension_catalog` 返回快照与变更事件，`list_catalog_extensions` 与 `get_extension_at` 按目录修订号读取，`publish_extension` 和 `reload_extensions` 对接宿主的上传与重扫接口。

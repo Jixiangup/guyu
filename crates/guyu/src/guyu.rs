@@ -32,6 +32,7 @@
 //! ```
 
 pub mod config;
+pub mod devwatch;
 pub mod engine;
 pub mod events;
 pub mod extension;
@@ -70,6 +71,13 @@ pub fn serve() -> Result<()> {
     config.apply_stored(&state.config_all()?)?;
     config.webhook_target()?;
 
+    // 上次发布可能在换位的任意一步中断；先按激活日志收尾，再加载扩展，
+    // 这样 registry 看到的一定是完整包目录。
+    let recovered = installer::recover_pending_publications(&config)?;
+    if !recovered.is_empty() {
+        info!("已恢复未完成的扩展发布：{}", recovered.join("、"));
+    }
+
     let registry = Arc::new(ExtensionRegistry::load(&config, state.clone())?);
     let engine = Arc::new(Engine::new(config.clone(), state, registry));
     let rt = tokio::runtime::Runtime::new()?;
@@ -104,10 +112,11 @@ pub fn doctor() -> Result<()> {
         }
     );
     let extensions = ExtensionRegistry::load(&config, state.clone())?;
-    if extensions.count() > 0
+    let snapshot = extensions.snapshot();
+    if snapshot.count() > 0
         && let Some(profile) = state.default_profile()?
     {
-        profile.check(&extensions.declarations())?;
+        profile.check(&snapshot.declarations())?;
         println!(
             "默认方案:     {}（{} 步）",
             profile.name,
@@ -115,13 +124,13 @@ pub fn doctor() -> Result<()> {
         );
     }
     println!("== 扩展检查 ==");
-    if extensions.count() == 0 {
+    if snapshot.count() == 0 {
         println!("  （无扩展：扩展目录为空。先运行 scripts/build-extensions.sh）");
     }
-    for (name, kind) in extensions.summaries() {
+    for (name, kind) in snapshot.summaries() {
         println!("  [ok] {name}  {kind}");
     }
-    println!("doctor 完成:{} 个扩展已加载", extensions.count());
+    println!("doctor 完成:{} 个扩展已加载", snapshot.count());
     info!("doctor ok");
     Ok(())
 }

@@ -32,7 +32,7 @@ curl --fail -H 'Authorization: Bearer local-demo-key' http://127.0.0.1:5266/api/
 cargo run -p guyu-cli -- doctor
 ```
 
-要提交点播任务，按指南构建扩展、配置所选方案并批准所需能力。 [运行第一次点播](website/src/content/docs/quickstart.md) · [部署](website/src/content/docs/deployment.md)
+要提交点播任务，按指南构建扩展、配置所选方案并批准所需能力。改完扩展不必重启宿主，见[本地开发热更新](website/src/content/docs/extensions.md#本地开发热更新)。 [运行第一次点播](website/src/content/docs/quickstart.md) · [部署](website/src/content/docs/deployment.md)
 
 ## 参与贡献
 
