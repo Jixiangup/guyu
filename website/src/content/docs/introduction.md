@@ -53,7 +53,7 @@ updated: 2026.12.07
 | `publisher` | `publisher-openlist` | 把成品经 OpenList 送到媒体库所在的机器 |
 | `notifier` | `notifier-jellyfin` | 触发扫描 + 验证已索引 |
 
-新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 丢进 `dist/extensions/`，宿主重启后注册。使用前把它加入方案，再配置并批准能力。细节见[扩展开发](/docs/extensions/)；怎么写接入方见[接入方开发指南](/docs/integration/)。
+新增一种能力 = 编一个 `.wasm` 组件 + 一份 `manifest.yaml` 丢进 `dist/extensions/`，再让宿主重新加载（控制台「重新加载扩展」或 `POST /api/v1/extensions/reload`）后注册；重启宿主也会重新扫描。使用前把它加入方案，再配置并批准能力。细节见[扩展开发](/docs/extensions/)；怎么写接入方见[接入方开发指南](/docs/integration/)。
 
 ## 接下来读什么
 

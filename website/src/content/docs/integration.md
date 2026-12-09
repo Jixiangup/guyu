@@ -530,7 +530,7 @@ curl -s -X PATCH -H "Authorization: Bearer $GUYU_API_KEY" \
 
 通过 `GET /api/v1/extensions` 分页列出已加载的扩展。扩展详情 `/api/v1/extensions/{extension_id}` 返回配置声明和当前可批准范围。用 `/config-status` 查询生效值与秘密字段的设置状态，再用 `PATCH` 更新 `/config`。`GET` 与 `PUT` 可读取或整体替换 `/grants`，配置 URL 后仍需明确批准对应主机。 [配置与批准流程](/docs/configuration/#配置并批准扩展)
 
-从 `GET /api/v1/store-extensions` 浏览商店目录，在 `/api/v1/store-extensions/{extension_id}` 查看版本与兼容性。向 `/api/v1/store-extensions/{extension_id}/install` 提交 `{"version":"<目录中的版本>"}`。宿主校验并安装指定版本，返回 201 和 `restart_required`。重启后用已加载的扩展列表确认，再配置和批准能力。 [API 参考](/api/)
+从 `GET /api/v1/store-extensions` 浏览商店目录，在 `/api/v1/store-extensions/{extension_id}` 查看版本与兼容性。向 `/api/v1/store-extensions/{extension_id}/install` 提交 `{"version":"<目录中的版本>"}`。宿主校验、写入并在内存中激活指定版本，成功返回 201 和 `InstallResult`（含 `instance_id`、`revision`），扩展当场生效，不需要重启；失败时回滚并返回 409、422 或 500。之后配置并批准能力即可。 [API 参考](/api/)
 
 ### 连通性测试
 

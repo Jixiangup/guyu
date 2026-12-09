@@ -55,7 +55,7 @@ cargo build --release --locked -p guyu
 | 变量 | 部署时注意 |
 | --- | --- |
 | `STATE_DIR` | 持久保存 SQLite 数据，包括任务、配置和能力批准。升级前备份。 |
-| `EXTENSIONS_DIR` | 每个扩展一个子目录，保留 `manifest.yaml` 与对应的 `.wasm` 组件。替换后用 `doctor` 自检并重启宿主。 |
+| `EXTENSIONS_DIR` | 每个扩展一个子目录，保留 `manifest.yaml` 与对应的 `.wasm` 组件。替换后用 `doctor` 自检，再通过控制台「重新加载扩展」或 `POST /api/v1/extensions/reload` 让宿主重扫并激活；也可以重启宿主。 |
 | `STAGING_DIR` | 下载暂存目录，需要写权限和足够的磁盘空间。 |
 | `MEDIA_ROOT` | 媒体库目录，需要写权限。与 Jellyfin 共享磁盘时，两端可使用不同的挂载路径。 |
 

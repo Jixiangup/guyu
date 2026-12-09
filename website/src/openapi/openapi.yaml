@@ -20,15 +20,19 @@ info:
     - 错误统一为 `{"error": {"code", "message", "details"}}`；
     - 列表统一为游标分页 `{"items", "limit", "cursor", "next_cursor"}`；
     - 批量操作是显式命令资源，逐条返回结果；
-    - 扩展目录有修订号：扩展列表响应带 `revision`，扩展相关写请求可带可选请求头
-      `x-guyu-catalog-revision`；与当前修订号不一致时返回 409 `extension_catalog_changed`，
-      重新读取目录后再重试。
+    - 扩展目录版本是 `(instance_id, revision)`：`instance_id` 每次宿主启动都会变化，
+      `revision` 只在同一实例内单调递增、重启后从 1 重新开始。所有已激活扩展目录的响应都带
+      `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 两个响应头；读接口可用
+      `instance`、`revision` 查询参数，写接口可用同名请求头，两者必须同时提供或同时省略。
+      与当前版本不一致时返回 409 `extension_catalog_changed`，`error.details` 为
+      `{instance_id, revision}`；重新读取目录后再重试。
 
     通用约定：
 
     - 认证：除 `GET /healthz` 外，`/api/v1/*` 都要 `Authorization: Bearer <GUYU_API_KEY>`。
       `GUYU_API_KEY` 默认 `guyu`，仅用于本机回环开发。修改生效的 Key 后，客户端需更新请求头。
-    - 请求体上限 1 MiB，超出返回 413 `payload_too_large`。
+    - 默认请求体上限 1 MiB，超出返回 413 `payload_too_large`；`POST /api/v1/extensions/publish`
+      单独放开到 64 MiB，413 文案按该接口实际上限说明。
     - 宿主不启用 CORS。浏览器通过同源反向代理访问，由客户端发送 `Authorization`，代理原样转发。
     - 限流：每个 token 固定窗口 60 秒 600 次。批量接口每个元素单独计一次。
       超限返回 429 与 `Retry-After`；批量里的单条超限是该条 429，
@@ -62,7 +66,7 @@ tags:
   - name: 配置
     description: 宿主和扩展的配置、默认方案、能力批准以及外部服务连通性测试。保存进 SQLite 并立即生效，无需重启。
   - name: 扩展目录
-    description: 已激活扩展目录的订阅、本地发布与重载。目录修订号（`x-guyu-catalog-revision`）让列表、详情和写请求落在同一份宿主内存快照上。
+    description: 已激活扩展目录的订阅、本地发布与重载。目录版本由宿主实例号与实例内修订号共同组成，两者一起让列表、详情和写请求落在同一份宿主内存快照上。
   - name: 元信息
     description: 健康检查。这类探针接口不带版本前缀，见各接口说明。
 
@@ -852,17 +856,21 @@ paths:
       description: |
         按扩展名升序分页返回清单声明。可批准的当前范围见扩展详情。
 
-        响应的 `revision` 是本页所属的扩展目录修订号；翻页时把它作为 `revision` 查询参数原样传回，
-        宿主会拒绝跨修订号的请求，保证一页数据来自同一份内存快照。响应头 `x-guyu-catalog-revision`
-        与 `revision` 相同。
+        响应带当前目录版本的两个响应头：`x-guyu-catalog-instance` 与 `x-guyu-catalog-revision`；
+        响应体的 `instance_id` 与 `revision` 与它们相同。翻页时把 `instance_id`、`revision`
+        作为 `instance`、`revision` 查询参数原样传回，宿主会拒绝跨目录版本的请求，保证一页数据
+        来自同一份内存快照。两个查询参数必须同时提供或同时省略。
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/CatalogInstanceQuery'
         - $ref: '#/components/parameters/CatalogRevisionQuery'
       responses:
         '200':
           description: 扩展声明列表，不含生效配置。
           headers:
+            x-guyu-catalog-instance:
+              $ref: '#/components/headers/CatalogInstance'
             x-guyu-catalog-revision:
               $ref: '#/components/headers/CatalogRevision'
           content:
@@ -883,6 +891,7 @@ paths:
                     limit: 20
                     cursor: null
                     next_cursor: null
+                    instance_id: 5f0c9e7a4b2d1c30
                     revision: 7
         '400':
           $ref: '#/components/responses/InvalidQuery'
@@ -901,20 +910,26 @@ paths:
       operationId: getExtension
       summary: 读取扩展声明和可批准的能力范围
       description: |
-        响应头 `x-guyu-catalog-revision` 带上当前目录修订号。可传 `revision` 查询参数要求
-        声明来自指定修订号；不匹配时返回 409 `extension_catalog_changed`，应重新读取目录后重试。
+        响应头 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 带上当前目录版本。
+        可传 `instance`、`revision` 查询参数要求声明来自指定目录版本；不匹配或只提供一个时
+        分别返回 409 `extension_catalog_changed` 与 400 `invalid_field`，应重新读取目录后重试。
       parameters:
+        - $ref: '#/components/parameters/CatalogInstanceQuery'
         - $ref: '#/components/parameters/CatalogRevisionQuery'
       responses:
         '200':
           description: 扩展声明含当前可批准的能力和域名。
           headers:
+            x-guyu-catalog-instance:
+              $ref: '#/components/headers/CatalogInstance'
             x-guyu-catalog-revision:
               $ref: '#/components/headers/CatalogRevision'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExtensionDeclaration'
+        '400':
+          $ref: '#/components/responses/InvalidQuery'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -942,9 +957,11 @@ paths:
       summary: 替换扩展的保存值
       description: |
         缺失、空字符串或 null 移除该项保存值。配置必须符合扩展声明。
-        可带 `x-guyu-catalog-revision` 请求头；与当前目录修订号不一致时返回 409
-        `extension_catalog_changed`，应先重新读取目录再重试。
+        可带 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头；两者必须同时提供或
+        同时省略。与当前目录版本不一致时返回 409 `extension_catalog_changed`，
+        `error.details` 为 `{instance_id, revision}`，应先重新读取目录再重试。
       parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
         - $ref: '#/components/parameters/CatalogRevisionHeader'
       requestBody:
         required: true
@@ -976,9 +993,11 @@ paths:
         提交字段到值的 JSON 对象。省略字段保留原值，`null` 删除该字段的保存值，恢复默认或兼容配置来源。
         空对象返回当前状态。任何字段校验失败时，本次请求的全部修改都不会保存。
         用于替换秘密字段的值只出现在请求里，响应返回该字段是否设置。
-        可带 `x-guyu-catalog-revision` 请求头；与当前目录修订号不一致时返回 409
-        `extension_catalog_changed`，应先重新读取目录再重试。
+        可带 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头；两者必须同时提供或
+        同时省略。与当前目录版本不一致时返回 409 `extension_catalog_changed`，
+        `error.details` 为 `{instance_id, revision}`，应先重新读取目录再重试。
       parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
         - $ref: '#/components/parameters/CatalogRevisionHeader'
       requestBody:
         required: true
@@ -1051,9 +1070,11 @@ paths:
       summary: 替换扩展的能力批准
       description: |
         提交空对象撤销全部能力。域名必须在扩展声明的当前范围内。
-        可带 `x-guyu-catalog-revision` 请求头；与当前目录修订号不一致时返回 409
-        `extension_catalog_changed`，应先重新读取目录再重试。
+        可带 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头；两者必须同时提供或
+        同时省略。与当前目录版本不一致时返回 409 `extension_catalog_changed`，
+        `error.details` 为 `{instance_id, revision}`，应先重新读取目录再重试。
       parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
         - $ref: '#/components/parameters/CatalogRevisionHeader'
       requestBody:
         required: true
@@ -1087,13 +1108,20 @@ paths:
       operationId: runExtensionAction
       summary: 执行扩展声明的动作
       description: |
-        整个请求使用同一份扩展快照。可带 `x-guyu-catalog-revision` 请求头；与当前目录修订号
-        不一致时返回 409 `extension_catalog_changed`。
+        整个请求使用同一份扩展快照。可带 `x-guyu-catalog-instance` 与
+        `x-guyu-catalog-revision` 请求头；两者必须同时提供或同时省略。与当前目录版本不一致时
+        返回 409 `extension_catalog_changed`，`error.details` 为 `{instance_id, revision}`。
       parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
         - $ref: '#/components/parameters/CatalogRevisionHeader'
       responses:
         '200':
-          description: 动作执行结果。
+          description: 动作执行结果。响应头带当前扩展目录版本。
+          headers:
+            x-guyu-catalog-instance:
+              $ref: '#/components/headers/CatalogInstance'
+            x-guyu-catalog-revision:
+              $ref: '#/components/headers/CatalogRevision'
           content:
             application/json:
               schema:
@@ -1101,6 +1129,8 @@ paths:
                 required: [result]
                 properties:
                   result: { type: string }
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -1117,41 +1147,38 @@ paths:
       summary: 订阅扩展目录变更（SSE）
       description: |
         鉴权的扩展目录事件流。响应是 `text/event-stream`，每条消息的 `event` 都是 `catalog`，
-        `data` 是 `ExtensionCatalogSnapshot` 或 `ExtensionCatalogChange` 的 JSON。
+        `data` 是一份完整的 `ExtensionCatalogSnapshot` JSON。
 
-        连接建立后先发一条当前目录快照（`ExtensionCatalogSnapshot`），之后目录每次成功激活新集合
-        都发一条变更（`ExtensionCatalogChange`），`revision` 递增。客户端应按 `revision` 丢弃晚到的旧通知。
+        连接建立（首连或断线重连）时立即发送当前完整快照；之后每次目录成功激活新集合都再发送
+        一份新的完整快照，不发送增量。快照带 `instance_id` 与 `revision`：`instance_id` 每次宿主
+        启动变化，`revision` 只在同一实例内递增，重启后从 1 重新开始。客户端必须按
+        `(instance_id, revision)` 去重，不能跨实例或跨重启比较 `revision`。
 
-        通知只含扩展名、展示名、是否在侧栏显示以及版本号，不含配置值、凭据和宿主路径。
-        每条消息带本连接内递增的 `id`（从 1 开始），它不跨连接，所以不支持 `Last-Event-ID` 续传；
-        断线重连后重新发快照，客户端要容忍重复通知。每 15 秒发一条以 `:` 开头的心跳注释，
-        防止中间层因空闲断开连接。
+        快照只含扩展名、展示名、是否在侧栏显示以及版本号，不含配置值、凭据和宿主路径。
+        消息不带 `id`，不支持按事件 ID 续传；重连后服务端重新发送完整快照。
+        每 15 秒发一条以 `:` 开头的心跳注释，防止中间层因空闲断开连接。
 
-        没有变化时不发事件。旧宿主没有这个端点，请求返回 404 `route_not_found`，
-        客户端应降级为手动刷新。
+        没有变化时不发事件。
       responses:
         '200':
           description: 扩展目录事件流，连接保持打开。
           x-event-data:
-            description: 每条 `data` 的 JSON 形状按事件顺序变化：首条是快照，之后都是变更。
+            description: 每条 `data` 都是完整的 `ExtensionCatalogSnapshot`，没有增量或变更事件。
             oneOf:
               - $ref: '#/components/schemas/ExtensionCatalogSnapshot'
-              - $ref: '#/components/schemas/ExtensionCatalogChange'
           content:
             text/event-stream:
               schema:
                 type: string
-                description: '由 `event: catalog`、`id` 与 `data` 行组成的 SSE 消息流；首个 `data` 是 `ExtensionCatalogSnapshot`，之后是 `ExtensionCatalogChange`。'
+                description: '由 `event: catalog` 与 `data` 行组成的 SSE 消息流，每个 `data` 都是完整的 `ExtensionCatalogSnapshot`；没有 `id` 行。'
               examples:
                 stream:
                   value: |
                     event: catalog
-                    id: 1
-                    data: {"revision":7,"extensions":[{"name":"search-pansou","label":"PanSou 搜索","page":true,"version":"0.1.0"}]}
+                    data: {"instance_id":"5f0c9e7a4b2d1c30","revision":7,"extensions":[{"name":"search-pansou","label":"PanSou 搜索","page":true,"version":"0.1.0"}]}
 
                     event: catalog
-                    id: 2
-                    data: {"revision":8,"changed":["search-pansou"],"removed":[]}
+                    data: {"instance_id":"5f0c9e7a4b2d1c30","revision":8,"extensions":[{"name":"search-pansou","label":"PanSou 搜索","page":true,"version":"0.1.1"}]}
 
                     :
         '401':
@@ -1171,20 +1198,24 @@ paths:
       description: |
         把本机构建好的完整包提交给运行中的宿主：`manifest` 是 `manifest.yaml` 的完整文本，
         `wasm` 是 WASM 组件的标准 base64 编码。宿主先做预检（ABI、组件可实例化、同名契约、
-        默认扩展、已保存配置、能力批准和全部已保存方案），通过后原子替换安装目录并立即激活，
-        不需要重启宿主。
+        默认扩展、已保存配置、能力批准和全部已保存方案），再把完整包写入安装目录并在内存中激活，
+        全程在发布临界区内完成，不需要重启宿主。
+
+        只有磁盘写入与内存激活都成功才返回 201，响应里已经带有新包的 `instance_id`、`revision`
+        与 `content_hash`。任何一步失败都会回滚到上一版：目录版本冲突（含提交临界区里复核到的
+        版本变化）返回 409 `extension_catalog_changed`，其他预检失败返回 422，存储或回滚失败
+        返回 500。失败时不会留下「已落盘但未激活」的中间态。
 
         同名替换要求扩展契约不变：`kind`、`input`、`output`、`produces`、`accepts` 任一变化
-        返回 422 `extension_contract_changed`。其他预检失败按错误码返回 422 或 409，此时磁盘和
-        内存都保持原样，上一版继续可用。
-
-        已落盘但内存激活失败时仍返回 201，`activated` 为 `false`、`error` 给出原因；
-        可用 `POST /api/v1/extensions/reload` 或重启宿主重试。
+        返回 422 `extension_contract_changed`。
 
         相同内容重复发布是幂等的：`changed` 为 `false`，目录修订号不变，也不发目录事件。
 
-        请求体上限 64 MiB（只对本路由放开，其他接口仍是 1 MiB），超限返回 413 `payload_too_large`。
+        可带 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头复核目录版本，两者必须
+        同时提供或同时省略。请求体上限 64 MiB（只对本路由放开，其他接口仍是 1 MiB），超限返回
+        413 `payload_too_large`，文案按 64 MiB 说明。
       parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
         - $ref: '#/components/parameters/CatalogRevisionHeader'
       requestBody:
         required: true
@@ -1206,11 +1237,13 @@ paths:
                   version: 0.1.0
       responses:
         '201':
-          description: 已通过预检并写入安装目录。`activated` 为 `false` 时表示已落盘但未激活，`error` 给出原因。
+          description: 磁盘写入与内存激活都已成功，新版本已经生效。
           headers:
             Location:
               description: 已发布的扩展资源路径，形如 `/api/v1/extensions/search-pansou`。
               schema: { type: string }
+            x-guyu-catalog-instance:
+              $ref: '#/components/headers/CatalogInstance'
             x-guyu-catalog-revision:
               $ref: '#/components/headers/CatalogRevision'
           content:
@@ -1218,24 +1251,27 @@ paths:
               schema:
                 $ref: '#/components/schemas/PublishExtensionResult'
               examples:
-                activated:
+                published:
                   value:
                     name: search-pansou
                     version: 0.1.0
                     content_hash: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+                    instance_id: 5f0c9e7a4b2d1c30
                     revision: 8
-                    activated: true
                     changed: true
-                publishedNotActive:
+                unchanged:
                   value:
                     name: search-pansou
+                    version: 0.1.0
                     content_hash: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-                    revision: 7
-                    activated: false
-                    changed: true
-                    error: 激活扩展 search-pansou 失败：实例化被宿主拒绝
+                    instance_id: 5f0c9e7a4b2d1c30
+                    revision: 8
+                    changed: false
         '400':
-          description: 请求体不是合法 JSON、缺少 `manifest`/`wasm`、出现未知字段，或 `wasm` 不是合法 base64。`error.code` 为 `invalid_json`、`missing_field` 或 `invalid_field`。
+          description: |
+            请求体不是合法 JSON、缺少 `manifest`/`wasm`、出现未知字段、`wasm` 不是合法 base64，
+            或目录版本请求头只提供了 `x-guyu-catalog-instance`/`x-guyu-catalog-revision` 之一。
+            `error.code` 为 `invalid_json`、`missing_field` 或 `invalid_field`。
           content:
             application/json:
               schema:
@@ -1244,29 +1280,39 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '409':
           description: |
-            与当前目录状态冲突。`error.code` 为 `extension_catalog_changed`（请求头里的修订号已过期）
+            与当前目录状态冲突，磁盘与内存均已回滚到调用前的版本。`error.code` 为
+            `extension_catalog_changed`（请求头里的目录版本已过期，或提交临界区复核时发现版本变化）
             或 `duplicate_extension`（包内扩展名与安装目录中其他扩展重复）。
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               examples:
+                catalogChanged:
+                  value:
+                    error:
+                      code: extension_catalog_changed
+                      message: 扩展目录已变化（当前实例 5f0c9e7a4b2d1c30 修订 8），请重新读取目录后重试
+                      details:
+                        instance_id: 5f0c9e7a4b2d1c30
+                        revision: 8
                 duplicate:
                   value:
                     error:
                       code: duplicate_extension
                       message: 扩展 search-pansou 与安装目录中的其他扩展重名
         '413':
-          description: 请求体超过本路由的 64 MiB 上限。`error.code` 为 `payload_too_large`。
+          description: 请求体超过本路由的 64 MiB 上限。`error.code` 为 `payload_too_large`，文案按该上限说明。
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
           description: |
-            预检发现包或已保存状态不兼容，磁盘与内存都没有变化。`error.code` 为
-            `extension_contract_changed`、`default_conflict`、`incompatible_abi`、`invalid_package`、
-            `incompatible_config`、`incompatible_grant` 或 `incompatible_profile`。
+            预检发现包或已保存状态不兼容，磁盘与内存都保持调用前的版本，上一版继续可用。
+            `error.code` 为 `extension_contract_changed`、`default_conflict`、`incompatible_abi`、
+            `invalid_package`、`incompatible_config`、`incompatible_grant` 或
+            `incompatible_profile`。
           content:
             application/json:
               schema:
@@ -1289,7 +1335,13 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
-          $ref: '#/components/responses/InternalError'
+          description: |
+            存储或回滚失败，例如安装目录不可写、回滚日志/备份操作失败。`error.code` 为
+            `internal_error`。响应不会暴露路径或堆栈；宿主日志会说明现场，需要人工检查安装目录。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/v1/extensions/reload:
     post:
@@ -1297,15 +1349,22 @@ paths:
       operationId: reloadExtensions
       summary: 重新扫描安装目录并激活
       description: |
-        重新扫描安装目录，把磁盘上的完整包重新预检并激活，返回每个发生变化的扩展。
-        用于发布后恢复、崩溃恢复或手动重试激活。
+        重新扫描安装目录，把磁盘上的完整包逐项预检并激活，返回本次成功激活并改变目录的扩展。
+        整个扫描与激活在发布临界区内执行，进入前先复核目录版本；单个扩展无法激活时不会中断
+        整体扫描：该扩展不进入返回结果，宿主日志记一条 `warn`，其余扩展继续处理。
 
-        没有变化时 `extensions` 为空数组、`revision` 不变。单个扩展预检或激活失败不会中断整体
-        扫描：该扩展的结果里 `activated` 为 `false`、`error` 给出原因，磁盘上的包保留。
+        没有变化时 `extensions` 为空数组、`revision` 不变。可带 `x-guyu-catalog-instance` 与
+        `x-guyu-catalog-revision` 请求头复核目录版本，两者必须同时提供或同时省略；不一致返回
+        409 `extension_catalog_changed`。重扫或恢复磁盘发布失败返回 500。
+      parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
+        - $ref: '#/components/parameters/CatalogRevisionHeader'
       responses:
         '200':
-          description: 重扫与激活结果。
+          description: 重扫与激活结果。`instance_id`/`revision` 是处理完成后的目录版本。
           headers:
+            x-guyu-catalog-instance:
+              $ref: '#/components/headers/CatalogInstance'
             x-guyu-catalog-revision:
               $ref: '#/components/headers/CatalogRevision'
           content:
@@ -1315,20 +1374,38 @@ paths:
               examples:
                 changed:
                   value:
+                    instance_id: 5f0c9e7a4b2d1c30
                     revision: 8
                     extensions:
                       - name: search-pansou
                         version: 0.1.0
                         content_hash: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+                        instance_id: 5f0c9e7a4b2d1c30
                         revision: 8
-                        activated: true
                         changed: true
+                unchanged:
+                  value:
+                    instance_id: 5f0c9e7a4b2d1c30
+                    revision: 8
+                    extensions: []
+        '400':
+          description: 目录版本请求头只提供了 `x-guyu-catalog-instance`/`x-guyu-catalog-revision` 之一，`error.code` 为 `invalid_field`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/CatalogChanged'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
-          $ref: '#/components/responses/InternalError'
+          description: 重扫安装目录、恢复未完成的磁盘发布或读取生效配置失败。`error.code` 为 `internal_error`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/v1/store-extensions:
     get:
@@ -1390,10 +1467,18 @@ paths:
       operationId: installStoreExtension
       summary: 安装商店扩展的指定版本
       description: |
-        宿主下载并校验产物，写入安装目录后立即尝试激活。成功时不需要重启宿主，
-        返回 `restart_required: false`；文件已落盘但内存激活失败时返回 `restart_required: true`
-        与 `activation_error`，可用 `POST /api/v1/extensions/reload` 或重启宿主重试。
-        安装后按提示保存配置并批准所需能力。
+        宿主下载并校验产物，写入安装目录并在内存中激活，不需要重启宿主。成功返回 201，结果里
+        已经带有安装后的 `instance_id` 与 `revision`，扩展当场生效，可直接保存配置并批准能力。
+
+        只有磁盘写入与内存激活都成功才返回成功；失败行为与本地发布相同：目录版本冲突返回
+        409 `extension_catalog_changed`，已安装或重名返回 409，其他预检失败返回 422，存储或
+        回滚失败返回 500。失败时回滚磁盘与内存，不会留下「已落盘但未激活」的中间态。
+
+        可带 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头复核目录版本，两者必须
+        同时提供或同时省略。
+      parameters:
+        - $ref: '#/components/parameters/CatalogInstanceHeader'
+        - $ref: '#/components/parameters/CatalogRevisionHeader'
       requestBody:
         required: true
         content:
@@ -1406,17 +1491,34 @@ paths:
                 version: { type: string }
       responses:
         '201':
-          description: 扩展已写入安装目录并尝试激活。`restart_required` 与 `activation_error` 说明内存激活结果。
+          description: 扩展已写入安装目录、已在内存中激活，并已生效。
           headers:
             Location:
               description: 商店扩展资源的路径 `/api/v1/store-extensions/{extension_id}`。
               schema: { type: string }
+            x-guyu-catalog-instance:
+              $ref: '#/components/headers/CatalogInstance'
+            x-guyu-catalog-revision:
+              $ref: '#/components/headers/CatalogRevision'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StoreExtensionInstallResult'
+              examples:
+                installed:
+                  value:
+                    name: search-pansou
+                    version: 0.1.0
+                    instance_id: 5f0c9e7a4b2d1c30
+                    revision: 8
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: |
+            请求体不是合法 JSON、缺少 `version` 或出现未知字段，或目录版本请求头只提供了
+            `x-guyu-catalog-instance`/`x-guyu-catalog-revision` 之一。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -1426,7 +1528,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: 该扩展已经安装（`extension_already_installed`）。
+          description: |
+            与当前目录状态冲突。`error.code` 为 `extension_already_installed`（该扩展已激活）、
+            `duplicate_extension`（安装目录已有同名扩展）或 `extension_catalog_changed`（目录版本已变化）。
+            失败时磁盘与内存都回滚到调用前。
           content:
             application/json:
               schema:
@@ -1434,7 +1539,11 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '422':
-          description: 所选版本与宿主不兼容（`incompatible_extension`）。
+          description: |
+            所选版本无法安装或激活。`error.code` 为 `incompatible_extension`（所选版本与宿主 ABI
+            不兼容）、`incompatible_abi`、`invalid_package`、`extension_contract_changed`、
+            `default_conflict`、`incompatible_config`、`incompatible_grant` 或
+            `incompatible_profile`。失败时磁盘与内存都回滚到调用前。
           content:
             application/json:
               schema:
@@ -1442,7 +1551,13 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
-          $ref: '#/components/responses/InternalError'
+          description: |
+            存储或回滚失败，例如安装目录不可写、回滚日志/备份操作失败。`error.code` 为
+            `internal_error`，宿主日志会说明现场，需要人工检查安装目录。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '502':
           $ref: '#/components/responses/UpstreamUnavailable'
 
@@ -1755,34 +1870,70 @@ components:
         type: string
         maxLength: 255
 
+    CatalogInstanceQuery:
+      name: instance
+      in: query
+      required: false
+      description: |
+        预期的宿主进程实例号，通常取自上一次目录响应的 `instance_id` 或响应头
+        `x-guyu-catalog-instance`。不传表示不校验；与 `revision` 必须同时提供或同时省略，
+        只提供一个返回 400 `invalid_field`。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: '^[A-Za-z0-9_-]+$'
+
     CatalogRevisionQuery:
       name: revision
       in: query
       required: false
       description: |
-        预期的扩展目录修订号，通常取自上一次列表响应的 `revision`。不传表示不校验；
-        提供但与当前修订号不一致时返回 409 `extension_catalog_changed`，
-        `error.details.current_revision` 为当前值。重新读取目录后用新值重试。
+        预期的目录修订号，通常取自上一次目录响应的 `revision`。不传表示不校验；与 `instance`
+        必须同时提供或同时省略，只提供一个返回 400 `invalid_field`。提供但与当前目录版本不一致
+        （实例号或修订号任一不同）时返回 409 `extension_catalog_changed`，
+        `error.details` 为 `{instance_id, revision}`。重新读取目录后用新值重试。
       schema:
         type: integer
         format: int64
         minimum: 0
+
+    CatalogInstanceHeader:
+      name: x-guyu-catalog-instance
+      in: header
+      required: false
+      description: |
+        预期的宿主进程实例号，取控制台当前持有的值。与 `x-guyu-catalog-revision` 必须同时提供或
+        同时省略，只提供一个返回 400 `invalid_field`；与当前目录版本不一致时返回 409
+        `extension_catalog_changed`，`error.details` 为 `{instance_id, revision}`。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: '^[A-Za-z0-9_-]+$'
 
     CatalogRevisionHeader:
       name: x-guyu-catalog-revision
       in: header
       required: false
       description: |
-        预期的扩展目录修订号，取控制台当前持有的值。不传表示不校验；提供但与当前修订号不一致时
-        返回 409 `extension_catalog_changed`，`error.details.current_revision` 为当前值。
+        预期的目录修订号，取控制台当前持有的值。与 `x-guyu-catalog-instance` 必须同时提供或
+        同时省略，只提供一个返回 400 `invalid_field`；与当前目录版本不一致（实例号或修订号任一
+        不同）时返回 409 `extension_catalog_changed`，`error.details` 为 `{instance_id, revision}`。
       schema:
         type: integer
         format: int64
         minimum: 0
 
   headers:
+    CatalogInstance:
+      description: 生成该响应的宿主进程实例号。宿主每次启动都会变化，跨重启没有可比性。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
     CatalogRevision:
-      description: 本响应对应的扩展目录修订号。目录每次成功激活新集合后递增。
+      description: 本响应对应的实例内目录修订号。同一实例内每次成功激活新集合后递增，宿主重启后从 1 重新开始。
       schema:
         type: integer
         format: int64
@@ -1797,8 +1948,10 @@ components:
             $ref: '#/components/schemas/Profile'
 
     ExtensionConfig:
-      description: 扩展的生效配置，省略 `secret` 字段。响应头带当前扩展目录修订号。
+      description: 扩展的生效配置，省略 `secret` 字段。响应头带当前扩展目录版本。
       headers:
+        x-guyu-catalog-instance:
+          $ref: '#/components/headers/CatalogInstance'
         x-guyu-catalog-revision:
           $ref: '#/components/headers/CatalogRevision'
       content:
@@ -1809,8 +1962,10 @@ components:
               type: [string, number, boolean]
 
     ExtensionConfigStatus:
-      description: 生效的扩展配置和秘密字段的设置状态。响应头带当前扩展目录修订号。
+      description: 生效的扩展配置和秘密字段的设置状态。响应头带当前扩展目录版本。
       headers:
+        x-guyu-catalog-instance:
+          $ref: '#/components/headers/CatalogInstance'
         x-guyu-catalog-revision:
           $ref: '#/components/headers/CatalogRevision'
       content:
@@ -1819,8 +1974,10 @@ components:
             $ref: '#/components/schemas/ExtensionConfigStatus'
 
     ExtensionGrants:
-      description: 扩展已保存的能力批准。响应头带当前扩展目录修订号。
+      description: 扩展已保存的能力批准。响应头带当前扩展目录版本。
       headers:
+        x-guyu-catalog-instance:
+          $ref: '#/components/headers/CatalogInstance'
         x-guyu-catalog-revision:
           $ref: '#/components/headers/CatalogRevision'
       content:
@@ -1910,7 +2067,7 @@ components:
                     colour: 未知字段
 
     InvalidQuery:
-      description: 查询参数无效。`error.code` 为 `invalid_cursor`（游标无效）或 `invalid_field`（例如 `status` 不是合法调度状态、仍传了已删除的 `stage`，或 `revision` 不是非负整数）。
+      description: 查询参数无效。`error.code` 为 `invalid_cursor`（游标无效）或 `invalid_field`（例如 `status` 不是合法调度状态、仍传了已删除的 `stage`、`revision` 不是非负整数、`instance` 格式不合法，或 `instance`/`revision` 只提供了一个）。
       content:
         application/json:
           schema:
@@ -1955,9 +2112,10 @@ components:
 
     CatalogChanged:
       description: |
-        扩展目录修订号已经变化。`error.code` 为 `extension_catalog_changed`，
-        `error.details.current_revision` 是当前修订号。先重新读取目录（`GET /api/v1/extensions`
-        或目录事件流），再用新修订号重试原请求。
+        扩展目录版本已经变化。`error.code` 为 `extension_catalog_changed`，
+        `error.details.instance_id` 与 `error.details.revision` 是当前目录版本。先重新读取目录
+        （`GET /api/v1/extensions` 或目录事件流），再用新版本重试原请求。不能跨宿主实例比较
+        `revision`；宿主重启后 `instance_id` 会变化，应在 `instance_id` 不同时直接采信新版本。
       content:
         application/json:
           schema:
@@ -1967,9 +2125,10 @@ components:
               value:
                 error:
                   code: extension_catalog_changed
-                  message: 扩展目录已更新（当前修订 8），请重新读取目录后重试
+                  message: 扩展目录已变化（当前实例 5f0c9e7a4b2d1c30 修订 8），请重新读取扩展列表后重试
                   details:
-                    current_revision: 8
+                    instance_id: 5f0c9e7a4b2d1c30
+                    revision: 8
 
     MethodNotAllowed:
       description: 路径存在但不支持该方法。`error.code` 为 `method_not_allowed`，`Allow` 头列出支持的方法。
@@ -1991,7 +2150,9 @@ components:
                   message: 该路径不支持 PUT
 
     PayloadTooLarge:
-      description: 请求体超过 1 MiB。`error.code` 为 `payload_too_large`。
+      description: |
+        请求体超过接口允许的上限。默认接口是 1 MiB；`POST /api/v1/extensions/publish` 单独放开到
+        64 MiB。`error.code` 为 `payload_too_large`，`message` 按该接口实际生效的上限生成。
       content:
         application/json:
           schema:
@@ -2002,6 +2163,11 @@ components:
                 error:
                   code: payload_too_large
                   message: 请求体超过 1 MiB 上限
+            publishTooBig:
+              value:
+                error:
+                  code: payload_too_large
+                  message: 请求体超过 64 MiB 上限
 
     UnprocessableContent:
       description: |
@@ -2607,7 +2773,7 @@ components:
 
     ExtensionList:
       type: object
-      required: [items, limit, cursor, next_cursor, revision]
+      required: [items, limit, cursor, next_cursor, instance_id, revision]
       properties:
         items:
           type: array
@@ -2622,11 +2788,17 @@ components:
         next_cursor:
           type: [string, 'null']
           description: 下一页游标，末页为 `null`。
+        instance_id:
+          type: string
+          description: 本页所属的宿主进程实例号。宿主重启后会变化。
+          examples: ['5f0c9e7a4b2d1c30']
         revision:
           type: integer
           format: int64
           minimum: 0
-          description: 本页所属的扩展目录修订号。翻页时把它作为 `revision` 查询参数原样传回。
+          description: |
+            本页所属的实例内目录修订号。翻页时把 `instance_id` 与它作为 `instance`、`revision`
+            查询参数原样传回；不能跨宿主实例或跨重启比较修订号。
 
     ExtensionSummary:
       type: object
@@ -2652,42 +2824,26 @@ components:
 
     ExtensionCatalogSnapshot:
       type: object
-      description: 建立目录订阅时下发的完整快照。
-      required: [revision, extensions]
+      description: |
+        一份完整目录快照。SSE 首连、断线重连与每次目录变化都下发该结构，客户端按
+        `(instance_id, revision)` 去重；不同实例或重启前后的修订号没有可比性。
+      required: [instance_id, revision, extensions]
       properties:
+        instance_id:
+          type: string
+          description: 生成这份快照的宿主进程实例号。宿主重启后会变化。
+          examples: ['5f0c9e7a4b2d1c30']
         revision:
           type: integer
           format: int64
           minimum: 0
-          description: 生成这份快照时的目录修订号。
+          description: 生成这份快照时的实例内目录修订号；宿主重启后从 1 重新开始。
           examples: [7]
         extensions:
           type: array
           description: 按扩展名升序排列的已激活扩展。
           items:
             $ref: '#/components/schemas/ExtensionSummary'
-
-    ExtensionCatalogChange:
-      type: object
-      description: 一次目录变更。客户端应按修订号丢弃晚到的旧通知。
-      required: [revision, changed, removed]
-      properties:
-        revision:
-          type: integer
-          format: int64
-          minimum: 0
-          description: 变更后的目录修订号，只会递增。
-          examples: [8]
-        changed:
-          type: array
-          description: 新增或内容发生变化的扩展名。
-          items: { type: string }
-          examples: [['search-pansou']]
-        removed:
-          type: array
-          description: 被移除的扩展名。删除安装目录不等于卸载，只有宿主重新加载后才会出现在这里。
-          items: { type: string }
-          examples: [[]]
 
     PublishExtensionRequest:
       type: object
@@ -2717,8 +2873,10 @@ components:
 
     PublishExtensionResult:
       type: object
-      description: 本地发布或重载的结果。`activated == false` 表示包已通过预检并可能已落盘，但内存激活失败。
-      required: [name, content_hash, revision, activated, changed]
+      description: |
+        本地发布或重载中一个扩展的激活结果。成功返回意味着磁盘与内存都已提交；失败通过
+        HTTP 错误返回，不进入该结构。
+      required: [name, content_hash, instance_id, revision, changed]
       properties:
         name:
           type: string
@@ -2732,39 +2890,39 @@ components:
           type: string
           description: 完整包内容的 SHA-256（小写十六进制），用于判断重复发布。
           examples: ['e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855']
+        instance_id:
+          type: string
+          description: 发布或激活后的宿主进程实例号。
+          examples: ['5f0c9e7a4b2d1c30']
         revision:
           type: integer
           format: int64
           minimum: 0
-          description: 目录修订号；重复发布相同内容时保持不变。
+          description: 发布或激活后的实例内目录修订号；重复发布相同内容时保持不变。
           examples: [8]
-        activated:
-          type: boolean
-          description: 内存快照是否已经切换到这个包。
-          examples: [true]
         changed:
           type: boolean
           description: 本次调用是否真的改变了目录；相同内容重复发布为 `false`。
           examples: [true]
-        error:
-          type: string
-          description: 已落盘但未激活时的原因；成功激活时省略。
-          examples: ['激活扩展 search-pansou 失败：实例化被宿主拒绝']
 
     ReloadExtensionsResult:
       type: object
       description: 重新扫描安装目录并激活磁盘版本的结果。
-      required: [revision, extensions]
+      required: [instance_id, revision, extensions]
       properties:
+        instance_id:
+          type: string
+          description: 处理完成后的宿主进程实例号。
+          examples: ['5f0c9e7a4b2d1c30']
         revision:
           type: integer
           format: int64
           minimum: 0
-          description: 处理完成后的目录修订号。
+          description: 处理完成后的实例内目录修订号。没有变化时保持不变。
           examples: [8]
         extensions:
           type: array
-          description: 本次发生变化的扩展；没有变化时为空数组。
+          description: 本次成功激活并改变目录的扩展；没有变化时为空数组。无法激活的扩展不会出现在这里，宿主日志记 `warn`。
           items:
             $ref: '#/components/schemas/PublishExtensionResult'
 
@@ -2824,17 +2982,25 @@ components:
 
     StoreExtensionInstallResult:
       type: object
-      required: [name, version, restart_required]
+      description: 商店安装结果。成功返回时包已经落盘并在内存中激活，不需要重启宿主。
+      required: [name, version, instance_id, revision]
       properties:
-        name: { type: string }
-        version: { type: string }
-        restart_required:
-          type: boolean
-          description: 已成功激活时为 `false`；为 `true` 表示需要重启宿主或重新加载才能加载此版本。
-        activation_error:
+        name:
           type: string
-          description: 文件已写入安装目录但内存激活失败时的原因。成功激活时省略；可用 `POST /api/v1/extensions/reload` 或重启宿主重试。
-          examples: ['激活扩展 search-pansou 失败：实例化被宿主拒绝']
+          description: 已安装的扩展 ID。
+        version:
+          type: string
+          description: 已安装并激活的发布版本。
+        instance_id:
+          type: string
+          description: 安装激活后的宿主进程实例号。
+          examples: ['5f0c9e7a4b2d1c30']
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 安装激活后的实例内目录修订号。
+          examples: [8]
 
     TaskList:
       type: object
@@ -2901,16 +3067,18 @@ components:
         - payload_too_large
         - task_not_found
         - extension_not_found
+        - store_extension_not_found
         - extension_catalog_changed
         - extension_contract_changed
         - duplicate_extension
+        - extension_already_installed
         - default_conflict
         - incompatible_abi
+        - incompatible_extension
         - invalid_package
         - incompatible_config
         - incompatible_grant
         - incompatible_profile
-        - inactive_extension
         - action_not_found
         - invalid_profile
         - invalid_config
@@ -2943,19 +3111,21 @@ components:
         forbidden: 已认证但没有该操作的权限；当前所有已认证调用方权限相同，保留此码（403）
         route_not_found: 路径不存在（404）
         method_not_allowed: 路径存在但不支持该方法，Allow 头列出支持的方法（405）
-        payload_too_large: 请求体超过 1 MiB（413）
+        payload_too_large: 请求体超过接口允许的上限：默认接口 1 MiB，扩展发布 64 MiB（413）
         task_not_found: 指定的任务不存在（404）
         extension_not_found: 指定扩展未加载（404）
-        extension_catalog_changed: 请求携带的目录修订号与当前不一致，重新读取目录后用新修订号重试（409）
+        store_extension_not_found: 官方扩展目录没有该扩展或版本（404）
+        extension_catalog_changed: 请求携带的目录版本（实例号与修订号）与当前不一致，重新读取目录后用新版本重试（409）
         extension_contract_changed: 同名替换时扩展契约（kind/input/output/produces/accepts）发生变化（422）
         duplicate_extension: 包内扩展名与已有扩展重复（409）
+        extension_already_installed: 商店安装的扩展已经激活，不覆盖已有版本（409）
         default_conflict: 包声明的默认扩展与现有默认冲突（422）
         incompatible_abi: 包声明的 ABI 与宿主支持的不一致（422）
+        incompatible_extension: 商店中所选版本的 ABI 与当前宿主不兼容（422）
         invalid_package: 包不是可加载的 WASM 组件，或无法实例化（422）
         incompatible_config: 已保存配置与新的扩展声明不兼容（422）
         incompatible_grant: 已保存能力批准与新的扩展声明不兼容，不能静默扩大既有批准范围（422）
         incompatible_profile: 已保存方案与该扩展新的声明不兼容（422）
-        inactive_extension: 包已通过预检并写入安装目录，但内存激活失败（422）
         action_not_found: 扩展未声明指定动作（404）
         invalid_profile: 方案依赖的扩展或产物不兼容（422）
         invalid_config: 配置值不符合声明（422）

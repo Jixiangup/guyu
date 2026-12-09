@@ -9,4 +9,4 @@ let event = TaskEvent::new("42", RunStatus::Running, 40, 1_796_630_700_000);
 assert_eq!(event.progress, 40);
 ```
 
-扩展目录相关类型（`ExtensionCatalogSnapshot`、`ExtensionCatalogChange`、`PublishExtensionRequest`、`PublishExtensionResult`、`ReloadExtensionsResult`）描述目录的实时通知、本地发布与重载结果，宿主和客户端共用同一份定义。
+扩展目录相关类型（`CatalogVersion`、`ExtensionCatalogSnapshot`、`PublishExtensionRequest`、`PublishExtensionResult`、`ReloadExtensionsResult`、`InstallResult`）描述完整快照通知、本地发布、重载与商店安装结果；目录版本由 `(instance_id, revision)` 组成，宿主和客户端共用同一份定义。

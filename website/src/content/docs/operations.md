@@ -69,15 +69,15 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
 | `incompatible_config` | 已保存配置与新的 `config` 声明不兼容 | 报错会列出键与原因；按提示修正配置后重试，保存值不会被清空 |
 | `incompatible_grant` | 已保存的批准与新的 `capabilities` 声明不兼容 | 按新声明重新批准；审批范围不会被悄悄扩大 |
 | `incompatible_profile` | 已保存方案与该扩展的新声明不兼容 | 报错会指出方案名，先更新该方案 |
-| `extension_catalog_changed` | 请求携带的目录修订号已过期 | 重新读取 `GET /api/v1/extensions`，用新的 `revision` 重试 |
+| `extension_catalog_changed` | 请求携带的目录版本（`instance_id` 与 `revision`）已过期，或发布临界区复核时发现版本变化 | 重新读取 `GET /api/v1/extensions`，同时记录 `instance_id` 与 `revision`，用新版本重试 |
 
-**已落盘但未激活**：`extension publish` 返回 `activated=false` 并打印原因；商店安装返回 `restart_required=true` 与 `activation_error`。此时安装目录里已经是新包，但内存里还是旧版本。先按原因修复，再执行：
+**发布或安装失败**：本地发布和商店安装都只在磁盘写入与内存激活都成功时返回成功；任一步失败都会回滚到上一版并返回 409、422 或 500，不会留下「已落盘但未激活」的中间态。按错误码修复后重新发布或重新安装即可；重启宿主不会加载一个失败包，因为失败包已经被回滚掉。只有需要拾取安装目录里的外部变化（例如手工放包、构建产物）时才执行重新加载：
 
 ```sh
 cargo run -p guyu-cli -- extension reload
 ```
 
-没有可激活的变化时输出「没有需要激活的变化」。等价的 HTTP 请求是 `POST /api/v1/extensions/reload`。仍然失败时重启宿主；启动时会先恢复中断的磁盘发布，再加载扩展。
+没有可激活的变化时输出「没有需要激活的变化」，`extensions` 为空、目录修订号不变。等价的 HTTP 请求是 `POST /api/v1/extensions/reload`，可带 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头复核目录版本。
 
 **崩溃恢复与回滚备份**：发布过程把完整包写到 `<EXTENSIONS_DIR>/.guyu-install-staging/`，先写 `activate-<name>.json` 日志，再把旧目录移到暂存区的 `previous-...`，然后原子替换到位。宿主启动时按日志恢复未完成的发布：新包已经到位的保留新包并清理备份；没到位但有旧版本备份的回滚到旧版本；首次安装没有备份的清理半成品。如果暂存区里残留 `previous-<name>-...` 目录，说明上次发布被打断，可先保留作回滚，确认新版本可用后再手动删除。
 
@@ -88,7 +88,7 @@ curl --fail-with-body -sS http://127.0.0.1:5266/api/v1/extensions \
   -H "Authorization: Bearer $GUYU_API_KEY"
 ```
 
-响应里的 `revision` 是内存中已激活的目录修订号。每个安装目录里的 `.guyu-package.json` 记录 `name`、`version`、`content_hash` 和来源，`.guyu-published` 是构建脚本写下的最近发布标记（内容为 `manifest_sha256` 与 `wasm_sha256`）。三者对不上说明磁盘与内存不一致，执行一次 `extension reload` 让宿主重新扫描。
+响应里的 `instance_id` 与 `revision` 是内存中已激活的目录版本；`instance_id` 每次宿主启动都会变化，`revision` 只在同一实例内递增，不能跨重启比较。每个安装目录里的 `.guyu-package.json` 记录 `name`、`version`、`content_hash` 和来源，`.guyu-published` 是构建脚本写下的最近发布标记（内容为 `manifest_sha256` 与 `wasm_sha256`）。三者对不上说明磁盘与内存不一致，执行一次 `extension reload` 让宿主重新扫描。
 
 **开发者监听开关**：`GUYU_DEV_WATCH=1` 只在宿主启动时读取，运行中修改要重启宿主才生效；默认关闭，生产环境不要打开。它只轮询 `dist/extensions/<name>/.guyu-published`，删除标记或目录**不等于卸载**扩展；监听失败只记 `warn`，修复后重新构建一次即可。开发流程见[扩展开发](/docs/extensions/#本地开发热更新)。
 

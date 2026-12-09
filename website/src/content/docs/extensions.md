@@ -153,7 +153,9 @@ cargo run -p guyu-cli -- extension publish search-pansou \
   --dir /tmp/pansou-package --url http://127.0.0.1:5266
 ```
 
-宿主收到完整包后先做预检：ABI、组件能否实例化、同名扩展的契约、默认扩展、已保存配置、能力批准和全部已保存方案。预检通过后原子替换安装目录并在内存中激活，不需要重启宿主。相同内容重复发布是幂等的：不会重复加载，也不会改变目录修订号。
+宿主收到完整包后先做预检：ABI、组件能否实例化、同名扩展的契约、默认扩展、已保存配置、能力批准和全部已保存方案。通过后在发布临界区内复核目录版本，把完整包写入安装目录并在内存中激活；只有磁盘与内存都成功才返回成功，任一步失败都会回滚到上一版，不会留下「已落盘但未激活」的中间态，也不需要重启宿主。
+
+`version` 只用于展示和排查。同名扩展可以用同一个 `version` 替换不同的 WASM（内容摘要变化就重新激活并递增修订号）；相同内容重复发布是幂等的：不会重复加载，目录修订号不变，也不发目录事件。发布结果带发布后的 `instance_id`、`revision` 和 `content_hash`。
 
 ### 开发监听开关
 
@@ -173,24 +175,27 @@ GUYU_DEV_WATCH=1 RUST_LOG=guyu=info cargo run -p guyu
 
 因此构建过程中不会读到半成品。需要注意：
 
-- 只新增或替换扩展时无需重启宿主；**删除标记文件或整个扩展目录不等于卸载**，已经激活的扩展会继续运行。
+- 只新增或替换扩展时无需重启宿主；**删除标记文件或整个扩展目录不等于卸载**，已经激活的扩展会继续运行。当前没有卸载或停用扩展的接口，要移除扩展只能停止宿主后删除对应安装目录，再启动宿主。
 - 监听失败只在宿主日志里记 `warn`，错误保留到下次成功。修复后重新执行构建即可触发；也可以手动重试：
 
   ```sh
   cargo run -p guyu-cli -- extension reload
   ```
 
-  `extension reload` 让宿主重新扫描安装目录并激活磁盘上的版本，没有变化时输出「没有需要激活的变化」。等价的 HTTP 请求是：
+  `extension reload` 让宿主在发布临界区内重新扫描安装目录，把磁盘上的版本逐个预检并激活，返回 `{instance_id, revision, extensions}`。没有变化时 `extensions` 为空、修订号不变；无法激活的扩展不会进入结果，宿主日志记 `warn`。等价的 HTTP 请求是：
 
   ```sh
   curl --fail-with-body -sS -X POST http://127.0.0.1:5266/api/v1/extensions/reload \
     -H "Authorization: Bearer $GUYU_API_KEY"
   ```
 
+  如果需要确保重扫发生在你刚读到的目录版本之上，同时带上 `x-guyu-catalog-instance` 与 `x-guyu-catalog-revision` 请求头（取自上一次目录响应）。两个请求头必须同时提供或同时省略；与宿主当前版本不一致时返回 409 `extension_catalog_changed`，`error.details` 为 `{instance_id, revision}`。
+
 ### 运行中的任务与版本
 
 - 每轮任务执行开始时固定一份扩展快照，同一轮的步骤解析、并行组和补全路径不会混用新旧版本；正在执行的 WASM 调用继续按旧版本返回，不会被打断。
-- 暂停后恢复、重试或确认候选之后的续跑属于**新一轮**，允许使用新版本。首版不承诺跨暂停或进程重启精确续用旧二进制，重启后按磁盘上已激活的版本加载。
+- 暂停后恢复、重试或确认候选之后的续跑属于**新一轮**，允许使用新版本。首版不承诺跨暂停或进程重启精确续用旧二进制；重启宿主后按安装目录里已提交的版本重新加载，`instance_id` 会变化、`revision` 从 1 重新开始，控制台重连后拿到完整快照。
+- 发布或商店安装失败会回滚到上一版，失败包不会留在安装目录里；因此重启宿主不会「拾取」一个激活失败的包。需要拾取磁盘上的外部变化时用 `extension reload`。
 - 影响旧产物续跑的 `kind`、`input`、`output`、`produces`、`accepts` 变更会被拒绝热切换，并返回可定位的字段原因，见下一节。
 - 同名替换、回退和自动重载都不会扩大已有能力批准；新能力或扩大范围需要重新批准。配置、KV 和能力批准记录保持原样，不自动迁移或清空。
 
@@ -218,16 +223,13 @@ GUYU_DEV_WATCH=1 RUST_LOG=guyu=info cargo run -p guyu
 | `incompatible_config` | 422 | 已保存配置与新的 `config` 声明不兼容，报错会列出键与原因。按提示修正配置后重试，保存值不会被清空 |
 | `incompatible_grant` | 422 | 已保存的能力批准与新的 `capabilities` 声明不兼容，不会静默扩大既有批准范围。按声明重新批准 |
 | `incompatible_profile` | 422 | 已保存的方案与该扩展的新声明不兼容，报错会指出方案名。先更新方案 |
-| `extension_catalog_changed` | 409 | 请求携带的目录修订号已过期。重新读取目录后用新修订号重试 |
+| `extension_catalog_changed` | 409 | 请求携带的目录版本（`instance_id` 与 `revision`）已过期，或发布临界区复核时发现版本变化。`error.details` 为当前 `{instance_id, revision}`；重新读取目录后用新版本重试 |
 
-### 商店安装与激活状态
+### 商店安装与激活
 
-从商店安装扩展时，宿主下载并校验完整包后立即激活，通常不需要重启。安装结果 `InstallResult` 里：
+从商店安装扩展时，宿主下载并校验完整包，再写入安装目录并在内存中激活，整个过程与本地发布共用同一套临界区和回滚逻辑，通常不需要重启。安装成功返回 201，`InstallResult` 带 `name`、`version`、`instance_id` 和 `revision`，扩展当场生效。失败时宿主回滚到调用前的状态并返回 409、422 或 500：目录版本冲突是 409 `extension_catalog_changed`，扩展已激活或重名是 409，版本不兼容等预检失败是 422，存储或回滚失败是 500。失败包不会留在安装目录，修正后重新安装即可。
 
-- `restart_required: false`：扩展已经激活，控制台会直接看到它；
-- `restart_required: true` 且 `activation_error` 非空：文件已写入安装目录，但内存激活失败。按错误原因修复后执行 `cargo run -p guyu-cli -- extension reload` 或重启宿主重试，磁盘上的包不会丢。
-
-发布请求、目录事件流和目录修订号的 HTTP 契约见 [API 参考](/api/)。更细的排障见[运行与排障](/docs/operations/#扩展发布或激活失败)。
+发布请求、目录事件流和目录版本的 HTTP 契约见 [API 参考](/api/)。更细的排障见[运行与排障](/docs/operations/#扩展发布或激活失败)。
 
 ## 改 WIT 的代价
 
