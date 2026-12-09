@@ -21,6 +21,6 @@
 
 - 默认不发布：根清单写 `[workspace.package] publish = false`，每个 crate 在清单里继承 `publish.workspace = true`。只有要发布到 crates.io 的库单独写 `publish = true`。当前发布集合是 `guyu-api`、`guyu-client`、`guyu-extension-api`、`guyu-ui`；其余（宿主、CLI、Telegram bot、控制台、WASM 宿主绑定、全部官方扩展）都随默认值不发布。
 - 新增可发布库必须同时满足：只依赖其它可发布库或 crates.io 上可解析的版本；写齐 `description`、`repository`、`readme`、`rust-version`、许可证和公开入口；开启 `#![deny(missing_docs)]`；`cargo publish --dry-run` 能列出干净产物。发布集合或依赖关系变化时，同步本节表格、根清单和 `scripts/check-crate-boundaries.py` 的期望值。
-- 改变发布集合只应发生在发行计划里。把被支持的 API 集中在公开入口。行为对象使用构造方法与读取方法，公开的 wire 类型记录字段、默认值、省略规则和单位。迁移时同一类型可保留兼容重导出。变更 Serde 字段或枚举、Cargo feature 或 Rust 公开接口时，核对 SemVer、现有消费者和 OpenAPI，添加对应往返或接口用例。
+- 改变发布集合只应发生在发行计划里。把被支持的 API 集中在公开入口。行为对象使用构造方法与读取方法，公开的 wire 类型记录字段、默认值、省略规则和单位。变更 Serde 字段或枚举、Cargo feature 或 Rust 公开接口时，遵循[项目的 1.0 前变更政策](../../.rules#10-前的变更政策)，核对 SemVer 和现有消费者，更新受影响的 OpenAPI，并为当前契约添加对应的往返或接口用例。
 - 发布路径依赖声明 `version`，依赖先于使用方发布。检查 `cargo tree` 的默认与目标 feature 图。用锁定依赖运行 crate 测试和 rustdoc。发布前核对 `cargo package --list` 的打包清单，并用发布计划中的依赖版本执行 `cargo package` 与 `cargo publish --dry-run`。新命名库依赖还未在 crates.io 上可解析时，先验证底层 crate 的产物，记录依赖顺序后再从 registry 验证上层。
 - 任何用户文档中的 `cargo ... -p <package>` 都以 `Cargo.toml` 的 `[package].name` 为准。需要选择二进制时再用 `--bin <binary>`，并从用户会进入的目录实际运行一次。

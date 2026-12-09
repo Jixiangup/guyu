@@ -11,6 +11,9 @@ CLI / Telegram / 自有客户端 ←─ HTTP + 事件 ─→ Guyu 宿主 ── 
                                               任务调度 · SQLite     搜索 · 下载 · 发布
 ```
 
+> [!WARNING]
+> **Guyu 尚未发布正式 `1.0.0`。** 当前允许破坏性变更，不承诺向后兼容，也不提供旧版本兼容层。升级前先读[版本与升级说明](website/src/content/docs/introduction.md#版本与升级)。
+
 ## 快速开始
 
 安装 `rustup` 和 `curl`，在终端启动宿主。`rustup` 会按仓库固定的版本选择 Rust。以下 API 自检在本机运行，无需第三方服务和扩展。
