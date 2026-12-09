@@ -18,7 +18,7 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "extension" });
 
-use guyu::abi::types::*;
+use guyu::abi::types::{Candidate, SearchQuery, StepOutput};
 
 use std::{cmp::Reverse, collections::HashSet, path::Path, sync::LazyLock};
 

@@ -4,9 +4,9 @@ use gpui_kit::{
     component::{ActiveTheme as _, Disableable as _, button::Button, h_flex, v_flex},
     div,
 };
-use guyu_core::StoreExtension;
+use guyu_api::StoreExtension;
 
-use crate::client::{Client, ClientError};
+use guyu_client::{Client, ClientError};
 
 #[derive(Default)]
 enum Catalog {

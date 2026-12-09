@@ -1,0 +1,45 @@
+name: 控制台与公开客户端检查
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'scripts/check-crate-boundaries.py'
+      - '.github/workflows/console-check.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'scripts/check-crate-boundaries.py'
+      - '.github/workflows/console-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: 检查依赖边界并测试公开契约
+        run: |
+          python3 scripts/check-crate-boundaries.py
+          cargo test --locked -p guyu-api -p guyu-client
+  desktop:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: 验证从仓库根选择原生应用包
+        run: cargo build --locked -p console --bin guyu-console
+  browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: 检查控制台的浏览器目标
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p console --lib --target wasm32-unknown-unknown

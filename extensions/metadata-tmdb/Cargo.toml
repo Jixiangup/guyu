@@ -20,3 +20,6 @@ package = "guyu:abi"
 [package.metadata.component.target]
 path = "../../wit"
 world = "metadata-extension"
+
+[lints]
+workspace = true

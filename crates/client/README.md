@@ -1,0 +1,14 @@
+# guyu-client
+
+用于连接 Guyu 宿主的异步 HTTP 和 SSE 客户端。应用用 API Key 创建 `Client`，再从宿主读取任务、配置、扩展和事件流。响应类型来自 `guyu-api`。原生调用可使用 HTTPS 或本机回环 HTTP，浏览器调用使用当前页面的 HTTP 来源。
+
+```rust
+use guyu_client::Client;
+
+async fn list(api_key: &str) -> Result<(), guyu_client::ClientError> {
+    let client = Client::new("https://guyu.example.com", api_key)?;
+    let tasks = client.list_tasks().await?;
+    println!("{}", tasks.len());
+    Ok(())
+}
+```

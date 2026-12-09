@@ -19,3 +19,6 @@ package = "guyu:abi"
 [package.metadata.component.target]
 path = "../../wit"
 world = "publisher-extension"
+
+[lints]
+workspace = true

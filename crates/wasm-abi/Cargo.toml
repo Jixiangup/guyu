@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 guyu-core = { path = "../core" }
 wasmtime.workspace = true
+
+[lints]
+workspace = true

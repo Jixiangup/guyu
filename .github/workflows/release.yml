@@ -60,7 +60,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          cargo "+$RUST_TOOLCHAIN" build --release --locked -p guyu-console --bin guyu-console
+          cargo "+$RUST_TOOLCHAIN" build --release --locked -p console --bin guyu-console
       - name: 构建并校验磁盘映像
         env:
           VERSION: ${{ needs.version.outputs.version }}

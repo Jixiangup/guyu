@@ -6,8 +6,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use guyu_core::StoreExtension;
-use serde::Deserialize;
+use guyu_api::{InstallRequest, StoreExtension};
 
 use crate::{
     config::Config,
@@ -139,12 +138,6 @@ pub(super) async fn get_extension(
         Ok(Json(entry))
     })
     .await
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InstallRequest {
-    version: String,
 }
 
 pub(super) async fn install_extension(

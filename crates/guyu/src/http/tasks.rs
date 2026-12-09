@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+pub use guyu_api::{Page, TaskRow as TaskView};
 use guyu_core::{
     Candidate, EpisodeItem, ItemStatus, MediaKind, RunStatus, ScheduleStatus, TaskRequest,
     local_episodes, run_status,
@@ -35,37 +36,6 @@ const MAX_LIMIT: usize = 100;
 const MAX_BATCH_ITEMS: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_EPISODE: u32 = 9999;
-
-/// 任务资源。可选字段缺失时省略，不输出 `null`。
-#[derive(Debug, Serialize)]
-pub struct TaskView {
-    pub id: String,
-    pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<u32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub episodes: Vec<u32>,
-    /// 每一集的状态。单集任务也有一项，方便客户端不用再看 `episode`。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<EpisodeItem>,
-    pub kind: MediaKind,
-    pub status: RunStatus,
-    pub progress: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub candidates: Vec<Candidate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chosen: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub step_label: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
 
 fn task_status(record: &TaskRecord) -> RunStatus {
     let items = if record.items.is_empty() {
@@ -124,15 +94,6 @@ impl From<&TaskRecord> for TaskView {
             updated_at: record.updated_at,
         }
     }
-}
-
-/// 游标分页的集合结构。四个字段固定，`cursor` / `next_cursor` 为空时输出 `null`。
-#[derive(Debug, Serialize)]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub limit: usize,
-    pub cursor: Option<String>,
-    pub next_cursor: Option<String>,
 }
 
 fn task_location(id: &str) -> String {

@@ -13,7 +13,7 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "extension" });
 
-use guyu::abi::types::*;
+use guyu::abi::types::{Candidate, SearchQuery, StepOutput};
 
 use guyu::abi::{http, kv, log};
 use serde_json::{Map, Value, json};

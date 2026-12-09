@@ -11,10 +11,10 @@ Guyu 控制台是可选的客户端。任务在连接的 Guyu 宿主上执行。
 
 ## 桌面版
 
-源码构建需要 Rust 1.100 或更新版本，以及目标平台的 GPUI Kit 构建依赖和图形环境。先按快速开始运行宿主，再从仓库根目录另开终端运行。 [GPUI Kit 安装指南](https://gpui-kit.com/zh-CN/docs/installation/) · [启动 Guyu](/docs/quickstart/)
+源码构建需要 `rustup`、目标平台的 GPUI Kit 构建依赖和图形环境。`rustup` 会使用仓库固定的 Rust 版本。先按快速开始运行宿主，再从仓库根目录另开终端运行。 [GPUI Kit 安装指南](https://gpui-kit.com/zh-CN/docs/installation/) · [启动 Guyu](/docs/quickstart/)
 
 ```sh
-cargo run --locked -p guyu-console
+cargo run -p console
 ```
 
 在控制台连接页输入宿主地址和 API Key。桌面版默认填入 `http://127.0.0.1:5266`。连接远程宿主时使用该宿主的 HTTPS 入口。连接后可在「设置」中检查桌面版更新并打开发布页。

@@ -13,12 +13,15 @@ all-features = true
 
 [dependencies]
 anyhow.workspace = true
+guyu-api = { version = "0.1.0", path = "../api", features = ["yaml"] }
 regex.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 serde_yaml.workspace = true
-url.workspace = true
 zip = { workspace = true, optional = true }
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3"
+
+[lints]
+workspace = true

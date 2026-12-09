@@ -1,19 +1,35 @@
-//! Guyu 控制台共用的 HTTP 客户端与 API 视图。
+//! Guyu 的异步 HTTP 和 SSE 客户端。应用调用 [`Client`]，响应类型由 [`guyu_api`]
+//! 提供。原生客户端自带网络执行器，浏览器版本使用 Fetch。
+//!
+//! # Examples
+//!
+//! ```rust
+//! use guyu_client::{Client, ClientError};
+//!
+//! async fn read_tasks(api_key: &str) -> Result<usize, ClientError> {
+//!     let client = Client::new("https://guyu.example.com", api_key)?;
+//!     Ok(client.list_tasks().await?.len())
+//! }
+//! ```
+
+#![deny(missing_docs)]
 
 use std::{collections::BTreeMap, fmt, pin::Pin, time::Duration};
 
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt};
 use reqwest::{Method, RequestBuilder, Response, header};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
 use url::Host;
 use url::Url;
 
-pub use guyu_core::{
-    Candidate, ExtensionDeclaration, Grant, InstallResult, MediaKind, Profile, RunStatus,
-    StoreExtension, TaskEvent,
+use guyu_api::{ActionResult, ConfigPatch, CreateTaskRequest, ErrorEnvelope, InstallRequest};
+pub use guyu_api::{
+    Candidate, ConfigView, ErrorObject as ApiError, ExtensionConfigStatus, ExtensionDeclaration,
+    ExtensionGrants, Grant, InstallResult, MediaKind, Page, Profile, RunStatus, StoreExtension,
+    TaskEvent, TaskRow,
 };
 
 const TASKS_PATH: &str = "/api/v1/tasks";
@@ -29,139 +45,6 @@ const STORE_INSTALL_TIMEOUT: Duration = Duration::from_secs(210);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 2 * 1024 * 1024;
-
-/// 单条任务资源中控制台列表和候选确认使用的字段。
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct TaskRow {
-    /// 宿主分配的任务 ID。
-    pub id: String,
-    /// 任务标题。
-    pub title: String,
-    /// 指定的单集集号。
-    pub episode: Option<u32>,
-    /// 任务包含的集号。没有指定集号时宿主可省略此字段。
-    #[serde(default)]
-    pub episodes: Vec<u32>,
-    /// 宿主判定的媒体类型。
-    pub kind: MediaKind,
-    /// 宿主汇总的任务状态。
-    pub status: RunStatus,
-    /// 宿主报告的百分比，范围为 0 到 100。
-    pub progress: u8,
-    /// 宿主提供的任务说明。
-    pub message: Option<String>,
-    /// 当前可选择的资源候选。宿主在没有候选时省略此字段。
-    #[serde(default)]
-    pub candidates: Vec<Candidate>,
-    /// 已确认候选的 ID。
-    pub chosen: Option<String>,
-    /// 任务错误原因。
-    pub error: Option<String>,
-    /// 当前步骤的扩展名称。
-    pub step: Option<String>,
-    /// 当前步骤的显示名称。
-    pub step_label: Option<String>,
-    /// 创建时间，Unix epoch 毫秒。
-    pub created_at: i64,
-    /// 最近更新时间，Unix epoch 毫秒。
-    pub updated_at: i64,
-}
-
-impl TaskRow {
-    /// 按任务 ID 合并状态事件。忽略其他任务和时间更早的事件，返回是否应用。
-    /// 同毫秒的事件以连接内的到达顺序应用。
-    pub fn apply_event(&mut self, event: &TaskEvent) -> bool {
-        if self.id != event.task_id || event.at < self.updated_at {
-            return false;
-        }
-        self.status = event.status;
-        self.progress = event.progress;
-        self.updated_at = event.at;
-        self.message.clone_from(&event.message);
-        self.candidates.clone_from(&event.candidates);
-        self.chosen.clone_from(&event.chosen);
-        self.error.clone_from(&event.error);
-        self.step.clone_from(&event.step);
-        self.step_label.clone_from(&event.step_label);
-        true
-    }
-}
-
-/// Guyu API 的游标分页结果。
-#[derive(Debug, Deserialize)]
-pub struct Page<T> {
-    /// 本页资源。
-    pub items: Vec<T>,
-    /// 服务端实际应用的页大小上限。
-    pub limit: usize,
-    /// 当前页面的游标。第一页为 `None`。
-    pub cursor: Option<String>,
-    /// 下一页的游标。最后一页为 `None`。
-    pub next_cursor: Option<String>,
-}
-
-/// 扩展的非秘密生效值和秘密字段的设置状态。
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct ExtensionConfigStatus {
-    /// 非秘密的生效值，按声明的字段名索引。
-    pub values: Map<String, Value>,
-    /// 秘密字段是否已设置，包含来自默认或兼容配置来源的生效状态。
-    pub configured_secrets: BTreeMap<String, bool>,
-}
-
-/// 以扩展声明的能力 ID 为键，保存对应的批准记录。
-pub type ExtensionGrants = BTreeMap<String, Grant>;
-
-/// 宿主全局配置的各个来源。值可能包含凭据，只供受认证的配置流程使用。
-#[derive(Clone, Deserialize)]
-pub struct ConfigView {
-    /// 数据库中保存的值。
-    pub stored: BTreeMap<String, String>,
-    /// 真实环境变量提供的覆盖值。
-    pub env_overrides: BTreeMap<String, String>,
-    /// 内置默认值。
-    pub defaults: BTreeMap<String, String>,
-}
-
-#[derive(Serialize)]
-struct ConfigPatch<'a> {
-    values: &'a BTreeMap<String, String>,
-}
-
-#[derive(Serialize)]
-struct InstallRequest<'a> {
-    version: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ActionResult {
-    result: String,
-}
-
-#[derive(Serialize)]
-struct CreateTask<'a> {
-    title: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    episode: Option<u32>,
-}
-
-/// Guyu API 错误对象。反向代理返回其他错误格式时，仍可读取 HTTP 状态码。
-#[derive(Debug, Deserialize)]
-pub struct ApiError {
-    /// 稳定的错误代码。
-    pub code: String,
-    /// 宿主给出的错误说明。
-    pub message: String,
-    /// 宿主给出的字段级错误。
-    pub details: Option<serde_json::Value>,
-    /// 可用于查询服务端日志的请求 ID。
-    pub trace_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ErrorEnvelope {
-    error: ApiError,
-}
 
 /// 连接、HTTP 响应和事件流的失败原因。
 #[derive(Debug)]
@@ -210,7 +93,7 @@ impl fmt::Display for ClientError {
                 #[cfg(not(target_arch = "wasm32"))]
                 return formatter.write_str("请输入 HTTPS 服务器地址，本机回环地址可使用 HTTP");
                 #[cfg(target_arch = "wasm32")]
-                return formatter.write_str("浏览器控制台只能连接当前页面的 HTTP 或 HTTPS 来源");
+                return formatter.write_str("浏览器客户端只能连接当前页面的 HTTP 或 HTTPS 来源");
             }
             Self::InvalidApiKey => formatter.write_str("API Key 不能为空且须为可见 ASCII 字符"),
             Self::InvalidIdempotencyKey => {
@@ -255,7 +138,7 @@ pub struct Client {
 
 impl Client {
     /// 创建客户端并在内存中保留 API Key。`server_url` 须是无路径的 HTTP 来源。
-    /// 桌面允许本机回环的 HTTP 和 HTTPS 地址，浏览器须传入当前页面的来源。
+    /// 原生端允许 HTTPS 及本机回环 HTTP，浏览器端须传入当前页面的来源。
     ///
     /// # Errors
     /// 地址、密钥不合法或 HTTP 客户端初始化失败时返回错误。
@@ -350,9 +233,12 @@ impl Client {
         episode: Option<u32>,
         idempotency_key: Option<&str>,
     ) -> Result<TaskRow, ClientError> {
-        let mut request = self
-            .request(Method::POST, self.url(TASKS_PATH))
-            .json(&CreateTask { title, episode });
+        let mut request =
+            self.request(Method::POST, self.url(TASKS_PATH))
+                .json(&CreateTaskRequest {
+                    title: title.to_owned(),
+                    episode,
+                });
         if let Some(key) = idempotency_key {
             if key.is_empty() || key.len() > 255 || !key.bytes().all(|byte| byte.is_ascii_graphic())
             {
@@ -415,9 +301,9 @@ impl Client {
             &["install"],
             ClientError::InvalidExtensionId,
         )?;
-        let request = self
-            .request(Method::POST, url)
-            .json(&InstallRequest { version });
+        let request = self.request(Method::POST, url).json(&InstallRequest {
+            version: version.to_owned(),
+        });
         request_json_with_timeout(request, STORE_INSTALL_TIMEOUT).await
     }
 
@@ -549,7 +435,9 @@ impl Client {
     ) -> Result<ConfigView, ClientError> {
         let request = self
             .request(Method::PATCH, self.url(CONFIG_PATH))
-            .json(&ConfigPatch { values });
+            .json(&ConfigPatch {
+                values: values.clone(),
+            });
         request_json(request).await
     }
 
@@ -705,35 +593,6 @@ async fn request_json_with_timeout<T: DeserializeOwned + Send + 'static>(
     }
     #[cfg(target_arch = "wasm32")]
     work.await
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn newer_desktop_release() -> Result<Option<String>, ClientError> {
-    const LATEST_RELEASE: &str = "https://api.github.com/repos/Jixiangup/guyu/releases/latest";
-
-    #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
-    }
-
-    fn stable_version(version: &str) -> Result<[u64; 3], ClientError> {
-        let segments = version.trim_start_matches('v').split('.');
-        segments
-            .map(str::parse::<u64>)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()
-            .and_then(|parts| parts.try_into().ok())
-            .ok_or_else(|| ClientError::InvalidResponse(format!("无法识别发行版本 {version}")))
-    }
-
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("guyu-console")
-        .build()
-        .map_err(|error| ClientError::Setup(error.to_string()))?;
-    let latest: Release = request_json(http.get(LATEST_RELEASE)).await?;
-    let current = stable_version(env!("CARGO_PKG_VERSION"))?;
-    Ok((stable_version(&latest.tag_name)? > current).then_some(latest.tag_name))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -915,7 +774,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, ClientError> {
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
-                .thread_name("guyu-console-net")
+                .thread_name("guyu-client-net")
                 .enable_all()
                 .build()
         })

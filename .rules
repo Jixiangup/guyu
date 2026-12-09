@@ -54,6 +54,19 @@
   use guyu_host::Config;
   use guyu_host::extension::ExtensionRegistry;
   ```
+- 引入依赖必须显式列出符号，禁止 `use path::*` 通配符导入，否则符号来源不明，上游新增条目还可能悄悄改变本仓库的解析结果或引发命名冲突。例外只有两类：第三方库的 prelude 模块（如 `use wasm_bindgen::prelude::*;`），以及 `#[cfg(test)]` 测试模块内的 `use super::*;`。生成的 ABI 类型（`guyu::abi::types`）同样要逐个列出；确实需要大量符号时，用花括号分组或别名缩短。约束对象是模块与 crate 的导出，函数体内 `use Enum::*;` 展开枚举变体不算。该约束由根 `Cargo.toml` 的 `[workspace.lints.clippy] wildcard_imports = "deny"` 强制执行，新建 crate 必须在清单里写 `[lints] workspace = true` 才会继承。
+
+  推荐：
+
+  ```rust
+  use guyu_core::{ExtensionManifest, TaskStage};
+  ```
+
+  避免：
+
+  ```rust
+  use guyu_core::*;
+  ```
 - 谨慎使用完整限定路径。函数签名中应优先使用已导入的类型，避免冗长的完整限定名称。
 
   推荐的函数签名：
@@ -71,6 +84,11 @@
 - 因业务变更而失去意义或不再适用的测试用例，应及时删除。
 - 对于预期行为仍然有效、原本应成功却因改动失败的测试用例，应排查并修正实现或测试中的问题，使其重新通过；不得通过删除、忽略测试或削弱断言来掩盖问题。
 - 每个 crate 的根目录都必须包含独立的 `README.md`。
+
+## 控制台与 crate 边界
+
+- 修改原生或浏览器控制台前，加载 `guyu-console`、`gpui-kit` 和 `gpui-kit-design-guides`，遵循 [GPUI 控制台开发约定](.agents/rules/gpui-console.md)。
+- 新增 crate、调整共享类型、依赖或发布方式时，遵循 [Rust crate 边界与发布约定](.agents/rules/crate-boundaries.md)。
 
 ## 类型建模
 

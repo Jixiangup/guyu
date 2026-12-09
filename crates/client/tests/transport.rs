@@ -1,4 +1,4 @@
-//! 控制台客户端与 Guyu HTTP/JSON 和 SSE 边界的集成测试。
+//! 公共客户端与 Guyu HTTP/JSON 和 SSE 边界的集成测试。
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use guyu_console::client::{Client, ClientError, MediaKind, RunStatus, TaskEvent};
+use guyu_client::{Client, ClientError, MediaKind, RunStatus, TaskEvent};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "test-console-key";
@@ -481,7 +481,7 @@ fn sse_handles_comments_chunk_splits_multiline_json_and_eof() -> TestResult {
         open_sse(&mut connection)?;
         let event = TaskEvent {
             message: Some("请确认候选".to_owned()),
-            candidates: vec![guyu_console::client::Candidate {
+            candidates: vec![guyu_client::Candidate {
                 id: "candidate-7".to_owned(),
                 title: "测试候选".to_owned(),
                 share_url: "https://example.test/resource".to_owned(),
@@ -515,7 +515,7 @@ fn sse_handles_comments_chunk_splits_multiline_json_and_eof() -> TestResult {
         assert_eq!(event.status, RunStatus::Parked);
         assert_eq!(event.message.as_deref(), Some("请确认候选"));
 
-        let mut row = serde_json::from_value::<guyu_console::client::TaskRow>(task())?;
+        let mut row = serde_json::from_value::<guyu_client::TaskRow>(task())?;
         assert!(row.apply_event(&event));
         assert_eq!(row.progress, 25);
         assert_eq!(row.updated_at, 200);

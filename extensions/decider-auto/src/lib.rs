@@ -14,7 +14,7 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "extension" });
 
-use guyu::abi::types::*;
+use guyu::abi::types::StepOutput;
 
 use guyu::abi::log;
 use guyu::abi::types::Candidate;

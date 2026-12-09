@@ -8,13 +8,14 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         form::{Field, Form},
         input::{Input, InputContentType, InputState, Textarea, TextareaState},
+        live_region::LiveRegion,
         v_flex,
     },
     div,
 };
-use guyu_core::Profile;
+use guyu_api::Profile;
 
-use crate::client::{Client, ConfigView};
+use guyu_client::{Client, ConfigView};
 
 struct Setting {
     key: &'static str,
@@ -242,7 +243,7 @@ impl Settings {
     fn check_update(&mut self, cx: &mut Context<Self>) {
         self.update = UpdateCheck::Checking;
         self.update_request = Some(cx.spawn(async |view, cx| {
-            let result = crate::client::newer_desktop_release().await;
+            let result = crate::desktop_update::newer_desktop_release().await;
             if let Err(error) = view.update(cx, |view, cx| {
                 view.update = match result {
                     Ok(Some(version)) => UpdateCheck::Available(version),
@@ -291,8 +292,10 @@ impl Render for Settings {
                 .config
                 .as_ref()
                 .is_some_and(|config| config.env_overrides.contains_key(field.key));
-            let mut input =
-                Input::new(&field.input).disabled(self.busy || overrides || self.config.is_none());
+            let mut input = Input::new(&field.input)
+                .id(field.key)
+                .aria_label(field.label)
+                .disabled(self.busy || overrides || self.config.is_none());
             if field.secret {
                 input = input.content_type(InputContentType::Password);
             }
@@ -320,12 +323,13 @@ impl Render for Settings {
             .max_w_96()
             .children(desktop)
             .child(div().text_lg().child("设置"))
+            .children(self.error.as_ref().map(|error| {
+                LiveRegion::new("settings-error", error.clone()).text_color(cx.theme().danger)
+            }))
             .children(
-                self.error
-                    .as_ref()
-                    .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
+                self.message
+                    .map(|message| LiveRegion::new("settings-status", message)),
             )
-            .children(self.message.map(|message| div().child(message)))
             .child(
                 form.footer(
                     Button::new("save-settings")
@@ -339,9 +343,12 @@ impl Render for Settings {
             .child(
                 Form::new()
                     .child(
-                        Field::new()
-                            .label("默认方案（JSON）")
-                            .child(Textarea::new(&self.profile).h_48().disabled(self.busy)),
+                        Field::new().label("默认方案（JSON）").child(
+                            Textarea::new(&self.profile)
+                                .aria_label("默认方案（JSON）")
+                                .h_48()
+                                .disabled(self.busy),
+                        ),
                     )
                     .footer(
                         Button::new("save-profile")

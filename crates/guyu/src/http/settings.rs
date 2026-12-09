@@ -7,7 +7,9 @@ use axum::{
     extract::State,
     response::{IntoResponse, Response},
 };
-use guyu_core::{ConfigValueType, ExtensionDeclaration, Grant, Profile};
+use guyu_api::{ActionResult, ConfigPatch, ExtensionGrants};
+pub use guyu_api::{ConfigView, ExtensionConfigStatus};
+use guyu_core::{ConfigValueType, ExtensionDeclaration, Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -31,14 +33,6 @@ const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org";
 /// TMDb 的默认元数据语言。
 const DEFAULT_TMDB_LANGUAGE: &str = "zh-CN";
 
-/// `GET /api/v1/config` 的响应：SQLite 保存的值、被真实环境变量覆盖的键、内置默认值。
-#[derive(Debug, Serialize)]
-pub struct ConfigView {
-    stored: HashMap<String, String>,
-    env_overrides: HashMap<String, String>,
-    defaults: HashMap<String, String>,
-}
-
 fn config_view(engine: &crate::engine::Engine) -> Result<ConfigView, ApiError> {
     let stored = engine
         .state
@@ -61,7 +55,7 @@ fn config_view(engine: &crate::engine::Engine) -> Result<ConfigView, ApiError> {
         })
         .collect();
 
-    let defaults = HashMap::from([
+    let defaults = BTreeMap::from([
         ("GUYU_API_KEY".to_string(), DEFAULT_API_KEY.to_string()),
         (
             "GUYU_COMPLETE_LIMIT".to_string(),
@@ -165,13 +159,6 @@ pub async fn get_extension(
         Ok(Json(declaration))
     })
     .await
-}
-
-/// 生效配置与秘密字段的设置状态。配置值只包含非秘密字段。
-#[derive(Serialize)]
-pub struct ExtensionConfigStatus {
-    values: Map<String, Value>,
-    configured_secrets: BTreeMap<String, bool>,
 }
 
 fn extension_config_status(
@@ -348,7 +335,7 @@ pub async fn patch_extension_config(
 pub async fn get_extension_grants(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
-) -> Result<Json<BTreeMap<String, Grant>>, ApiError> {
+) -> Result<Json<ExtensionGrants>, ApiError> {
     app.blocking(move |engine| {
         require_extension(&engine.registry, &extension_id)?;
         engine
@@ -365,8 +352,8 @@ pub async fn put_extension_grants(
     State(app): State<AppState>,
     ApiPath(extension_id): ApiPath<String>,
     RawBody(body): RawBody,
-) -> Result<Json<BTreeMap<String, Grant>>, ApiError> {
-    let grants = parse_json::<BTreeMap<String, Grant>>(&body)?;
+) -> Result<Json<ExtensionGrants>, ApiError> {
+    let grants = parse_json::<ExtensionGrants>(&body)?;
     app.blocking(move |engine| {
         let extension = require_extension(&engine.registry, &extension_id)?;
         let capabilities = extension.capabilities().map_err(ApiError::from)?;
@@ -385,7 +372,7 @@ pub async fn put_extension_grants(
 pub async fn run_extension_action(
     State(app): State<AppState>,
     ApiPath((extension_id, action_id)): ApiPath<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<ActionResult>, ApiError> {
     app.blocking(move |engine| {
         let extension = require_extension(&engine.registry, &extension_id)?;
         if !extension
@@ -403,7 +390,7 @@ pub async fn run_extension_action(
         let result = extension
             .call_action(&action_id)
             .map_err(|error| ApiError::unprocessable("action_failed", error.to_string()))?;
-        Ok(Json(serde_json::json!({ "result": result })))
+        Ok(Json(ActionResult { result }))
     })
     .await
 }
@@ -450,11 +437,6 @@ pub async fn put_profile(
 pub async fn get_config(State(app): State<AppState>) -> Result<Json<ConfigView>, ApiError> {
     let view = app.blocking(move |engine| config_view(engine)).await?;
     Ok(Json(view))
-}
-
-#[derive(Deserialize)]
-struct ConfigPatch {
-    values: HashMap<String, String>,
 }
 
 /// `PATCH /api/v1/config`：局部更新宿主配置；写空值删除对应条目。**保存即生效**：
@@ -519,9 +501,10 @@ pub async fn patch_config(
             };
 
             // 落库后热更新宿主和官方扩展的生效配置。
+            let stored_values = patch.values.into_iter().collect();
             engine
                 .state
-                .config_set(&patch.values)
+                .config_set(&stored_values)
                 .map_err(ApiError::from)?;
             *engine
                 .config

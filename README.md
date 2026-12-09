@@ -13,7 +13,7 @@ CLI / Telegram / 自有客户端 ←─ HTTP + 事件 ─→ Guyu 宿主 ── 
 
 ## 快速开始
 
-安装 Rust stable 和 `curl`，在终端启动宿主。以下 API 自检在本机运行，无需第三方服务和扩展。
+安装 `rustup` 和 `curl`，在终端启动宿主。`rustup` 会按仓库固定的版本选择 Rust。以下 API 自检在本机运行，无需第三方服务和扩展。
 
 ```sh
 git clone https://github.com/Jixiangup/guyu.git

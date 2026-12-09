@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/api",
+    "crates/client",
     "crates/core",
     "crates/wasm-abi",
     "crates/guyu",

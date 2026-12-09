@@ -1,45 +1,26 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext as _, AsyncApp, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _, Disableable as _,
         button::{Button, ButtonVariants as _},
         form::{Field, Form},
         h_flex,
-        input::{Input, InputContentType, InputEvent, InputState},
-        scroll::ScrollableElement as _,
-        sidebar::{Sidebar, SidebarHeader, SidebarMenu, SidebarMenuItem},
+        input::{Input, InputEvent, InputState},
         v_flex,
     },
     div,
     prelude::FluentBuilder as _,
 };
-use guyu_core::{MediaKind, RunStatus};
+use guyu_api::{MediaKind, RunStatus, TaskRow};
+use guyu_client::Client;
 use uuid::Uuid;
 
-use crate::{
-    client::{Client, TaskRow},
-    extensions::Extensions,
-    settings::Settings,
-    store::Store,
-};
-
-const DEFAULT_ORIGIN: &str = "http://127.0.0.1:5266";
 const TASK_LIMIT: usize = 20;
 
-#[derive(Default)]
-enum Connection {
-    #[default]
-    Disconnected,
-    Connecting,
-    Connected(Client),
-}
-
-#[derive(Default)]
 enum Feed {
-    #[default]
     Connecting,
     Live,
     Reconnecting(String),
@@ -57,163 +38,61 @@ enum TaskCommand {
     Confirm(String),
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-enum Page {
-    #[default]
-    Tasks,
-    Settings,
-    Extensions,
-    Extension(String),
-    Store,
-}
-
-pub(crate) struct TaskConsole {
-    origin: Option<String>,
-    server: Entity<InputState>,
-    api_key: Entity<InputState>,
+pub(crate) struct Tasks {
+    client: Client,
     title: Entity<InputState>,
     episode: Entity<InputState>,
-    connection: Connection,
     feed: Feed,
     rows: Vec<TaskRow>,
-    page: Page,
-    settings: Option<Entity<Settings>>,
-    extensions: Option<Entity<Extensions>>,
-    extension_navigation: Option<Subscription>,
-    store: Option<Entity<Store>>,
-    connection_error: Option<String>,
     create_error: Option<String>,
     creating: bool,
     pending_task: Option<String>,
     task_error: Option<(String, String)>,
     retry_request: Option<(Draft, String)>,
     operation: Option<Task<()>>,
-    events: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    _events: Task<()>,
+    _submit_inputs: Vec<Subscription>,
 }
 
-impl TaskConsole {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, origin: Option<String>) -> Self {
-        let server = cx.new(|cx| {
-            InputState::new(window, cx).default_value(origin.as_deref().unwrap_or(DEFAULT_ORIGIN))
-        });
-        let api_key = cx.new(|cx| InputState::new(window, cx).masked(true));
+impl Tasks {
+    pub(crate) fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        client: Client,
+        rows: Vec<TaskRow>,
+    ) -> Self {
         let title = cx.new(|cx| InputState::new(window, cx));
         let episode = cx.new(|cx| InputState::new(window, cx));
-        let mut subscriptions = Vec::new();
-
-        for input in [&server, &api_key] {
-            subscriptions.push(cx.subscribe_in(input, window, |view, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    view.connect(cx);
-                }
-            }));
-        }
-        for input in [&title, &episode] {
-            subscriptions.push(
+        let submit_inputs = [&title, &episode]
+            .into_iter()
+            .map(|input| {
                 cx.subscribe_in(input, window, |view, _, event, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
                         view.create_task(window, cx);
                     }
-                }),
-            );
-        }
+                })
+            })
+            .collect();
+        let events = Self::subscribe(client.clone(), cx);
 
         Self {
-            origin,
-            server,
-            api_key,
+            client,
             title,
             episode,
-            connection: Connection::default(),
-            feed: Feed::default(),
-            rows: Vec::new(),
-            page: Page::default(),
-            settings: None,
-            extensions: None,
-            extension_navigation: None,
-            store: None,
-            connection_error: None,
+            feed: Feed::Connecting,
+            rows,
             create_error: None,
             creating: false,
             pending_task: None,
             task_error: None,
             retry_request: None,
             operation: None,
-            events: None,
-            _subscriptions: subscriptions,
+            _events: events,
+            _submit_inputs: submit_inputs,
         }
-    }
-
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.connection, Connection::Disconnected) {
-            return;
-        }
-        let server = self.server.read(cx).value();
-        let api_key = self.api_key.read(cx).value();
-        let client = match Client::new(server.trim(), api_key.as_ref()) {
-            Ok(client) => client,
-            Err(error) => {
-                self.connection_error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-
-        self.connection = Connection::Connecting;
-        self.connection_error = None;
-        cx.notify();
-        self.operation = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let result = client.list_tasks().await;
-            if let Err(error) = view.update(cx, |view, cx| {
-                match result {
-                    Ok(rows) => {
-                        view.rows = rows;
-                        view.connection = Connection::Connected(client.clone());
-                        let extensions = cx.new(|cx| Extensions::new(cx, client.clone()));
-                        view.extension_navigation =
-                            Some(cx.observe(&extensions, |_, _, cx| cx.notify()));
-                        view.extensions = Some(extensions);
-                        view.start_events(client, cx);
-                    }
-                    Err(error) => {
-                        view.connection = Connection::Disconnected;
-                        view.connection_error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            }) {
-                tracing::debug!(%error, "连接结果到达时控制台已关闭");
-            }
-        }));
-    }
-
-    fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.operation = None;
-        self.events = None;
-        self.rows.clear();
-        self.page = Page::default();
-        self.settings = None;
-        self.extension_navigation = None;
-        self.extensions = None;
-        self.store = None;
-        self.connection = Connection::Disconnected;
-        self.feed = Feed::default();
-        self.connection_error = None;
-        self.create_error = None;
-        self.creating = false;
-        self.pending_task = None;
-        self.task_error = None;
-        self.retry_request = None;
-        self.api_key
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
     }
 
     fn create_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Connection::Connected(client) = &self.connection else {
-            return;
-        };
         if self.creating || self.pending_task.is_some() {
             return;
         }
@@ -236,7 +115,7 @@ impl TaskConsole {
         self.creating = true;
         cx.notify();
 
-        let client = client.clone();
+        let client = self.client.clone();
         self.operation = Some(cx.spawn_in(window, async move |view, cx| {
             let result = client.create_task(&title, episode, Some(&key)).await;
             if let Err(error) = view.update_in(cx, |view, window, cx| {
@@ -260,9 +139,6 @@ impl TaskConsole {
     }
 
     fn command(&mut self, id: String, command: TaskCommand, cx: &mut Context<Self>) {
-        let Connection::Connected(client) = &self.connection else {
-            return;
-        };
         if self.creating || self.pending_task.is_some() {
             return;
         }
@@ -270,7 +146,7 @@ impl TaskConsole {
         self.pending_task = Some(id.clone());
         self.task_error = None;
         cx.notify();
-        let client = client.clone();
+        let client = self.client.clone();
         self.operation = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
             let result = match command {
                 TaskCommand::Cancel => client.cancel_task(&id).await,
@@ -313,9 +189,8 @@ impl TaskConsole {
         Ok(Draft { title, episode })
     }
 
-    fn start_events(&mut self, client: Client, cx: &mut Context<Self>) {
-        self.feed = Feed::Connecting;
-        self.events = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
+    fn subscribe(client: Client, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |view, cx: &mut AsyncApp| {
             let mut retry_delay = Duration::from_secs(1);
             loop {
                 let failure = match client.subscribe_tasks().await {
@@ -400,7 +275,7 @@ impl TaskConsole {
                     Err(error) => tracing::debug!(%error, "重连前未能刷新任务列表"),
                 }
             }
-        }));
+        })
     }
 
     fn upsert(&mut self, row: TaskRow) {
@@ -420,74 +295,7 @@ impl TaskConsole {
         self.rows.truncate(TASK_LIMIT);
     }
 
-    fn connection_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pending = matches!(self.connection, Connection::Connecting);
-        v_flex()
-            .gap_3()
-            .max_w_96()
-            .child(div().text_lg().child("连接 Guyu"))
-            .child(
-                Form::new()
-                    .child(
-                        Field::new().label("服务器地址").child(
-                            Input::new(&self.server)
-                                .readonly(self.origin.is_some())
-                                .disabled(pending),
-                        ),
-                    )
-                    .child(
-                        Field::new().label("API Key").child(
-                            Input::new(&self.api_key)
-                                .content_type(InputContentType::Password)
-                                .disabled(pending),
-                        ),
-                    )
-                    .footer(
-                        Button::new("connect")
-                            .primary()
-                            .label("连接")
-                            .loading(pending)
-                            .on_click(cx.listener(|view, _, _, cx| view.connect(cx))),
-                    ),
-            )
-            .children(self.connection_error.as_ref().map(|error| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone())
-            }))
-    }
-
-    fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        let Connection::Connected(client) = &self.connection else {
-            return;
-        };
-        match page {
-            Page::Settings if self.settings.is_none() => {
-                self.settings = Some(cx.new(|cx| Settings::new(window, cx, client.clone())));
-            }
-            Page::Extensions => {
-                if let Some(extensions) = self.extensions.as_ref() {
-                    extensions.update(cx, |extensions, cx| extensions.close_detail(cx));
-                }
-            }
-            Page::Extension(ref id) => {
-                if let Some(extensions) = self.extensions.as_ref() {
-                    extensions.update(cx, |extensions, cx| {
-                        extensions.select(id.clone(), window, cx)
-                    });
-                }
-            }
-            _ => {}
-        }
-        if page == Page::Store && self.store.is_none() {
-            self.store = Some(cx.new(|cx| Store::new(cx, client.clone())));
-        }
-        self.page = page;
-        cx.notify();
-    }
-
-    fn workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tasks(&self, cx: &Context<Self>) -> impl IntoElement {
         let feed_text = match &self.feed {
             Feed::Connecting => SharedString::from("正在订阅任务事件"),
             Feed::Live => SharedString::from("实时更新"),
@@ -620,14 +428,20 @@ impl TaskConsole {
                     .child(
                         Form::new()
                             .child(
-                                Field::new()
-                                    .label("片名")
-                                    .child(Input::new(&self.title).disabled(self.creating)),
+                                Field::new().label("片名").child(
+                                    Input::new(&self.title)
+                                        .id("task-title")
+                                        .aria_label("片名")
+                                        .disabled(self.creating),
+                                ),
                             )
                             .child(
-                                Field::new()
-                                    .label("集号（选填）")
-                                    .child(Input::new(&self.episode).disabled(self.creating)),
+                                Field::new().label("集号（选填）").child(
+                                    Input::new(&self.episode)
+                                        .id("task-episode")
+                                        .aria_label("集号（选填）")
+                                        .disabled(self.creating),
+                                ),
                             )
                             .footer(
                                 Button::new("create")
@@ -663,113 +477,9 @@ impl TaskConsole {
     }
 }
 
-impl Render for TaskConsole {
+impl Render for Tasks {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if matches!(self.connection, Connection::Connected(_)) {
-            match (
-                &self.page,
-                self.settings.as_ref(),
-                self.extensions.as_ref(),
-                self.store.as_ref(),
-            ) {
-                (Page::Settings, Some(settings), _, _) => settings.clone().into_any_element(),
-                (Page::Extensions | Page::Extension(_), _, Some(extensions), _) => {
-                    extensions.clone().into_any_element()
-                }
-                (Page::Store, _, _, Some(store)) => store.clone().into_any_element(),
-                _ => self.workspace(cx).into_any_element(),
-            }
-        } else {
-            self.connection_form(cx).into_any_element()
-        };
-        let connected = matches!(self.connection, Connection::Connected(_));
-        let workspace = div()
-            .id("task-workspace")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(div().px_5().py_4().child(content));
-        if connected {
-            return h_flex()
-                .items_stretch()
-                .size_full()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
-                .child(
-                    Sidebar::new("console-navigation")
-                        .w_40()
-                        .header(SidebarHeader::new().child("Guyu 控制台"))
-                        .child(
-                            SidebarMenu::new().children(
-                                [
-                                    (Page::Tasks, "tasks", "任务"),
-                                    (Page::Settings, "settings", "设置"),
-                                    (Page::Extensions, "extensions", "扩展"),
-                                    (Page::Store, "official-store", "扩展商店"),
-                                ]
-                                .map(|(page, id, label)| {
-                                    SidebarMenuItem::new(label)
-                                        .id(id)
-                                        .active(self.page == page)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.open_page(page.clone(), window, cx)
-                                        }))
-                                })
-                                .into_iter()
-                                .chain(
-                                    self.extensions.iter().flat_map(|extensions| {
-                                        extensions.read(cx).pages().map(|(id, label)| {
-                                            let page = Page::Extension(id.to_owned());
-                                            SidebarMenuItem::new(label.to_owned())
-                                                .id(SharedString::from(format!("extension/{id}")))
-                                                .active(self.page == page)
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        view.open_page(page.clone(), window, cx)
-                                                    },
-                                                ))
-                                        })
-                                    }),
-                                ),
-                            ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            h_flex().justify_end().px_5().pt_3().child(
-                                Button::new("disconnect")
-                                    .ghost()
-                                    .label("断开连接")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.disconnect(window, cx)
-                                    })),
-                            ),
-                        )
-                        .child(workspace),
-                )
-                .into_any_element();
-        }
-
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .text_lg()
-                    .child("Guyu 控制台"),
-            )
-            .child(workspace)
-            .into_any_element()
+        self.render_tasks(cx)
     }
 }
 

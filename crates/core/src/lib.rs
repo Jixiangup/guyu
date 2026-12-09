@@ -1,8 +1,7 @@
-//! guyu 宿主核心：领域类型、扩展 manifest、整理规则，以及正在替换流水线的调度契约（[`kernel`]）。
+//! Guyu 宿主领域类型、扩展包清单、媒体库整理与调度逻辑（[`kernel`]）。
 //!
-//! 本 crate 只有业务类型，不含任何传输层（聊天平台、HTTP）的形状。
-//! 相邻 crate：`guyu-wasm-abi` 负责把这里的类型与 WIT（`guyu:abi@0.1.0`）互转，
-//! `guyu`（宿主）用它驱动引擎，并把 [`TaskEvent`] 通过 HTTP / WebSocket / SSE / webhook 推给外部接入方。
+//! 公共任务、事件与扩展声明来自 [`guyu_api`]，本 crate 保留它们的旧导入路径。
+//! `guyu-wasm-abi` 负责与 WIT（`guyu:abi@0.1.0`）互转，`guyu` 使用领域逻辑编排任务。
 //!
 //! # ABI 变更
 //!

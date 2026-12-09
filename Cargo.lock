@@ -1202,6 +1202,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "console"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "futures-util",
+ "gpui-kit",
+ "guyu-api",
+ "guyu-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "console_error_panic_hook"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3561,6 +3580,7 @@ dependencies = [
  "dotenvy",
  "fastrand",
  "futures-util",
+ "guyu-api",
  "guyu-core",
  "guyu-wasm-abi",
  "hex",
@@ -3587,6 +3607,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "guyu-api"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "url",
+]
+
+[[package]]
 name = "guyu-cli"
 version = "0.1.0"
 dependencies = [
@@ -3601,22 +3632,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "guyu-console"
+name = "guyu-client"
 version = "0.1.0"
 dependencies = [
- "console_error_panic_hook",
  "eventsource-stream",
  "futures-util",
- "gpui-kit",
- "guyu-core",
+ "guyu-api",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "url",
- "uuid",
- "wasm-bindgen",
  "web-sys",
 ]
 
@@ -3625,12 +3651,12 @@ name = "guyu-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "guyu-api",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml",
  "tempfile",
- "url",
  "zip",
 ]
 

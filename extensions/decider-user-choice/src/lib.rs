@@ -10,7 +10,7 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "extension" });
 
-use guyu::abi::types::*;
+use guyu::abi::types::Candidate;
 
 use guyu::abi::log;
 

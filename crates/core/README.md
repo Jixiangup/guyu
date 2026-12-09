@@ -1,9 +1,8 @@
 # guyu-core
 
-谷雨的领域类型层：任务阶段、候选、请求、统一事件 `TaskEvent`、扩展 manifest 与媒体库整理规则。
+谷雨的宿主领域层，负责调度、扩展包清单和媒体库整理。HTTP 客户端与宿主共用 `guyu-api` 定义的任务、事件、配置与方案类型。`guyu-core` 继续提供这些类型的原有导入路径。
 
-- **只有业务类型**，不含任何聊天平台或 HTTP 的形状。
-- 被 `guyu-wasm-abi`（与 WIT 互转）和 `guyu`（宿主）依赖。
+- `guyu-wasm-abi` 使用领域类型与 WIT 互转，`guyu` 使用领域逻辑编排任务。
 - `TaskEvent` 是 WebSocket、SSE、webhook 共用的事件结构，可选字段缺失时在 JSON 中省略。
 - `ExtensionKind` 有 8 个：`search`、`validator`、`decider`、`transfer`、`downloader`、`publisher`、`metadata`、`notifier`。`frontend` 已删除，接入方一律走宿主的 HTTP API。
 

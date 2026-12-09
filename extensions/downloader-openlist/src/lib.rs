@@ -9,7 +9,7 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "extension" });
 
-use guyu::abi::types::*;
+use guyu::abi::types::{CloudFile, DownloadedFile, StepOutput};
 
 use std::fmt::Write as _;
 

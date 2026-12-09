@@ -13,28 +13,12 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use guyu_api::ErrorEnvelope;
+pub use guyu_api::ErrorObject;
 use serde_json::{Map, Value};
 use tracing::error;
 
 use crate::{engine::RequestRejected, state::TaskError};
-
-/// 错误对象，单条接口放在 `{"error": ...}` 里，批量接口放在每条结果的 `error` 字段里。
-#[derive(Debug, Clone, Serialize)]
-pub struct ErrorObject {
-    pub code: &'static str,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
-    /// 本次请求的追踪 ID，与响应头 `x-request-id` 相同；客户端报问题时带上。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trace_id: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct ErrorBody<'a> {
-    error: &'a ErrorObject,
-}
 
 /// HTTP 层的业务错误。
 ///
@@ -52,7 +36,7 @@ impl ApiError {
         Self {
             status,
             object: ErrorObject {
-                code,
+                code: code.to_owned(),
                 message: message.into(),
                 details: None,
                 trace_id: crate::http::current_trace_id(),
@@ -225,8 +209,8 @@ impl ApiError {
         self.status
     }
 
-    pub fn code(&self) -> &'static str {
-        self.object.code
+    pub fn code(&self) -> &str {
+        &self.object.code
     }
 
     pub fn retry_after(&self) -> Option<u64> {
@@ -241,13 +225,8 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut response = (
-            self.status,
-            Json(ErrorBody {
-                error: &self.object,
-            }),
-        )
-            .into_response();
+        let mut response =
+            (self.status, Json(ErrorEnvelope { error: self.object })).into_response();
         let headers = response.headers_mut();
         if let Some(seconds) = self.retry_after
             && let Ok(value) = HeaderValue::from_str(&seconds.to_string())

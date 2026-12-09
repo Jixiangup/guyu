@@ -17,13 +17,13 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use guyu_core::{
-    CapabilityRequest, ConfigField, ConfigValueType, ExtensionDeclaration, Grant,
-    kernel::CAP_HTTP_FETCH, validate_grant,
+use guyu_api::{
+    CAP_HTTP_FETCH, CapabilityRequest, ConfigField, ConfigValueType, ExtensionDeclaration, Grant,
+    validate_grant,
 };
 use serde_json::{Map, Number, Value};
 
-use crate::client::{Client, ClientError, ExtensionConfigStatus, ExtensionGrants};
+use guyu_client::{Client, ClientError, ExtensionConfigStatus, ExtensionGrants};
 
 const PAGE_SIZE: usize = 20;
 
@@ -159,19 +159,25 @@ impl Extensions {
             .map(|entry| (entry.name.as_str(), entry.label.as_str()))
     }
 
+    pub(crate) fn selected_extension(&self) -> Option<&str> {
+        self.selection
+            .as_ref()
+            .map(|selection| selection.extension_id.as_str())
+    }
+
     pub(crate) fn select(
         &mut self,
         extension_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.operation.is_some()
-            || self.selection.as_ref().is_some_and(|selection| {
-                selection.extension_id == extension_id
-                    && !matches!(selection.detail, Load::Failed(_))
-            })
-        {
-            return;
+    ) -> bool {
+        if self.operation.is_some() {
+            return self.selected_extension() == Some(extension_id.as_str());
+        }
+        if self.selection.as_ref().is_some_and(|selection| {
+            selection.extension_id == extension_id && !matches!(selection.detail, Load::Failed(_))
+        }) {
+            return true;
         }
         self.selection = Some(Selection {
             extension_id: extension_id.clone(),
@@ -209,6 +215,7 @@ impl Extensions {
             }
         }));
         cx.notify();
+        true
     }
 
     fn detail_mut(&mut self) -> Option<&mut ExtensionDetail> {
@@ -218,13 +225,14 @@ impl Extensions {
         }
     }
 
-    pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) -> bool {
         if self.operation.is_some() {
-            return;
+            return false;
         }
         self.request = None;
         self.selection = None;
         cx.notify();
+        true
     }
 
     fn save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,7 +460,7 @@ impl Extensions {
                             .outline()
                             .label(format!("{} · {}", extension.label, extension.name))
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select(id.clone(), window, cx)
+                                view.select(id.clone(), window, cx);
                             }))
                     }))
                     .when(list.len() > PAGE_SIZE, |list_view| {
@@ -505,7 +513,9 @@ impl Extensions {
                             "返回扩展"
                         })
                         .disabled(busy)
-                        .on_click(cx.listener(|view, _, _, cx| view.close_detail(cx))),
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.close_detail(cx);
+                        })),
                 ),
             )
             .child(match &selection.detail {
@@ -519,7 +529,7 @@ impl Extensions {
                             h_flex().child(
                                 Button::new("extension-retry").label("重新读取").on_click(
                                     cx.listener(move |view, _, window, cx| {
-                                        view.select(id.clone(), window, cx)
+                                        view.select(id.clone(), window, cx);
                                     }),
                                 ),
                             ),

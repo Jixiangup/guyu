@@ -7,7 +7,7 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
     exit 1
 fi
 
-cargo build --locked --release --target wasm32-unknown-unknown -p guyu-console --lib
+cargo build --locked --release --target wasm32-unknown-unknown -p console --lib
 wasm="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/guyu_console.wasm"
 output=dist/console
 mkdir -p "$output/wasm"

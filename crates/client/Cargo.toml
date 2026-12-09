@@ -1,0 +1,31 @@
+[package]
+name = "guyu-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "连接 Guyu 宿主的异步 HTTP 和 SSE 客户端"
+repository = "https://github.com/Jixiangup/guyu"
+readme = "README.md"
+rust-version = "1.100"
+
+[lib]
+path = "src/client.rs"
+
+[dependencies]
+eventsource-stream = "0.2.3"
+futures-util.workspace = true
+guyu-api = { version = "0.1.0", path = "../api" }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+web-sys = { version = "0.3", features = ["Location", "Window"] }
+
+[lints]
+workspace = true
