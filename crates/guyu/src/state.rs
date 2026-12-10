@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 
-use guyu_api::{CandidateAttempt, MetadataStatus, TaskActions, TaskMetadata};
+use guyu_api::{CandidateAttempt, MetadataStatus, TaskActions, TaskMetadata, TransferInfo};
 use guyu_core::{
     Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, Profile, PublishedFile,
     RunStatus, ScheduleStatus, TaskRequest, run_status,
@@ -67,6 +67,8 @@ pub struct TaskRecord {
     pub chosen_source: Option<ChoiceSource>,
     /// 当前执行轮次；重试时递增，用来区分本轮尝试与历史记录。
     pub attempt_round: u32,
+    /// 最近一次文件传输的结构化信息，随任务快照一起下发。
+    pub transfer: Option<TransferInfo>,
 }
 
 /// 候选选择的来源。人工选择的候选失败时回到选择，自动选择的按换源处理。
@@ -328,7 +330,7 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label, first_claimed_at, cancel_source, metadata_status, metadata_json, metadata_version, attempts_json, chosen_source, attempt_round";
+const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label, first_claimed_at, cancel_source, metadata_status, metadata_json, metadata_version, attempts_json, chosen_source, attempt_round, transfer_json";
 
 const DEFAULT_PROFILE_BODY: &str =
     "SELECT body FROM profile WHERE is_default = 1 ORDER BY name LIMIT 1";
@@ -474,6 +476,8 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
             .as_deref()
             .and_then(ChoiceSource::parse),
         attempt_round: row.get::<_, i64>(27)?.clamp(0, i64::from(u32::MAX)) as u32,
+        transfer: serde_json::from_str(&row.get::<_, String>(28)?)
+            .context("传输进度反序列化失败")?,
     })
 }
 
@@ -653,6 +657,7 @@ impl State {
             ("attempts_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("chosen_source", "TEXT"),
             ("attempt_round", "INTEGER NOT NULL DEFAULT 0"),
+            ("transfer_json", "TEXT NOT NULL DEFAULT 'null'"),
         ] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1")?
@@ -1698,6 +1703,17 @@ impl State {
             "UPDATE tasks SET attempts_json = ?2, updated_at = ?3
              WHERE id = ?1 AND deleted_at IS NULL",
             params![id_num, encoded, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 写入当前文件的结构化传输进度。终态阶段（完成）之后不再接受新的进度。
+    pub fn set_transfer(&self, id: &str, transfer: Option<&TransferInfo>) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let encoded = serde_json::to_string(&transfer).context("传输进度序列化失败")?;
+        self.conn().execute(
+            "UPDATE tasks SET transfer_json = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![id_num, encoded],
         )?;
         Ok(())
     }

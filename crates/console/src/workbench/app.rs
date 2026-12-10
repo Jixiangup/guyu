@@ -56,7 +56,8 @@ use crate::{
         state::{
             AnchorOutcome, BoundedLog, EventLevel, HostLogEntry, LevelFilter, TabId, TabSet,
             TaskFilter, TaskLogEntry, can_cancel, can_delete, can_retry, context_targets,
-            format_host_clock, format_host_short, parse_episodes_input, resolve_anchor,
+            format_host_clock, format_host_short, format_transfer, parse_episodes_input,
+            resolve_anchor,
         },
     },
 };
@@ -351,12 +352,14 @@ impl Session {
         let (level, text) = task_event_text(event);
         let task_id = event.task_id.clone();
         let at = event.at;
+        let transfer = event.transfer.clone();
         self.task_events.push(move |id| TaskLogEntry {
             id,
             at,
             task_id: Some(task_id),
             level,
             text,
+            transfer,
         });
         if self.bottom.paused {
             self.bottom.pending += 1;
@@ -377,6 +380,10 @@ impl Session {
 }
 
 fn task_event_text(event: &TaskEvent) -> (EventLevel, String) {
+    // 传输事件按结构化字段渲染：集号、字节与速率都来自同一个事件，不解析文案。
+    if let Some(transfer) = &event.transfer {
+        return (EventLevel::Info, format_transfer(transfer));
+    }
     if let Some(error) = &event.error {
         return (EventLevel::Error, error.clone());
     }

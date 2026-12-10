@@ -352,6 +352,75 @@ impl CandidateAttempt {
     }
 }
 
+/// 当前文件的传输方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    /// 从网盘/OpenList 下载到暂存目录。
+    Download,
+    /// 从暂存目录上传到媒体库。
+    Upload,
+}
+
+impl TransferDirection {
+    /// 返回此值的 JSON 字符串拼写。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransferDirection::Download => "download",
+            TransferDirection::Upload => "upload",
+        }
+    }
+
+    /// 解析 JSON 字符串；未知值返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "download" => Some(TransferDirection::Download),
+            "upload" => Some(TransferDirection::Upload),
+            _ => None,
+        }
+    }
+}
+
+/// 一次传输的当前阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPhase {
+    /// 正在传字节。
+    Sending,
+    /// 字节已发完，等待远端确认或核对。
+    Sent,
+    /// 该文件已完成。
+    Done,
+}
+
+/// 当前文件的结构化传输信息。
+///
+/// 桌面与 Web 都按这些字段显示「第几集、已传多少、多少速率」，不从任务文案反解析。
+/// 独立的当前文件进度，与任务总进度分开推进。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferInfo {
+    /// 下载还是上传。
+    pub direction: TransferDirection,
+    /// 文件标识：云内路径或暂存相对路径。
+    pub file_id: String,
+    /// 展示用文件名。
+    pub file_name: String,
+    /// 文件对应的集号；电影或识别不出时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<u32>,
+    /// 该文件已处理的字节数。
+    #[serde(default)]
+    pub bytes: u64,
+    /// 该文件总字节数；未知时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// 当前速率，字节/秒；没有有效采样时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f64>,
+    /// 当前阶段。
+    pub phase: TransferPhase,
+}
+
 /// 候选资源
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
@@ -493,6 +562,9 @@ pub struct TaskEvent {
     /// 与任务接口相同的分集状态与失败原因。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<EpisodeItem>,
+    /// 当前文件的传输进度；没有传输时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<TransferInfo>,
     /// 候选尝试与换源记录；有变化时随事件推送。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<CandidateAttempt>,
@@ -520,6 +592,7 @@ impl TaskEvent {
             step: None,
             step_label: None,
             items: Vec::new(),
+            transfer: None,
             attempts: Vec::new(),
             metadata: None,
             actions: TaskActions::default(),

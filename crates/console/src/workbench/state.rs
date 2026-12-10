@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use guyu_api::{RunStatus, TaskRow};
+use guyu_api::{RunStatus, TaskRow, TransferDirection, TransferInfo, TransferPhase};
 use time::{OffsetDateTime, UtcOffset};
 
 /// 左侧任务列表的状态筛选。
@@ -712,6 +712,61 @@ pub struct TaskLogEntry {
     pub level: EventLevel,
     /// 正文。
     pub text: String,
+    /// 该事件携带的结构化传输信息；日志按字段渲染，不从正文反解析。
+    pub transfer: Option<TransferInfo>,
+}
+
+/// 字节数按 1024 换算为 MiB/GiB，与宿主的传输文案保持一致。
+pub fn transfer_size_text(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
+/// 速率统一按 MiB/s 显示。
+pub fn transfer_rate_text(rate: f64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    format!("{:.1} MiB/s", rate / MIB)
+}
+
+/// 按结构化字段渲染一条传输日志：方向、集号（或安全文件名）、字节与速率。
+///
+/// 电影或识别不出集号时显示文件名；总量未知时只显示已处理字节和可用速率。
+pub fn format_transfer(info: &TransferInfo) -> String {
+    let label = match info.episode {
+        Some(episode) => format!("第 {episode} 集"),
+        None => info.file_name.clone(),
+    };
+    let direction = match info.direction {
+        TransferDirection::Download => "下载",
+        TransferDirection::Upload => "上传",
+    };
+    match info.phase {
+        TransferPhase::Sending => {
+            let mut text = format!("{direction}{label} · {}", transfer_size_text(info.bytes));
+            if let Some(total) = info.total {
+                text.push_str(&format!(" / {}", transfer_size_text(total)));
+            }
+            if let Some(rate) = info.rate {
+                text.push_str(&format!(" · {}", transfer_rate_text(rate)));
+            }
+            text
+        }
+        TransferPhase::Sent => match info.direction {
+            TransferDirection::Upload => {
+                format!("{label}上传数据已发送，正在核对远端文件")
+            }
+            TransferDirection::Download => format!("{label}下载数据已收完"),
+        },
+        TransferPhase::Done => match info.direction {
+            TransferDirection::Upload => format!("{label}发布完成"),
+            TransferDirection::Download => format!("{label}下载完成"),
+        },
+    }
 }
 
 impl LogRecord for TaskLogEntry {

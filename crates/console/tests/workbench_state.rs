@@ -381,6 +381,7 @@ fn log_view_filters_by_level_and_task_after_eviction() {
             at: index as i64,
             task_id: Some(if index < 4 { "a" } else { "b" }.to_owned()),
             level,
+            transfer: None,
             text: format!("event {index}"),
         });
     }
@@ -504,4 +505,73 @@ fn draft_filter_keeps_drafts_out_of_active_and_queued_counts() {
     assert_eq!(filter_tasks(&rows, TaskFilter::Draft, "").len(), 1);
     assert_eq!(filter_tasks(&rows, TaskFilter::Active, "").len(), 2);
     assert_eq!(TaskFilter::ALL.len(), 6);
+}
+
+#[test]
+fn transfer_lines_use_structured_fields() {
+    use console::workbench::state::format_transfer;
+    use guyu_api::{TransferDirection, TransferInfo, TransferPhase};
+
+    let download = TransferInfo {
+        direction: TransferDirection::Download,
+        file_id: "/staging/电视剧/仙逆/163 4K.mp4".into(),
+        file_name: "163 4K.mp4".into(),
+        episode: Some(163),
+        bytes: 1024 * 1024 * 1024,
+        total: Some(1024 * 1024 * 1024 + 317 * 1024 * 1024),
+        rate: Some(28.9 * 1024.0 * 1024.0),
+        phase: TransferPhase::Sending,
+    };
+    let line = format_transfer(&download);
+    assert!(line.starts_with("下载第 163 集"), "{line}");
+    assert!(line.contains("1.00 GiB / 1.31 GiB"), "{line}");
+    assert!(line.contains("28.9 MiB/s"), "{line}");
+
+    let upload = TransferInfo {
+        direction: TransferDirection::Upload,
+        file_id: "163 4K.mp4".into(),
+        file_name: "163 4K.mp4".into(),
+        episode: Some(163),
+        bytes: 640 * 1024 * 1024,
+        total: Some(1024 * 1024 * 1024 + 317 * 1024 * 1024),
+        rate: Some(22.4 * 1024.0 * 1024.0),
+        phase: TransferPhase::Sending,
+    };
+    assert!(
+        format_transfer(&upload).starts_with("上传第 163 集 · 640.0 MiB"),
+        "{}",
+        format_transfer(&upload)
+    );
+
+    let sent = TransferInfo {
+        phase: TransferPhase::Sent,
+        ..upload.clone()
+    };
+    assert_eq!(
+        format_transfer(&sent),
+        "第 163 集上传数据已发送，正在核对远端文件"
+    );
+
+    let done = TransferInfo {
+        phase: TransferPhase::Done,
+        direction: TransferDirection::Upload,
+        ..upload
+    };
+    assert_eq!(format_transfer(&done), "第 163 集发布完成");
+
+    // 电影/识别不出集号时显示安全文件名；总量与速率缺失时只显示已处理字节。
+    let movie = TransferInfo {
+        direction: TransferDirection::Download,
+        file_id: "流浪地球2.2023.2160p.mkv".into(),
+        file_name: "流浪地球2.2023.2160p.mkv".into(),
+        episode: None,
+        bytes: 128 * 1024 * 1024,
+        total: None,
+        rate: None,
+        phase: TransferPhase::Sending,
+    };
+    assert_eq!(
+        format_transfer(&movie),
+        "下载流浪地球2.2023.2160p.mkv · 128.0 MiB"
+    );
 }

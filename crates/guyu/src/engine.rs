@@ -22,10 +22,12 @@ use guyu_core::{
 use crate::config::Config;
 use crate::events::event_of;
 use crate::extension::{
-    DownloadProgressFn, EngineHandle, ExtensionRegistry, ExtensionSnapshot, LoadedExtension,
+    EngineHandle, ExtensionRegistry, ExtensionSnapshot, LoadedExtension, TransferProgressFn,
+    TransferSample,
 };
 use crate::metadata;
 use crate::state::{State, TaskError, TaskRecord, TaskStepOutput, now_ms};
+use guyu_api::{TransferDirection, TransferInfo, TransferPhase};
 
 /// 提交前就被拒绝的任务：请求本身不合法或当前环境没法安全地执行它。
 #[derive(Debug)]
@@ -87,6 +89,88 @@ fn download_progress_message(bytes: u64, total: u64, speed: f64) -> String {
         format!("下载 {}/{} · {speed_text}", size(bytes), size(total))
     } else {
         format!("下载 {} · {speed_text}", size(bytes))
+    }
+}
+
+/// 集号标签：有集号用「第 N 集」，否则用安全文件名。
+fn transfer_label(sample: &TransferSample) -> String {
+    match sample.episode {
+        Some(episode) => format!("第 {episode} 集"),
+        None => sample.file_name.clone(),
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
+fn rate_text(rate: f64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    format!("{:.1} MiB/s", rate / MIB)
+}
+
+/// 一条进度/阶段消息。桌面与 Web 另外按结构化字段渲染，避免从文案反解析。
+fn transfer_message(sample: &TransferSample) -> String {
+    let label = transfer_label(sample);
+    match (sample.direction, sample.phase) {
+        (TransferDirection::Download, TransferPhase::Sending) => {
+            if sample.total > 0 {
+                format!(
+                    "下载{label} · {} / {} · {}",
+                    size_text(sample.bytes),
+                    size_text(sample.total),
+                    rate_text(sample.rate)
+                )
+            } else {
+                format!(
+                    "下载{label} · {} · {}",
+                    size_text(sample.bytes),
+                    rate_text(sample.rate)
+                )
+            }
+        }
+        (TransferDirection::Download, TransferPhase::Sent) => format!("下载{label}数据已收完"),
+        (TransferDirection::Download, TransferPhase::Done) => format!("{label}下载完成"),
+        (TransferDirection::Upload, TransferPhase::Sending) => {
+            if sample.total > 0 {
+                format!(
+                    "上传{label} · {} / {} · {}",
+                    size_text(sample.bytes),
+                    size_text(sample.total),
+                    rate_text(sample.rate)
+                )
+            } else {
+                format!(
+                    "上传{label} · {} · {}",
+                    size_text(sample.bytes),
+                    rate_text(sample.rate)
+                )
+            }
+        }
+        (TransferDirection::Upload, TransferPhase::Sent) => {
+            format!("{label}上传数据已发送，正在核对远端文件")
+        }
+        (TransferDirection::Upload, TransferPhase::Done) => format!("{label}发布完成"),
+    }
+}
+
+/// 把采样转换成对外的结构化传输信息。
+fn transfer_info(sample: &TransferSample) -> TransferInfo {
+    TransferInfo {
+        direction: sample.direction,
+        file_id: sample.file_id.clone(),
+        file_name: sample.file_name.clone(),
+        episode: sample.episode,
+        bytes: sample.bytes,
+        total: (sample.total > 0).then_some(sample.total),
+        rate: (sample.rate > 0.0).then_some(sample.rate),
+        phase: sample.phase,
     }
 }
 
@@ -720,14 +804,93 @@ impl Engine {
             }
             (LocalFiles, LibraryFiles) => {
                 let files = self.library_files(id, request, &record.local_files)?;
+                let expected_step = record.step_index;
+                let sent: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+                let upload_progress = {
+                    let state = self.state.clone();
+                    let sink = self
+                        .event_sink
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let task_id = id.to_string();
+                    let sent = Arc::clone(&sent);
+                    Arc::new(Box::new(move |sample: TransferSample| {
+                        let Ok(Some(record)) = state.get_task(&task_id) else {
+                            return;
+                        };
+                        if record.schedule != ScheduleStatus::Running
+                            || record.step_index != expected_step
+                        {
+                            return;
+                        }
+                        if matches!(sample.phase, TransferPhase::Sent | TransferPhase::Done) {
+                            sent.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(sample.file_id.clone());
+                        }
+                        let message = transfer_message(&sample);
+                        if let Err(error) =
+                            state.set_transfer(&task_id, Some(&transfer_info(&sample)))
+                        {
+                            warn!(task_id = %task_id, %error, "无法写入上传进度");
+                        }
+                        if let Err(error) = state.update_task(
+                            &task_id,
+                            ScheduleStatus::Running,
+                            record.progress,
+                            Some(&message),
+                            None,
+                            None,
+                            None,
+                        ) {
+                            warn!(task_id = %task_id, %error, "无法写入上传消息");
+                            return;
+                        }
+                        if let Some(sink) = &sink
+                            && let Ok(Some(record)) = state.get_task(&task_id)
+                        {
+                            sink(event_of(&record, now_ms()));
+                        }
+                    }) as TransferProgressFn)
+                };
                 let mut published = Vec::new();
                 let mut targets = HashSet::new();
                 for extension in group {
-                    for file in extension.call_publish(files.clone(), &episodes)? {
+                    for file in extension.call_publish(
+                        files.clone(),
+                        &episodes,
+                        Some(upload_progress.clone()),
+                    )? {
                         if targets.insert(file.target.clone()) {
                             published.push(file);
                         }
                     }
+                }
+                // 发布完成在扩展返回之后记录：此时远端大小核对已经通过。
+                for file in &published {
+                    let uploaded = sent
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains(&file.source);
+                    let label = match file_episode(&file.target) {
+                        Some(episode) => format!("第 {episode} 集"),
+                        None => file.target.clone(),
+                    };
+                    let message = if uploaded {
+                        format!("{label}发布完成")
+                    } else {
+                        format!("{label}无需上传（本机发布或远端已存在）")
+                    };
+                    self.update(
+                        id,
+                        ScheduleStatus::Running,
+                        record.progress,
+                        Some(&message),
+                        None,
+                        None,
+                        None,
+                    )?;
                 }
                 let files =
                     self.scope_files(id, request, published, "没有发布目标集", |file| {
@@ -989,11 +1152,15 @@ impl Engine {
         std::fs::create_dir_all(&staging).with_context(|| {
             format!("无法创建下载暂存目录 {}（STAGING_DIR）", staging.display())
         })?;
-        let mut progress = Some(self.download_progress(id, start, end));
+        let expected_step = self.reload(id)?.step_index;
+        let progress =
+            Arc::new(self.transfer_progress(id, start, end, remote.len().max(1), expected_step));
         let mut files = Vec::new();
         let mut seen = HashSet::new();
         for extension in group {
-            for file in extension.call_download(remote.to_vec(), episodes, progress.take())? {
+            for file in
+                extension.call_download(remote.to_vec(), episodes, Some(progress.clone()))?
+            {
                 if seen.insert(file.path.clone()) {
                     files.push(file);
                 }
@@ -1002,7 +1169,15 @@ impl Engine {
         Ok(files)
     }
 
-    fn download_progress(&self, id: &str, start: u8, end: u8) -> DownloadProgressFn {
+    /// 构造下载/上传共用的进度回调：当前文件进度独立，任务总进度按文件数推进。
+    fn transfer_progress(
+        &self,
+        id: &str,
+        start: u8,
+        end: u8,
+        total_files: usize,
+        expected_step: Option<usize>,
+    ) -> TransferProgressFn {
         let state = self.state.clone();
         let sink = self
             .event_sink
@@ -1010,15 +1185,36 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let id = id.to_string();
-        Box::new(move |bytes, total, speed| {
-            let percent = if total > 0 {
-                (f64::from(start) + f64::from(end - start) * bytes as f64 / total as f64)
-                    .round()
-                    .clamp(f64::from(start), f64::from(end)) as u8
-            } else {
-                start
+        let completed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        Box::new(move |sample: TransferSample| {
+            let Ok(Some(record)) = state.get_task(&id) else {
+                return;
             };
-            let message = download_progress_message(bytes, total, speed);
+            // 迟到的进度不能覆盖后续阶段或任务终态。
+            if record.schedule != ScheduleStatus::Running || record.step_index != expected_step {
+                return;
+            }
+            let done_count = {
+                let mut completed = completed.lock().unwrap_or_else(PoisonError::into_inner);
+                if sample.phase == TransferPhase::Done {
+                    completed.insert(sample.file_id.clone());
+                }
+                completed.len()
+            };
+            let file_fraction = if sample.total > 0 {
+                (sample.bytes as f64 / sample.total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let fraction =
+                ((done_count as f64 + file_fraction) / total_files as f64).clamp(0.0, 1.0);
+            let percent = (f64::from(start) + f64::from(end.saturating_sub(start)) * fraction)
+                .round()
+                .clamp(f64::from(start), f64::from(end)) as u8;
+            let message = transfer_message(&sample);
+            if let Err(error) = state.set_transfer(&id, Some(&transfer_info(&sample))) {
+                warn!(task_id = %id, %error, "无法写入传输进度");
+            }
             if let Err(error) = state.update_task(
                 &id,
                 ScheduleStatus::Running,
@@ -1028,15 +1224,13 @@ impl Engine {
                 None,
                 None,
             ) {
-                warn!(task_id = %id, %error, "无法写入下载进度");
+                warn!(task_id = %id, %error, "无法写入传输消息");
                 return;
             }
-            if let Some(sink) = &sink {
-                match state.get_task(&id) {
-                    Ok(Some(record)) => sink(event_of(&record, now_ms())),
-                    Ok(None) => {}
-                    Err(error) => warn!(task_id = %id, %error, "无法发出下载进度"),
-                }
+            if let Some(sink) = &sink
+                && let Ok(Some(record)) = state.get_task(&id)
+            {
+                sink(event_of(&record, now_ms()));
             }
         })
     }

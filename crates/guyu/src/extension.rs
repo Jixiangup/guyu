@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
+use guyu_api as api_transfer;
 use guyu_api::{
     CatalogVersion, ExtensionCatalogSnapshot, ExtensionSummary, InstallResult,
     PublishExtensionResult, ReloadExtensionsResult,
@@ -45,9 +46,31 @@ const FUEL_PER_CALL: u64 = 1_000_000_000;
 /// 而不是把超大响应塞进 wasm 内存（既保护内存，也避免解析中途耗尽燃料 trap）。
 const MAX_EXTENSION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// 下载进度回调：已下字节数、总量（未知为 0）、平均速率（字节/秒）。
-/// 由引擎在调用下载扩展前注入，宿主流式下载时周期上报；同线程同步调用，不能阻塞。
-pub type DownloadProgressFn = Box<dyn Fn(u64, u64, f64) + Send + Sync>;
+/// 一次文件传输的进度采样：方向、文件身份、字节与速率。
+///
+/// 由引擎在调用下载/发布扩展前注入，宿主流式搬运时周期上报；同线程同步调用，不能阻塞。
+#[derive(Debug, Clone)]
+pub struct TransferSample {
+    /// 下载还是上传。
+    pub direction: api_transfer::TransferDirection,
+    /// 文件标识（云内路径或暂存相对路径）。
+    pub file_id: String,
+    /// 展示用文件名。
+    pub file_name: String,
+    /// 文件对应的集号；识别不出时为空。
+    pub episode: Option<u32>,
+    /// 已处理字节。
+    pub bytes: u64,
+    /// 总字节；未知为 0。
+    pub total: u64,
+    /// 速率，字节/秒。
+    pub rate: f64,
+    /// 当前阶段。
+    pub phase: api_transfer::TransferPhase,
+}
+
+/// 传输进度回调。宿主流式下载与上传都会按约一秒的节奏上报。
+pub type TransferProgressFn = Box<dyn Fn(TransferSample) + Send + Sync>;
 
 /// 一个扩展实例内的命名锁表。锁按扩展隔离，调用结束时由 [`HostState`] 自动释放。
 #[derive(Default)]
@@ -85,7 +108,8 @@ pub struct HostState {
     capabilities: Vec<CapabilityRequest>,
     config_values: serde_json::Map<String, serde_json::Value>,
     staging_root: std::path::PathBuf,
-    download_progress: Option<DownloadProgressFn>,
+    download_progress: Option<Arc<TransferProgressFn>>,
+    upload_progress: Option<Arc<TransferProgressFn>>,
     locks: Arc<ExtensionLocks>,
     held_locks: Vec<String>,
 }
@@ -443,12 +467,16 @@ macro_rules! define_fs_host {
                     return Err(format!("下载失败:HTTP {}", resp.status()));
                 }
                 let mut file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
-                // 分块拷贝并周期上报下载进度（字节数/总量/平均速率），供引擎更新任务进度。
+                let (file_id, file_name, episode) = transfer_identity(&dest);
                 let total_len = resp.content_length().unwrap_or(0);
-                let progress = &self.download_progress;
-                let started = std::time::Instant::now();
-                let mut last_report = std::time::Instant::now();
-                let mut done: u64 = 0;
+                let mut meter = TransferMeter::new(
+                    self.download_progress.clone(),
+                    api_transfer::TransferDirection::Download,
+                    file_id,
+                    file_name,
+                    episode,
+                    total_len,
+                );
                 let mut buffer = vec![0u8; 256 * 1024];
                 loop {
                     let read = std::io::Read::read(&mut resp, &mut buffer)
@@ -458,21 +486,11 @@ macro_rules! define_fs_host {
                     }
                     std::io::Write::write_all(&mut file, &buffer[..read])
                         .map_err(|e| e.to_string())?;
-                    done += read as u64;
-                    if last_report.elapsed().as_secs_f64() >= 1.0 {
-                        last_report = std::time::Instant::now();
-                        if let Some(callback) = progress.as_ref() {
-                            let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                            callback(done, total_len, done as f64 / elapsed);
-                        }
-                    }
+                    meter.advance(read as u64);
                 }
                 // 收尾上报一次完整进度，避免最后不足 1 秒的片段丢失。
-                if let Some(callback) = progress.as_ref() {
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                    callback(done, total_len, done as f64 / elapsed);
-                }
-                Ok(done)
+                meter.finish();
+                Ok(meter.bytes())
             }
 
             fn upload(
@@ -498,11 +516,22 @@ macro_rules! define_fs_host {
 
                 tracing::debug!(extension = %self.extension_name, length, "开始上传");
                 // 大文件上传耗时由网速决定，默认的 30 秒总超时会把正常上传截断。
+                // 请求体边读边计量，宿主据此上报当前文件的已发送字节与速率。
+                let (file_id, file_name, episode) = transfer_identity(&src);
+                let meter = TransferMeter::new(
+                    self.upload_progress.clone(),
+                    api_transfer::TransferDirection::Upload,
+                    file_id,
+                    file_name,
+                    episode,
+                    length,
+                );
+                let body = MeteredReader { file, meter };
                 let mut request = self
                     .http
                     .request(method, parsed)
                     .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS))
-                    .body(reqwest::blocking::Body::sized(file, length));
+                    .body(reqwest::blocking::Body::sized(body, length));
                 for (key, value) in headers {
                     request = request.header(key, value);
                 }
@@ -559,6 +588,115 @@ macro_rules! define_fs_host {
 }
 
 impl_host_traits!(extension, true);
+
+/// 从文件路径推出传输身份：标识、展示名与集号。
+fn transfer_identity(path: &str) -> (String, String, Option<u32>) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+    let episode = guyu_core::episode_number(&name).map(u32::from);
+    (path.to_string(), name, episode)
+}
+
+/// 按约一秒的节奏上报一次采样，并保证收尾阶段只上报一次。
+pub struct TransferMeter {
+    progress: Option<Arc<TransferProgressFn>>,
+    direction: api_transfer::TransferDirection,
+    file_id: String,
+    file_name: String,
+    episode: Option<u32>,
+    total: u64,
+    bytes: u64,
+    started: std::time::Instant,
+    last_report: std::time::Instant,
+    finished: bool,
+}
+
+impl TransferMeter {
+    /// 新建一个计量器；`total` 为 0 表示总量未知。
+    pub fn new(
+        progress: Option<Arc<TransferProgressFn>>,
+        direction: api_transfer::TransferDirection,
+        file_id: String,
+        file_name: String,
+        episode: Option<u32>,
+        total: u64,
+    ) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            progress,
+            direction,
+            file_id,
+            file_name,
+            episode,
+            total,
+            bytes: 0,
+            started: now,
+            last_report: now,
+            finished: false,
+        }
+    }
+
+    /// 累计已处理字节；跨过一秒就上报一次进行中的采样。
+    pub fn advance(&mut self, bytes: u64) {
+        self.bytes += bytes;
+        if self.last_report.elapsed().as_secs_f64() >= 1.0 {
+            self.report(api_transfer::TransferPhase::Sending);
+        }
+    }
+
+    /// 收尾：上传在请求体读完时报告「已发送」，下载直接报告完成。
+    pub fn finish(&mut self) {
+        self.report(api_transfer::TransferPhase::Done);
+    }
+
+    /// 立即上报一次指定阶段的采样。
+    pub fn report(&mut self, phase: api_transfer::TransferPhase) {
+        if matches!(phase, api_transfer::TransferPhase::Done) && self.finished {
+            return;
+        }
+        if matches!(phase, api_transfer::TransferPhase::Done) {
+            self.finished = true;
+        }
+        self.last_report = std::time::Instant::now();
+        let Some(progress) = self.progress.as_ref() else {
+            return;
+        };
+        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let rate = self.bytes as f64 / elapsed;
+        progress(TransferSample {
+            direction: self.direction,
+            file_id: self.file_id.clone(),
+            file_name: self.file_name.clone(),
+            episode: self.episode,
+            bytes: self.bytes,
+            total: self.total,
+            rate,
+            phase,
+        });
+    }
+
+    /// 已处理字节数。
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// 上传请求体：边读边计量，读到 EOF 时报告一次「已发送」。
+pub struct MeteredReader {
+    file: std::fs::File,
+    meter: TransferMeter,
+}
+
+impl std::io::Read for MeteredReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = std::io::Read::read(&mut self.file, buf)?;
+        if read == 0 {
+            self.meter.report(api_transfer::TransferPhase::Sent);
+        } else {
+            self.meter.advance(read as u64);
+        }
+        Ok(read)
+    }
+}
 
 /// 单次上传请求的总超时（秒）。
 const UPLOAD_TIMEOUT_SECS: u64 = 4 * 60 * 60;
@@ -771,7 +909,7 @@ impl LoadedExtension {
             .read()
             .map_err(|_| anyhow!("读取扩展生效配置失败"))?;
         extension
-            .instantiate(&config, Default::default(), None)
+            .instantiate(&config, Default::default(), None, None)
             .with_context(|| format!("检查扩展 {declaration_name} 组件 ABI 失败"))?;
         drop(config);
         Ok(extension)
@@ -781,7 +919,8 @@ impl LoadedExtension {
         &self,
         config: &Config,
         config_values: serde_json::Map<String, serde_json::Value>,
-        download_progress: Option<DownloadProgressFn>,
+        download_progress: Option<Arc<TransferProgressFn>>,
+        upload_progress: Option<Arc<TransferProgressFn>>,
     ) -> Result<(Store<HostState>, abi::extension::Extension)> {
         let declaration = &self.manifest.declaration;
         let capabilities = effective_capabilities(declaration, &config_values);
@@ -795,6 +934,7 @@ impl LoadedExtension {
                 config_values,
                 staging_root: config.staging_dir.clone(),
                 download_progress,
+                upload_progress,
                 locks: self.locks.clone(),
                 held_locks: Vec::new(),
             },
@@ -834,7 +974,8 @@ impl LoadedExtension {
         &self,
         params: &str,
         episodes: &[u32],
-        progress: Option<DownloadProgressFn>,
+        progress: Option<Arc<TransferProgressFn>>,
+        upload_progress: Option<Arc<TransferProgressFn>>,
     ) -> Result<(
         Store<HostState>,
         abi::extension::Extension,
@@ -867,7 +1008,7 @@ impl LoadedExtension {
                 .then(|| config.staging_dir.display().to_string()),
             episodes: episodes.to_vec(),
         };
-        let (store, bindings) = self.instantiate(&config, values, progress)?;
+        let (store, bindings) = self.instantiate(&config, values, progress, upload_progress)?;
         Ok((store, bindings, context))
     }
 
@@ -876,9 +1017,11 @@ impl LoadedExtension {
         input: wit::StepInput,
         config_json: &str,
         episodes: &[u32],
-        progress: Option<DownloadProgressFn>,
+        progress: Option<Arc<TransferProgressFn>>,
+        upload_progress: Option<Arc<TransferProgressFn>>,
     ) -> Result<wit::StepResult> {
-        let (mut store, bindings, context) = self.prepare_call(config_json, episodes, progress)?;
+        let (mut store, bindings, context) =
+            self.prepare_call(config_json, episodes, progress, upload_progress)?;
         let name = &self.manifest.declaration.name;
         bindings
             .call_run(&mut store, &input, &context)
@@ -892,7 +1035,7 @@ impl LoadedExtension {
         if !declaration.actions.iter().any(|entry| entry.id == action) {
             bail!("扩展 {} 未声明动作 {action}", declaration.name);
         }
-        let (mut store, bindings, context) = self.prepare_call("{}", &[], None)?;
+        let (mut store, bindings, context) = self.prepare_call("{}", &[], None, None)?;
         bindings
             .call_act(&mut store, action, &context)
             .map_err(|error| anyhow!("扩展 {} 动作调用失败:{error}", declaration.name))?
@@ -901,7 +1044,7 @@ impl LoadedExtension {
 
     pub fn call_search(&self, query: SearchQuery, episodes: &[u32]) -> Result<Vec<Candidate>> {
         let wit_query: wit::SearchQuery = query.into();
-        match self.call_run(wit::StepInput::Query(wit_query), "{}", episodes, None)? {
+        match self.call_run(wit::StepInput::Query(wit_query), "{}", episodes, None, None)? {
             wit::StepResult::Done(wit::StepOutput::Candidates(items)) => {
                 Ok(items.into_iter().map(Into::into).collect())
             }
@@ -920,7 +1063,7 @@ impl LoadedExtension {
             query: query.into(),
             items: candidates.into_iter().map(Into::into).collect(),
         });
-        match self.call_run(input, "{}", episodes, None)? {
+        match self.call_run(input, "{}", episodes, None, None)? {
             wit::StepResult::Done(wit::StepOutput::Candidates(items)) => {
                 Ok(items.into_iter().map(Into::into).collect())
             }
@@ -946,7 +1089,7 @@ impl LoadedExtension {
             query,
             items: context.candidates.into_iter().map(Into::into).collect(),
         });
-        match self.call_run(input, &context.params, &episodes, None)? {
+        match self.call_run(input, &context.params, &episodes, None, None)? {
             wit::StepResult::Park => Ok(Decision::AwaitUser),
             wit::StepResult::Failed(message) => Ok(Decision::RejectAll(message)),
             wit::StepResult::Done(wit::StepOutput::Choice(candidate)) => {
@@ -966,7 +1109,7 @@ impl LoadedExtension {
             query: query.into(),
             candidate: candidate.clone().into(),
         });
-        match self.call_run(input, "{}", episodes, None)? {
+        match self.call_run(input, "{}", episodes, None, None)? {
             wit::StepResult::Done(wit::StepOutput::RemoteFiles(files)) => {
                 Ok(files.into_iter().map(Into::into).collect())
             }
@@ -979,10 +1122,10 @@ impl LoadedExtension {
         &self,
         files: Vec<CloudFile>,
         episodes: &[u32],
-        progress: Option<DownloadProgressFn>,
+        progress: Option<Arc<TransferProgressFn>>,
     ) -> Result<Vec<DownloadedFile>> {
         let input = wit::StepInput::RemoteFiles(files.into_iter().map(Into::into).collect());
-        match self.call_run(input, "{}", episodes, progress)? {
+        match self.call_run(input, "{}", episodes, progress, None)? {
             wit::StepResult::Done(wit::StepOutput::LocalFiles(files)) => {
                 Ok(files.into_iter().map(Into::into).collect())
             }
@@ -999,7 +1142,7 @@ impl LoadedExtension {
             kind: kind.into(),
             params: params.to_string(),
         });
-        match self.call_run(input, params, &[], None)? {
+        match self.call_run(input, params, &[], None, None)? {
             wit::StepResult::Done(wit::StepOutput::Media(info)) => Ok(info.into()),
             wit::StepResult::Failed(message) => bail!("{message}"),
             _ => bail!("metadata 扩展返回了无法识别的结果"),
@@ -1010,9 +1153,10 @@ impl LoadedExtension {
         &self,
         files: Vec<PublishedFile>,
         episodes: &[u32],
+        upload_progress: Option<Arc<TransferProgressFn>>,
     ) -> Result<Vec<PublishedFile>> {
         let input = wit::StepInput::LibraryFiles(files.iter().cloned().map(Into::into).collect());
-        match self.call_run(input, "{}", episodes, None)? {
+        match self.call_run(input, "{}", episodes, None, upload_progress)? {
             wit::StepResult::Done(wit::StepOutput::LibraryFiles(output)) => {
                 Ok(output.into_iter().map(Into::into).collect())
             }
@@ -1027,7 +1171,7 @@ impl LoadedExtension {
             library: library.to_string(),
             path: String::new(),
         });
-        match self.call_run(input, "{}", episodes, None)? {
+        match self.call_run(input, "{}", episodes, None, None)? {
             wit::StepResult::Done(_) | wit::StepResult::Skip => Ok(()),
             wit::StepResult::Failed(message) => bail!("{message}"),
             wit::StepResult::Park => bail!("notifier 扩展不能把任务挂起"),
@@ -1039,7 +1183,7 @@ impl LoadedExtension {
             library: String::new(),
             path: path.to_string(),
         });
-        match self.call_run(input, "{}", episodes, None)? {
+        match self.call_run(input, "{}", episodes, None, None)? {
             wit::StepResult::Done(wit::StepOutput::Indexed(indexed)) => Ok(indexed),
             wit::StepResult::Failed(message) => bail!("{message}"),
             _ => bail!("notifier 扩展返回了无法识别的结果"),

@@ -25,6 +25,7 @@ fn sample_log() -> BoundedLog<TaskLogEntry> {
             at: 1_760_000_000_000 + index as i64,
             task_id: Some(format!("task-{}", index % 40)),
             level,
+            transfer: None,
             text: format!(
                 "任务事件 {index}：下载并整理第 {} 集，步骤完成",
                 index % 12 + 1

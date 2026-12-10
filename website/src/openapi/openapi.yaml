@@ -2789,6 +2789,47 @@ components:
           type: integer
           description: 第几轮执行；重试会递增。
 
+    TransferDirection:
+      type: string
+      enum: [download, upload]
+
+    TransferPhase:
+      type: string
+      description: 传输阶段。`sending` 正在传字节，`sent` 字节已发完等待远端确认，`done` 该文件完成。
+      enum: [sending, sent, done]
+
+    TransferInfo:
+      type: object
+      required: [direction, file_id, file_name, phase]
+      description: |
+        当前文件的结构化传输信息。桌面与 Web 按这些字段显示「第几集、已传多少、多少速率」，
+        不从任务文案反解析。当前文件进度独立于任务总进度。
+      properties:
+        direction:
+          $ref: '#/components/schemas/TransferDirection'
+        file_id:
+          type: string
+          description: 文件标识：云内路径或暂存相对路径。
+        file_name:
+          type: string
+          description: 展示用文件名。
+        episode:
+          type: integer
+          description: 文件对应的集号；电影或识别不出时省略。
+        bytes:
+          type: integer
+          format: int64
+          description: 该文件已处理的字节数。
+        total:
+          type: integer
+          format: int64
+          description: 该文件总字节数；未知时省略。
+        rate:
+          type: number
+          description: 当前速率，字节/秒；没有有效采样时省略。
+        phase:
+          $ref: '#/components/schemas/TransferPhase'
+
     TaskMetadata:
       type: object
       description: |
@@ -2923,6 +2964,8 @@ components:
         error:
           type: string
           description: 失败原因，仅在 `status` 为 `failed` 时出现。
+        transfer:
+          $ref: '#/components/schemas/TransferInfo'
         attempts:
           type: array
           description: 候选尝试与换源记录；有变化时随事件推送。

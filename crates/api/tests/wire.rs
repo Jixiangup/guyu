@@ -114,3 +114,69 @@ fn extension_catalog_types_round_trip_and_omit_optional_fields() -> serde_json::
     assert_eq!(serde_json::to_value(&install)?, install_json);
     Ok(())
 }
+
+#[test]
+fn transfer_info_and_attempts_round_trip_with_omission_rules() -> serde_json::Result<()> {
+    use guyu_api::{CandidateAttempt, TransferDirection, TransferInfo, TransferPhase};
+
+    let sending = TransferInfo {
+        direction: TransferDirection::Upload,
+        file_id: "163 4K.mp4".into(),
+        file_name: "163 4K.mp4".into(),
+        episode: Some(163),
+        bytes: 640,
+        total: Some(1024),
+        rate: Some(22.5),
+        phase: TransferPhase::Sending,
+    };
+    let value = serde_json::to_value(&sending)?;
+    assert_eq!(value["direction"], "upload");
+    assert_eq!(value["phase"], "sending");
+    assert_eq!(value["episode"], 163);
+    let back: TransferInfo = serde_json::from_value(value)?;
+    assert_eq!(back, sending);
+
+    // 电影：没有集号、总量与速率未知时三个字段都省略。
+    let unknown = TransferInfo {
+        direction: TransferDirection::Download,
+        file_id: "movie.mkv".into(),
+        file_name: "movie.mkv".into(),
+        episode: None,
+        bytes: 1,
+        total: None,
+        rate: None,
+        phase: TransferPhase::Done,
+    };
+    let value = serde_json::to_value(&unknown)?;
+    assert!(value.get("episode").is_none());
+    assert!(value.get("total").is_none());
+    assert!(value.get("rate").is_none());
+
+    let attempt = CandidateAttempt {
+        candidate_id: "c1".into(),
+        episodes: vec![163, 164],
+        reason: "分享已失效或被取消（code=41012）".into(),
+        at: 10,
+        round: 0,
+    };
+    let mut event = TaskEvent::new("42", RunStatus::Running, 40, 20);
+    event.transfer = Some(sending);
+    event.attempts = vec![attempt.clone()];
+    let value = serde_json::to_value(&event)?;
+    assert_eq!(value["transfer"]["episode"], 163);
+    assert_eq!(value["attempts"][0]["candidate_id"], "c1");
+
+    let task = json!({
+        "id": "42",
+        "title": "仙逆",
+        "kind": "tv",
+        "status": "running",
+        "progress": 40,
+        "created_at": 1,
+        "updated_at": 2
+    });
+    let row: guyu_api::TaskRow = serde_json::from_value(task.clone())?;
+    assert!(row.attempts.is_empty(), "没有尝试记录时省略");
+    assert_eq!(serde_json::to_value(&row)?, task);
+    Ok(())
+}

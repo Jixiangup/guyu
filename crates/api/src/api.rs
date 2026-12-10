@@ -37,5 +37,6 @@ pub use store::{InstallRequest, InstallResult, StoreArtifact, StoreExtension, St
 pub use task::{
     Candidate, CandidateAttempt, CreateTaskRequest, EpisodeItem, ItemStatus, MediaKind,
     MetadataStatus, RunStatus, ScheduleStatus, StatusParseError, TaskActions, TaskDocument,
-    TaskEvent, TaskMetadata, TaskRow, TaskStepView, UpdateTaskRequest,
+    TaskEvent, TaskMetadata, TaskRow, TaskStepView, TransferDirection, TransferInfo, TransferPhase,
+    UpdateTaskRequest,
 };
