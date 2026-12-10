@@ -93,13 +93,31 @@ interface types {
     size: u64,
   }
 
-  /// 剧集元数据（metadata 扩展 → 宿主）
-  record series-info {
-    /// 元数据源里的剧名
-    name: string,
-    /// 已播出的最新一集（累计集号）
-    latest-aired: u32,
-    /// 已播出的全部集号（升序）
+  /// 元数据查询结果的性质：数据源有匹配，或确认没有匹配。
+  enum lookup-status {
+    matched,
+    no-match,
+  }
+
+  /// 媒体元数据（metadata 扩展 → 宿主）。电影没有集数，`latest-aired` 为空、`aired` 为空。
+  record media-info {
+    /// 查询结果性质。
+    status: lookup-status,
+    /// 数据源名称，例如 `tmdb`。
+    source: string,
+    /// 数据源里的稳定媒体 ID。
+    media-id: string,
+    /// 数据源里匹配到的标题。
+    title: string,
+    /// 发行年份。
+    year: option<u32>,
+    /// 简介。
+    overview: option<string>,
+    /// 海报地址。
+    poster-url: option<string>,
+    /// 已播出的最新一集（累计集号）。
+    latest-aired: option<u32>,
+    /// 已播出的全部集号（升序）。
     aired: list<u32>,
   }
 
@@ -143,7 +161,7 @@ interface types {
     remote-files(list<cloud-file>),
     local-files(list<downloaded-file>),
     library-files(list<published-file>),
-    series(series-info),
+    media(media-info),
     indexed(bool),
   }
 

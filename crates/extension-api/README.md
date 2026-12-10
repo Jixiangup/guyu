@@ -61,6 +61,10 @@ guyu::register_extension!(MyExtension);
 `act` 有默认实现（返回“不支持操作”），扩展没有独立操作时不需要写。宿主每次调用都会
 新建扩展实例，所以 `new()` 里不要读取宿主能力（`kv` 等），在 `run` / `act` 内读取即可。
 
+metadata 扩展返回 `media-info`：`status` 区分命中与确认无匹配，`source` / `media-id` 是稳定来源标识，
+`title` / `year` / `overview` / `poster-url` 用于展示，`latest-aired` / `aired` 供自动补全算缺集。
+电影查询返回同样的记录，集数字段为空。
+
 `lock` 提供扩展内的命名互斥锁：`acquire(name)` 在已被其他调用持有时阻塞，`release(name)`
 显式释放；调用结束（包括 trap）时宿主自动释放该调用持有的锁。它可以用来串行化 token
 轮换这类先读后写的跨调用操作。`clock.now-ms()` 返回 Unix 毫秒时间，供签名请求使用。

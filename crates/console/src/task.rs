@@ -37,6 +37,10 @@ enum TaskCommand {
     Cancel,
     Retry,
     Confirm(String),
+    Start,
+    Unqueue,
+    RevertToDraft,
+    Copy,
 }
 
 pub(crate) struct Tasks {
@@ -118,7 +122,12 @@ impl Tasks {
 
         let client = self.client.clone();
         self.operation = Some(cx.spawn_in(window, async move |view, cx| {
-            let result = client.create_task(&title, episode, Some(&key)).await;
+            let request = guyu_api::CreateTaskRequest {
+                title,
+                episode,
+                ..guyu_api::CreateTaskRequest::default()
+            };
+            let result = client.create_task(&request, Some(&key)).await;
             if let Err(error) = view.update_in(cx, |view, window, cx| {
                 match result {
                     Ok(row) => {
@@ -152,6 +161,10 @@ impl Tasks {
             let result = match command {
                 TaskCommand::Cancel => client.cancel_task(&id).await,
                 TaskCommand::Retry => client.retry_task(&id).await,
+                TaskCommand::Start => client.start_task(&id).await,
+                TaskCommand::Unqueue => client.unqueue_task(&id).await,
+                TaskCommand::RevertToDraft => client.revert_to_draft(&id).await,
+                TaskCommand::Copy => client.copy_task(&id).await,
                 TaskCommand::Confirm(candidate_id) => {
                     client.confirm_candidate(&id, &candidate_id).await
                 }
@@ -348,18 +361,69 @@ impl Tasks {
                             )
                         }),
                 )
-                .when(!row.status.is_terminal(), |item| {
+                .when(row.actions.start, |item| {
                     let id = row.id.clone();
                     item.child(
-                        Button::new(SharedString::from(format!("cancel/{id}")))
-                            .label("取消任务")
-                            .ghost()
+                        Button::new(SharedString::from(format!("start/{id}")))
+                            .label("开始任务")
+                            .primary()
                             .disabled(busy)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.command(id.clone(), TaskCommand::Cancel, cx)
+                                view.command(id.clone(), TaskCommand::Start, cx)
                             })),
                     )
                 })
+                .when(row.actions.unqueue, |item| {
+                    let id = row.id.clone();
+                    item.child(
+                        Button::new(SharedString::from(format!("unqueue/{id}")))
+                            .label("取消排队")
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.command(id.clone(), TaskCommand::Unqueue, cx)
+                            })),
+                    )
+                })
+                .when(row.actions.revert_to_draft, |item| {
+                    let id = row.id.clone();
+                    item.child(
+                        Button::new(SharedString::from(format!("revert/{id}")))
+                            .label("转回草稿")
+                            .outline()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.command(id.clone(), TaskCommand::RevertToDraft, cx)
+                            })),
+                    )
+                })
+                .when(row.actions.copy, |item| {
+                    let id = row.id.clone();
+                    item.child(
+                        Button::new(SharedString::from(format!("copy-draft/{id}")))
+                            .label("复制为草稿")
+                            .ghost()
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.command(id.clone(), TaskCommand::Copy, cx)
+                            })),
+                    )
+                })
+                .when(
+                    matches!(row.status, RunStatus::Running | RunStatus::Parked),
+                    |item| {
+                        let id = row.id.clone();
+                        item.child(
+                            Button::new(SharedString::from(format!("cancel/{id}")))
+                                .label("取消任务")
+                                .ghost()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.command(id.clone(), TaskCommand::Cancel, cx)
+                                })),
+                        )
+                    },
+                )
                 .when(
                     matches!(row.status, RunStatus::Failed | RunStatus::Partial),
                     |item| {
@@ -416,7 +480,10 @@ impl Tasks {
                 v_flex()
                     .gap_3()
                     .max_w_96()
-                    .child(Heading::section("task-create-heading", "创建任务"))
+                    .child(Heading::section(
+                        "task-create-heading",
+                        "新建任务（保存为草稿，确认元数据后再开始）",
+                    ))
                     .child(
                         Form::new()
                             .child(
@@ -438,7 +505,7 @@ impl Tasks {
                             .footer(
                                 Button::new("create")
                                     .primary()
-                                    .label("创建任务")
+                                    .label("保存草稿")
                                     .loading(self.creating)
                                     .disabled(busy)
                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -475,6 +542,7 @@ impl Render for Tasks {
 
 fn status_label(status: RunStatus) -> &'static str {
     match status {
+        RunStatus::Draft => "草稿",
         RunStatus::Queued => "排队中",
         RunStatus::Running => "运行中",
         RunStatus::Parked => "等待选择",

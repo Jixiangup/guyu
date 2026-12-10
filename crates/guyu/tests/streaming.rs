@@ -89,6 +89,17 @@ async fn websocket_sends_snapshot_then_increments() {
         .expect("创建响应");
     let new_id = created["id"].as_str().expect("id").to_string();
 
+    let draft = next_event(&mut socket).await;
+    assert_eq!(draft["task_id"], new_id.as_str());
+    assert_eq!(draft["status"], "draft");
+    assert_eq!(draft["actions"]["start"], true);
+
+    client
+        .post(api(&addr, &format!("/api/v1/tasks/{new_id}/start")))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("开始请求");
     let queued = next_event(&mut socket).await;
     assert_eq!(queued["task_id"], new_id.as_str());
     assert_eq!(queued["status"], "queued");

@@ -10,12 +10,13 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use tracing::{debug, info, warn};
 
+use guyu_api::MetadataStatus;
 use guyu_core::{
     ArtifactKind, Candidate, CloudFile, Decision, DecisionContext, DownloadedFile,
-    ExtensionDeclaration, ExtensionKind, ItemStatus, MediaKind, Profile, ProfileStep,
-    PublishedFile, ScheduleStatus, SearchQuery, SeriesInfo, TaskEvent, TaskRequest, episode_number,
-    extract_archive_video, format_episode_ranges, install, is_archive, local_episodes,
-    merge_decisions, missing_episodes, video_extension,
+    ExtensionDeclaration, ExtensionKind, ItemStatus, LookupStatus, MediaInfo, MediaKind, Profile,
+    ProfileStep, PublishedFile, ScheduleStatus, SearchQuery, TaskEvent, TaskRequest,
+    episode_number, extract_archive_video, format_episode_ranges, install, is_archive,
+    local_episodes, merge_decisions, missing_episodes, video_extension,
 };
 
 use crate::config::Config;
@@ -23,6 +24,7 @@ use crate::events::event_of;
 use crate::extension::{
     DownloadProgressFn, EngineHandle, ExtensionRegistry, ExtensionSnapshot, LoadedExtension,
 };
+use crate::metadata;
 use crate::state::{State, TaskError, TaskRecord, TaskStepOutput, now_ms};
 
 /// 提交前就被拒绝的任务：请求本身不合法或当前环境没法安全地执行它。
@@ -39,6 +41,26 @@ impl std::fmt::Display for RequestRejected {
 }
 
 impl std::error::Error for RequestRejected {}
+
+/// 开始任务失败的两种原因：请求本身要修，或任务状态不允许。
+#[derive(Debug)]
+pub enum StartFailure {
+    /// 执行校验失败；草稿保留，调用方展示可修正原因。
+    Rejected(RequestRejected),
+    /// 任务不存在或状态不允许开始。
+    Task(TaskError),
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartFailure::Rejected(error) => std::fmt::Display::fmt(error, formatter),
+            StartFailure::Task(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for StartFailure {}
 
 /// 不带集号的剧集任务是「补全」任务：按元数据算出缺哪几集，逐集补上。电影没有集号，不算。
 pub fn is_completion(req: &TaskRequest) -> bool {
@@ -184,11 +206,179 @@ impl Engine {
         Ok(())
     }
 
-    /// 同步启动并执行任务（on-demand / CLI 用）
-    pub fn start_task_sync(&self, req: TaskRequest) -> Result<String> {
+    /// 保存草稿：只落库、广播当前状态，然后异步查询展示元数据。不会入队或唤醒 worker。
+    pub fn create_draft(&self, req: TaskRequest, profile: Option<&str>) -> Result<TaskRecord> {
+        let id = self.state.create_task(&req, profile)?;
+        self.request_metadata(&id);
+        self.emit(&id);
+        self.reload(&id)
+    }
+
+    /// 编辑草稿并重新查询元数据。只允许草稿，入队后执行参数锁定。
+    pub fn update_draft(
+        &self,
+        id: &str,
+        req: TaskRequest,
+        profile: Option<&str>,
+    ) -> Result<TaskRecord, TaskError> {
+        // 只有标题、媒体类型或显式媒体 ID 变了才重新查询；只改集号等字段复用当前结果。
+        let previous = self.state.get_task(id)?;
+        let new_version = metadata::input_version(&req);
+        let reuse = previous
+            .as_ref()
+            .is_some_and(|record| record.metadata_version == new_version)
+            && previous.as_ref().is_some_and(|record| {
+                matches!(
+                    record.metadata.status,
+                    MetadataStatus::Matched
+                        | MetadataStatus::NoMatch
+                        | MetadataStatus::NoExtension
+                        | MetadataStatus::Loading
+                )
+            });
+        let record = self.state.update_draft(id, &req, profile)?;
+        if !reuse {
+            self.request_metadata(id);
+        }
+        self.emit(id);
+        Ok(record)
+    }
+
+    /// 显式开始任务：校验当前输入与方案后原子入队，再广播排队事件并唤醒 worker。
+    ///
+    /// 重复开始已排队的任务返回当前记录，不会入队两次。
+    pub fn start_task(&self, id: &str) -> Result<TaskRecord, StartFailure> {
+        let record = self
+            .state
+            .get_task(id)
+            .map_err(|error| StartFailure::Task(TaskError::Storage(error)))?
+            .ok_or(StartFailure::Task(TaskError::NotFound))?;
+        if record.schedule != ScheduleStatus::Draft {
+            return self.state.start_task(id).map_err(StartFailure::Task);
+        }
         let snapshot = self.registry.snapshot();
-        self.check_request_with(&snapshot, &req)?;
-        let id = self.state.create_task(&req)?;
+        let mut req = record.req.clone();
+        self.check_request_with(&snapshot, &req)
+            .map_err(StartFailure::Rejected)?;
+        if req
+            .decision_params
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            metadata::explicit_media_id(req.decision_params.as_deref().unwrap_or("{}")).map_err(
+                |error| {
+                    StartFailure::Rejected(RequestRejected {
+                        code: "invalid_field",
+                        message: format!("{error:#}"),
+                    })
+                },
+            )?;
+        }
+        // 已在媒体库里的集不再重复下载；全部已存在时保留草稿并提示。
+        if !req.force && req.kind != MediaKind::Movie {
+            let episodes = task_episodes(&req);
+            if !episodes.is_empty() {
+                let have = local_episodes(&self.config().media_root, &req.title)
+                    .map_err(|error| StartFailure::Task(TaskError::Storage(error)))?;
+                let remaining: Vec<u32> = episodes
+                    .iter()
+                    .copied()
+                    .filter(|episode| !have.contains_key(&(*episode as u16)))
+                    .collect();
+                if remaining.is_empty() {
+                    return Err(StartFailure::Rejected(RequestRejected {
+                        code: "episode_exists",
+                        message: "这些集已在媒体库，跳过下载（要替换请带 force）".to_string(),
+                    }));
+                }
+                if remaining.len() != episodes.len() {
+                    req.episodes.clone_from(&remaining);
+                    req.episode = if remaining.len() == 1 {
+                        remaining.first().copied()
+                    } else {
+                        None
+                    };
+                    self.state
+                        .update_draft(id, &req, None)
+                        .map_err(StartFailure::Task)?;
+                }
+            }
+        }
+        let record = self.state.start_task(id).map_err(StartFailure::Task)?;
+        self.emit(id);
+        self.handle.wake(id);
+        Ok(record)
+    }
+
+    /// 取消从未被领取的排队任务；成功取消后允许转回草稿。
+    pub fn unqueue_task(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        let record = self.state.unqueue_task(id)?;
+        self.emit(id);
+        Ok(record)
+    }
+
+    /// 把取消排队的任务转回草稿，沿用任务 ID。
+    pub fn revert_to_draft(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        let record = self.state.revert_to_draft(id)?;
+        self.emit(id);
+        Ok(record)
+    }
+
+    /// 复制任务的可编辑输入成新草稿，并为新草稿查询元数据。
+    pub fn copy_to_draft(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        let new_id = self.state.copy_to_draft(id)?;
+        self.request_metadata(&new_id);
+        self.emit(&new_id);
+        self.state.get_task(&new_id)?.ok_or(TaskError::NotFound)
+    }
+
+    /// 手动重新查询草稿元数据。
+    pub fn refresh_metadata(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        if self.state.get_task(id)?.is_none() {
+            return Err(TaskError::NotFound);
+        }
+        self.request_metadata(id);
+        self.emit(id);
+        self.state.get_task(id)?.ok_or(TaskError::NotFound)
+    }
+
+    /// 启动时恢复被中断的元数据查询：重启后草稿仍能拿到结果，或由用户手动重试。
+    pub fn recover_interrupted_metadata(&self) -> Result<()> {
+        for id in metadata::recover(&self.state)? {
+            self.request_metadata(&id);
+            self.emit(&id);
+        }
+        Ok(())
+    }
+
+    /// 触发一次异步元数据查询。没有 metadata 扩展时立即写 `no_extension`。
+    fn request_metadata(&self, id: &str) {
+        let Ok(Some(record)) = self.state.get_task(id) else {
+            return;
+        };
+        let sink = self
+            .event_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        metadata::request(
+            self.state.clone(),
+            self.registry.snapshot(),
+            sink,
+            record.req,
+            id.to_string(),
+        );
+    }
+
+    /// 同步创建、开始并执行任务（CLI 的本地执行路径）。
+    ///
+    /// 失败时草稿仍保留，返回的提示里带草稿 ID，用户可修正后再次开始。
+    pub fn start_draft_sync(&self, req: TaskRequest) -> Result<String> {
+        let record = self.create_draft(req, None)?;
+        let id = record.id.clone();
+        let snapshot = self.registry.snapshot();
+        self.check_request_with(&snapshot, &record.req)?;
+        self.state.start_task(&id)?;
         if let Err(error) = self.run_with_snapshot(&id, &snapshot) {
             if !self.reload(&id)?.schedule.is_terminal() {
                 self.mark_failed(&id, &error.to_string())?;
@@ -196,16 +386,6 @@ impl Engine {
             return Err(error);
         }
         Ok(id)
-    }
-
-    /// 提交任务到引擎队列（serve 模式由 worker 执行）。先落库、广播 queued 事件，再唤醒 worker，
-    /// 订阅者因此一定先看到 queued。
-    pub fn submit_task(&self, req: TaskRequest) -> Result<TaskRecord> {
-        self.check_request(&req)?;
-        let id = self.state.create_task(&req)?;
-        self.emit(&id);
-        self.handle.wake(&id);
-        self.reload(&id)
     }
 
     /// 失败终态(更新 + 广播事件)
@@ -250,7 +430,8 @@ impl Engine {
     /// 返回 `false` 表示任务本来就不存在。
     pub fn delete_task(&self, id: &str) -> Result<bool> {
         match self.cancel_task(id) {
-            Ok(_) | Err(TaskError::Finished) => {}
+            // 草稿没有入队，可以直接删除；其他状态先取消，避免 worker 继续写。
+            Ok(_) | Err(TaskError::Finished) | Err(TaskError::NotQueued) => {}
             Err(TaskError::NotFound) => return Ok(false),
             Err(error) => return Err(error.into()),
         }
@@ -271,6 +452,16 @@ impl Engine {
 
     fn run_with_snapshot(&self, id: &str, snapshot: &ExtensionSnapshot) -> Result<()> {
         let mut record = self.reload(id)?;
+        // 草稿不会被 worker 执行；排队任务先原子领取，输给取消排队时直接退出。
+        if record.schedule == ScheduleStatus::Draft {
+            return Ok(());
+        }
+        if record.schedule == ScheduleStatus::Queued {
+            if !self.state.claim_task(id)? {
+                return Ok(());
+            }
+            record = self.reload(id)?;
+        }
         if record.schedule.is_terminal() || record.schedule == ScheduleStatus::Parked {
             return Ok(());
         }
@@ -832,21 +1023,36 @@ impl Engine {
                 bail!(msg);
             }
         };
+        if info.status == LookupStatus::NoMatch {
+            let msg = format!(
+                "元数据源没有匹配到「{}」的剧集；可在 decision_params 里用指定媒体 ID，或改为指定集号",
+                req.title
+            );
+            self.mark_failed(id, &msg)?;
+            bail!(msg);
+        }
+        let latest = info
+            .latest_aired
+            .or_else(|| info.aired.last().copied())
+            .unwrap_or_default();
         let have = local_episodes(&self.config().media_root, &req.title)?;
         let missing = missing_episodes(&info.aired, &have);
         info!(
             "任务 {id} 补全《{}》:已播出 {} 集，最新第 {} 集，缺 {} 集",
             req.title,
             info.aired.len(),
-            info.latest_aired,
+            latest,
             missing.len()
         );
         if missing.is_empty() {
-            let msg = format!(
-                "已是最新：已播出 {} 集，最新第 {} 集，媒体库里都有",
-                info.aired.len(),
-                info.latest_aired
-            );
+            let msg = if info.aired.is_empty() {
+                "元数据里还没有已播出的集".to_string()
+            } else {
+                format!(
+                    "已是最新：已播出 {} 集，最新第 {latest} 集，媒体库里都有",
+                    info.aired.len()
+                )
+            };
             self.update(id, ScheduleStatus::Done, 100, Some(&msg), None, None, None)?;
             return Ok(false);
         }
@@ -869,7 +1075,7 @@ impl Engine {
         Ok(true)
     }
 
-    fn lookup_series(&self, snapshot: &ExtensionSnapshot, req: &TaskRequest) -> Result<SeriesInfo> {
+    fn lookup_series(&self, snapshot: &ExtensionSnapshot, req: &TaskRequest) -> Result<MediaInfo> {
         let metadata = snapshot.require(ExtensionKind::Metadata, None)?;
         let params = req.decision_params.as_deref().unwrap_or("{}");
         metadata.call_lookup(&req.title, req.kind, params)

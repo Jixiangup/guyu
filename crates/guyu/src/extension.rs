@@ -21,7 +21,7 @@ use guyu_api::{
 use guyu_core::{
     ABI, AuthorizeError, Candidate, CapabilityRequest, CloudFile, ConfigValueType, Decision,
     DecisionContext, DownloadedFile, ExtensionDeclaration, ExtensionKind, ExtensionManifest, Grant,
-    HostFact, MediaKind, Profile, PublishedFile, SearchQuery, SeriesInfo, authorize,
+    HostFact, MediaInfo, MediaKind, Profile, PublishedFile, SearchQuery, authorize,
     kernel::{
         CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,
         CAP_HTTP_FETCH, CAP_KV_SELF,
@@ -991,7 +991,7 @@ impl LoadedExtension {
         }
     }
 
-    pub fn call_lookup(&self, title: &str, kind: MediaKind, params: &str) -> Result<SeriesInfo> {
+    pub fn call_lookup(&self, title: &str, kind: MediaKind, params: &str) -> Result<MediaInfo> {
         let input = wit::StepInput::Query(wit::SearchQuery {
             title: title.to_string(),
             episode: None,
@@ -1000,7 +1000,7 @@ impl LoadedExtension {
             params: params.to_string(),
         });
         match self.call_run(input, params, &[], None)? {
-            wit::StepResult::Done(wit::StepOutput::Series(info)) => Ok(info.into()),
+            wit::StepResult::Done(wit::StepOutput::Media(info)) => Ok(info.into()),
             wit::StepResult::Failed(message) => bail!("{message}"),
             _ => bail!("metadata 扩展返回了无法识别的结果"),
         }

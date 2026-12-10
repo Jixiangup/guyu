@@ -63,26 +63,53 @@ curl -i "$GUYU_URL/api/v1/tasks"
 # {"error":{"code":"unauthorized","message":"..."}}
 ```
 
-## 2. 创建任务与轮询
+## 2. 保存草稿、补充元数据、开始任务
 
-创建一个任务。`title`（非空，最多 200 个字符）必填，`kind`（`tv` / `movie` / `anime`）可省略、由宿主按 `ANIME_TITLES` 推断，`episode` 对 `movie` 不需要，对 `tv`/`anime` 不传就是补全任务（0 到 9999，超出返回 422 `episode_out_of_range`；补全需要 metadata 扩展，没有则 422 `episode_required`）；出现未知字段返回 400 `invalid_field`。指定集号的任务若该集**已在媒体库**，默认返回 409 `episode_exists` 跳过不重复下载，带 `"force": true` 才会重新下载并替换：
+`POST /api/v1/tasks` 创建的是**草稿**（`status: draft`）：立即返回 201、`Location` 和稳定任务 ID，但不会入队，也不会唤醒 worker。宿主会在后台用已激活的 metadata 扩展查询真实媒体元数据（海报、年份、简介、匹配标题），结果随时可通过 `GET /api/v1/tasks/{id}` 的 `metadata` 字段读取，状态可能是 `loading` / `matched` / `no_match` / `no_extension` / `failed`。
+
+草稿可以改参数（`PATCH /api/v1/tasks/{id}`，只允许草稿），改完调用 `POST /api/v1/tasks/{id}/start` 显式入队。执行校验在开始时进行：`title`（非空，最多 200 个字符）必填；`kind` 可省略、由宿主按 `ANIME_TITLES` 推断；`episode` 0 到 9999，超出返回 422 `episode_out_of_range`；`tv`/`anime` 不传集号就是补全任务，没有 metadata 扩展时开始返回 422 `episode_required`；指定集号但都**已在媒体库**时开始返回 409 `episode_exists`，草稿保留，带 `"force": true` 才会重新下载替换。未知字段返回 400 `invalid_field`。
 
 ```sh
+# 1) 保存草稿
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
   -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
+
+# 2) 等待/确认元数据后开始任务（重复调用只会入队一次）
+curl -i -X POST "$GUYU_URL/api/v1/tasks/42/start" \
+  -H "Authorization: Bearer $GUYU_API_KEY"
 ```
 
-返回 201，`Location` 指向任务资源，响应体是 Task：
+草稿响应示例：
 
 ```text
 HTTP/1.1 201 Created
 location: /api/v1/tasks/42
 
-{"id":"42","title":"凡人修仙传","episode":203,"kind":"anime","status":"queued","progress":0,"created_at":1796630700000,"updated_at":1796630700000}
+{"id":"42","title":"凡人修仙传","episode":203,"kind":"anime","status":"draft","progress":0,
+ "actions":{"edit":true,"start":true,"copy":true},
+ "metadata":{"status":"loading"},
+ "created_at":1796630700000,"updated_at":1796630700000}
 ```
+
+开始成功后返回 202，`status` 变成 `queued`，`actions.edit`/`actions.start` 变为 `false`：执行参数锁定。已经入队的任务只有「从未被 worker 领取的排队任务」才能取消排队并转回草稿：
+
+```sh
+# 取消排队（worker 抢先领取时返回 409 task_claimed）
+curl -i -X POST "$GUYU_URL/api/v1/tasks/42/unqueue" -H "Authorization: Bearer $GUYU_API_KEY"
+# 转回草稿（只对取消排队的任务有效，其他取消来源返回 409 task_not_revertible）
+curl -i -X POST "$GUYU_URL/api/v1/tasks/42/revert-to-draft" -H "Authorization: Bearer $GUYU_API_KEY"
+```
+
+执行过或正在执行的任务需要改参数时，用「复制为草稿」：新草稿有独立 ID，只复制可编辑输入，按正常流程重新查询元数据，原任务的状态、日志、候选和产物不受影响。
+
+```sh
+curl -i -X POST "$GUYU_URL/api/v1/tasks/42/copy" -H "Authorization: Bearer $GUYU_API_KEY"
+```
+
+重新查询展示元数据用 `POST /api/v1/tasks/{id}/metadata/refresh`；查询只更新展示字段，不改变执行参数。
 
 查询单个任务、按条件列出任务：
 
@@ -111,7 +138,7 @@ done
 
 ### 一项任务处理多集
 
-将区间展开成集号数组，用 `POST /api/v1/tasks` 提交。`episode` 和 `episodes` 二选一。
+将区间展开成集号数组，用 `POST /api/v1/tasks` 保存为草稿，再显式开始。`episode` 和 `episodes` 二选一。
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
@@ -120,7 +147,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -d '{"title":"凡人修仙传","kind":"anime","episodes":[1,2,3]}'
 ```
 
-响应只有一个任务 ID。任务的 `items` 分别记录每集状态与失败原因。客户端可用 `guyu-core` 的 `EpisodeSet` 解析 `1-5`、`1-3,7` 等输入。
+草稿和开始响应都只有任务 ID。开始后任务的 `items` 分别记录每集状态与失败原因。客户端可用 `guyu-core` 的 `EpisodeSet` 解析 `1-5`、`1-3,7` 等输入。
 
 `partial` 任务的分集失败原因可通过 `GET /api/v1/tasks/{id}` 查看。
 

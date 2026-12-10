@@ -348,6 +348,7 @@ pub fn task_text(task: &TaskView) -> String {
         None => format!("任务 {}《{}》", task.id, task.title),
     };
     match task.status {
+        RunStatus::Draft => format!("{head} 草稿"),
         RunStatus::Done => format!("{head} 完成 ✅"),
         RunStatus::Partial => {
             let failures = task
@@ -401,6 +402,7 @@ pub fn task_text(task: &TaskView) -> String {
 /// 调度状态的中文展示名。具体步骤用扩展名，不在这里列。
 pub fn status_label(status: RunStatus) -> &'static str {
     match status {
+        RunStatus::Draft => "草稿",
         RunStatus::Queued => "排队中",
         RunStatus::Running => "运行中",
         RunStatus::Parked => "等待选择",

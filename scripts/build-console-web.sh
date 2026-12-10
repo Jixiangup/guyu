@@ -8,8 +8,10 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
 fi
 
 cargo build --locked --release --target wasm32-unknown-unknown -p console --lib
-wasm="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/guyu_console.wasm"
+wasm="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/console.wasm"
 output=dist/console
+# 每次重新生成绑定：不清空会留下上一次 lib 名字的旧产物。
+rm -rf "$output/wasm"
 mkdir -p "$output/wasm"
 wasm-bindgen --target web --no-typescript --out-dir "$output/wasm" "$wasm"
 cp crates/console/web/index.html crates/console/web/start.js crates/console/web/shell.css crates/console/assets/OFL.txt "$output/"

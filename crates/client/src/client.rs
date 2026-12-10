@@ -32,13 +32,14 @@ use url::Url;
 
 use guyu_api::{
     ActionResult, ConfigPatch, CreateTaskRequest, ErrorEnvelope, InstallRequest,
-    PublishExtensionRequest,
+    PublishExtensionRequest, UpdateTaskRequest,
 };
 pub use guyu_api::{
     Candidate, CatalogVersion, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
     ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
-    ExtensionSummary, Grant, InstallResult, MediaKind, Page, Profile, PublishExtensionResult,
-    ReloadExtensionsResult, RunStatus, StoreExtension, TaskEvent, TaskRow,
+    ExtensionSummary, Grant, InstallResult, MediaKind, MetadataStatus, Page, Profile,
+    PublishExtensionResult, ReloadExtensionsResult, RunStatus, StoreExtension, TaskActions,
+    TaskEvent, TaskMetadata, TaskRow,
 };
 
 const TASKS_PATH: &str = "/api/v1/tasks";
@@ -186,14 +187,25 @@ impl Client {
 
     /// 读取服务端默认排序下的前 20 条任务。
     ///
+    /// 只需要确认连接可用时使用；需要翻页时用 [`Client::list_tasks_page`]。
+    ///
     /// # Errors
     /// 请求失败、HTTP 状态异常或响应无法解析时返回错误。
     pub async fn list_tasks(&self) -> Result<Vec<TaskRow>, ClientError> {
-        let request = self
-            .request(Method::GET, self.url(TASKS_PATH))
-            .query(&[("limit", 20)]);
-        let response: Page<TaskRow> = request_json(request).await?;
-        Ok(response.items)
+        Ok(self.list_tasks_page(20, None).await?.items)
+    }
+
+    /// 读取一页任务，`cursor` 使用上一页返回的 `next_cursor`。
+    ///
+    /// # Errors
+    /// `cursor` 失效、请求失败、HTTP 状态异常或响应无法解析时返回错误。
+    pub async fn list_tasks_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<TaskRow>, ClientError> {
+        self.list_page(TASKS_PATH, limit, cursor, REQUEST_TIMEOUT)
+            .await
     }
 
     /// 按 ID 读取一个任务。收到本地列表中没有的任务事件时，可以用它补齐标题等字段。
@@ -248,31 +260,101 @@ impl Client {
         request_json(self.request(Method::POST, url)).await
     }
 
-    /// 创建任务，由宿主判断媒体类型。`episode` 缺省时不发送。
+    /// 创建草稿。新建任务一律是草稿，不会立即入队；需要执行时再调用 [`Client::start_task`]。
+    ///
     /// 需要重试同一个提交时，沿用同一 `idempotency_key` 和相同字段。
     ///
     /// # Errors
     /// 幂等键无效、宿主拒绝请求或响应无法解析时返回错误。超时后可用相同的幂等键重试。
     pub async fn create_task(
         &self,
-        title: &str,
-        episode: Option<u32>,
+        request: &CreateTaskRequest,
         idempotency_key: Option<&str>,
     ) -> Result<TaskRow, ClientError> {
-        let mut request =
-            self.request(Method::POST, self.url(TASKS_PATH))
-                .json(&CreateTaskRequest {
-                    title: title.to_owned(),
-                    episode,
-                });
+        let mut builder = self
+            .request(Method::POST, self.url(TASKS_PATH))
+            .json(request);
         if let Some(key) = idempotency_key {
             if key.is_empty() || key.len() > 255 || !key.bytes().all(|byte| byte.is_ascii_graphic())
             {
                 return Err(ClientError::InvalidIdempotencyKey);
             }
-            request = request.header("Idempotency-Key", key);
+            builder = builder.header("Idempotency-Key", key);
         }
-        request_json(request).await
+        request_json(builder).await
+    }
+
+    /// 编辑草稿的执行参数。入队后宿主返回 409 `task_not_draft`。
+    ///
+    /// # Errors
+    /// 任务不存在、不是草稿或字段校验失败时返回错误。
+    pub async fn update_task(
+        &self,
+        id: &str,
+        patch: &UpdateTaskRequest,
+    ) -> Result<TaskRow, ClientError> {
+        request_json(
+            self.request(Method::PATCH, self.url(&format!("{TASKS_PATH}/{id}")))
+                .json(patch),
+        )
+        .await
+    }
+
+    /// 显式开始草稿；重复调用同一条草稿只会入队一次。
+    ///
+    /// # Errors
+    /// 校验失败、任务不存在或状态不允许开始时返回错误，草稿仍会保留。
+    pub async fn start_task(&self, id: &str) -> Result<TaskRow, ClientError> {
+        request_json(
+            self.request(Method::POST, self.url(&format!("{TASKS_PATH}/{id}/start")))
+                .body(Vec::new()),
+        )
+        .await
+    }
+
+    /// 取消从未被领取的排队任务；成功后可以转回草稿。
+    pub async fn unqueue_task(&self, id: &str) -> Result<TaskRow, ClientError> {
+        request_json(
+            self.request(
+                Method::POST,
+                self.url(&format!("{TASKS_PATH}/{id}/unqueue")),
+            )
+            .body(Vec::new()),
+        )
+        .await
+    }
+
+    /// 把取消排队的任务转回草稿，沿用原任务 ID。
+    pub async fn revert_to_draft(&self, id: &str) -> Result<TaskRow, ClientError> {
+        request_json(
+            self.request(
+                Method::POST,
+                self.url(&format!("{TASKS_PATH}/{id}/revert-to-draft")),
+            )
+            .body(Vec::new()),
+        )
+        .await
+    }
+
+    /// 复制任务的可编辑输入成新草稿，原任务保持不变。
+    pub async fn copy_task(&self, id: &str) -> Result<TaskRow, ClientError> {
+        request_json(
+            self.request(Method::POST, self.url(&format!("{TASKS_PATH}/{id}/copy")))
+                .body(Vec::new()),
+        )
+        .await
+    }
+
+    /// 重新查询任务的展示元数据。
+    pub async fn refresh_metadata(&self, id: &str) -> Result<TaskRow, ClientError> {
+        request_json(
+            self.request(
+                Method::POST,
+                self.url(&format!("{TASKS_PATH}/{id}/metadata/refresh")),
+            )
+            .body(Vec::new()),
+        )
+        .await
     }
 
     /// 打开 SSE 订阅。服务端先发送任务状态快照，再发送实时事件。

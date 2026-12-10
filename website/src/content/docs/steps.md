@@ -37,9 +37,9 @@ flowchart TD
 
 ## 1. 收到任务
 
-有两个入口，进入引擎之后完全一样。
+任务是两步进入引擎的：先保存**草稿**（宿主异步补全真实元数据），再显式点「开始任务」入队。有两个入口，开始之后完全一样。
 
-### 1.1 HTTP：`POST /api/v1/tasks`
+### 1.1 HTTP：`POST /api/v1/tasks` → `POST /api/v1/tasks/{id}/start`
 
 ```sh
 curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
@@ -58,13 +58,18 @@ curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
 | `episodes` | 否 | 与 `episode` 二选一，将多个集号放在同一个任务中 |
 | `share_url` | 否 | 给了就**跳过搜索**，直接把这个链接当唯一候选，必须是 http 或 https |
 | `decision_params` | 否 | 一个 JSON **字符串**。给决策扩展的参数见第 5 节；补全任务里 `{"tmdb_id": 数字}` 用来指定 TMDb 上的剧 |
+| `profile` | 否 | 保存草稿时使用的方案名；省略时用当前默认方案，方案快照随任务保存 |
+| `force` | 否 | 开始任务时跳过「这些集已在媒体库」的检查，重新下载替换 |
 
-- 未知字段直接拒绝；校验失败返回 `422`，响应体是 `{"error":{"code","message","details","trace_id"}}`。
-- 成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是任务当前状态（`status` 为 `queued`）。
+- 未知字段直接拒绝；字段校验失败返回 `422`，响应体是 `{"error":{"code","message","details","trace_id"}}`。
+- 创建成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是草稿（`status` 为 `draft`）。草稿不会入队。
+- 宿主随后用已激活的 metadata 扩展异步查询展示元数据；`metadata.status` 区分 `loading`、`matched`、`no_match`、`no_extension`、`failed`，失败可调用 `POST /api/v1/tasks/{id}/metadata/refresh` 重查。
+- 草稿用 `PATCH /api/v1/tasks/{id}` 改执行参数；改完调用 `POST /api/v1/tasks/{id}/start` 才入队。执行校验（补全需要 metadata 扩展、指定集是否都已在媒体库）在开始时进行，失败返回 `422`/`409` 并保留草稿。
+- 开始成功后返回 `202`，`status` 变成 `queued`，执行参数锁定；重复开始只入队一次。
 - `Idempotency-Key`：24 小时内同一个键重复提交，返回第一次的结果，不会建出第二个任务；只缓存成功响应。
 - 所有 `/api/v1/*` 都要带 `Authorization: Bearer <GUYU_API_KEY>`，不收放在 URL 里的 token。每个令牌每 60 秒最多 600 次请求。
 
-提交后宿主先把任务写进 SQLite，再广播一条 `queued` 事件，最后唤醒工作线程。
+开始成功后宿主广播一条 `queued` 事件并唤醒工作线程。worker 领取时原子地记下首次领取事实；只有从未被领取的排队任务可以用 `/unqueue` 取消排队，再用 `/revert-to-draft` 转回草稿。
 
 ### 1.2 命令行：`guyu-cli on-demand`
 
@@ -152,12 +157,12 @@ flowchart TD
 
 步骤 c 的细节：
 
-- 先 `POST https://drive-h.quark.cn/1/clouddrive/share/sharepage/token`，JSON `{"pwd_id":"<分享 id>","passcode":"<提取码>"}`，拿到 `stoken`。
-- 再 `GET …/share/sharepage/detail`，参数 `pwd_id`、`stoken`、`pdir_fid`（从 `0` 开始）、`_page`、`_size=50` 等；所有夸克请求都要带 `pr=ucpro&fr=pc`。
-- 顶层没有就进子目录：**最多 3 层、每个分享最多 12 次列目录**。
+- 旧的 `drive-h.quark.cn` 分享接口已下线，改用 `POST https://drive-pc.quark.cn/1/clouddrive/share/sharepage/v2/detail`，JSON `{"pwd_id":"<分享 id>","passcode":"<提取码>","page":1,"size":200,"force":0}`。这一调用同时返回 `token_info.stoken` 和顶层 `detail_info.list`，公开分享不需要登录态。
+- 进子目录用 `GET …/share/sharepage/detail`，参数 `pwd_id`、`stoken`、`pdir_fid`、`_page`、`_size=50` 等；所有夸克请求带 `pr=ucpro&fr=third`。
+- 顶层没有就进子目录：**最多 3 层、每个分享最多 8 次列目录**。
 - 判定「是这一集」靠文件名：视频扩展名（mkv/mp4/m4v/avi/mov/ts/m2ts/webm）+ 集号识别，支持 `S01E203`、`EP203`、`第203集`、`203.mkv`；多集合并文件、特别篇、番外、预告、花絮不算；`S02E…` 这类非第一季的编号目前不识别。
-- 分享被清空或取消（顶层没有任何文件、返回 403 等）算「不可用」，剔除；网络暂时不通则保留，不替用户做判断。
-- 总量上限：**最多查看 15 个分享，命中 4 个就停止**。
+- 分享侧错误码（`410xx`：已取消、不存在、被封禁、内容违规等）算「不可用」，剔除；只有网络错误、限速、5xx 或未知业务码才保留候选，不替用户做判断。
+- 总量上限：**最多查看 20 个分享，命中 3 个就停止**。
 
 校验后一个都没剩，任务 `failed`，`error` 是 `候选校验后无有效资源`。
 
@@ -182,29 +187,33 @@ flowchart TD
 
 ## 6. 转存
 
-- **扩展**：`transfer-quark`，需要 `QUARK_COOKIE`（和 OpenList 里 Quark 存储是同一个账号）。
+- **扩展**：`transfer-quark`。不需要 Cookie，也不需要配置 token：安装后在扩展页面点「开始授权」，浏览器确认后点「完成授权」。凭据保存在扩展私有 KV 里，和 OpenList 里 Quark 存储使用同一个网盘账号。
 - 宿主给扩展的参数：候选、`dest`（`QUARK_STAGE_FID`，空表示自动用网盘根下的 `guyu-staging`）、`{"episode","title","kind"}`。
 
-步骤和接口（域名 `drive-h.quark.cn`，所有请求都带 `pr=ucpro&fr=pc`，请求头带 `Cookie`）：
+授权和请求链路（域名 `open-api-drive.quark.cn`，请求都带签名）：
 
 | 序 | 做什么 | 请求 |
 | --- | --- | --- |
+| 0 | 首次授权：取授权页 URL，保存待完成会话；用户在浏览器确认后，用 `page_code` 换一次性授权码，再换整套凭据 | `POST /agent/v1/get_authorize_page_url`；`GET /agent/v1/oauth/get_aac_by_pagecode`；`GET /agent/v1/oauth/agent_auth_code` |
+| 0b | access token 过期时自动轮换；只写回一整套新凭据 | `POST /agent/v1/oauth/access_token/rotate`，`{"refresh_token","device_id"}` |
 | 1 | 解析分享链接：必须是 `pan.quark.cn` 的 `/s/<id>`，`pwd` 参数是提取码 | 无 |
-| 2 | 拿分享 token | `POST /1/clouddrive/share/sharepage/token`，`{"pwd_id","passcode"}` |
-| 3 | 列分享顶层文件 | `GET /1/clouddrive/share/sharepage/detail`，`pdir_fid=0`，每页 50 条，最多 10 页 |
-| 4 | **选要转存的文件**（见下） | 顶层没有时逐层进子目录找：最多 3 层、20 次列目录 |
-| 5 | 找或建中转目录 `guyu-staging/<分类>/<title>/` | `GET /1/clouddrive/file/sort` 列目录；不存在则 `POST /1/clouddrive/file`，`{"pdir_fid","file_name","dir_path":"","dir_init_lock":false}` |
-| 6 | 目标文件已在该目录就**跳过保存** | `GET /1/clouddrive/file/sort` |
-| 7 | 保存 | `POST /1/clouddrive/share/sharepage/save`，`{"fid_list","fid_token_list","to_pdir_fid","pwd_id","stoken","pdir_fid":"0","scene":"link"}`，返回 `task_id` |
-| 8 | 等任务结束 | `GET /1/clouddrive/task?task_id=…&retry_index=N`，最多查 40 次；`status` 为 2 成功、3 失败 |
+| 2 | 拿 stoken 并读分享顶层 | `POST https://drive-pc.quark.cn/1/clouddrive/share/sharepage/v2/detail`，`{"pwd_id","passcode","page":1,"size":200,"force":0}`，从 `token_info.stoken` 和 `detail_info.list` 取 |
+| 3 | **选要转存的文件**（见下） | 顶层没有时逐层进子目录找：`GET https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail`，`pdir_fid` 为分享内目录 fid |
+| 4 | 找或建中转目录 `guyu-staging/<分类>/<title>/`；配置了 `QUARK_STAGE_FID` 时用它作为根 | `POST /open/v1/file/list` 列目录；不存在则 `POST /open/v1/dir`，`{"dir_path","pdir_fid"}` |
+| 5 | 目标文件已在该目录就**跳过保存** | `POST /open/v1/file/list` |
+| 6 | 保存指定文件 | `POST /open/v1/share/saveas`，`{"pwd_id","stoken","to_pdir_fid","fid_list","fid_token_list"}`，返回 `task_id`；不传 `save_all` |
+| 7 | 等任务结束 | `POST /open/v1/task/query`，`{"task_id"}`，最多查 40 次；`status` 为 2 成功、3 失败、4 暂停 |
 
-分类目录名：`tv` 是 `电视剧`，`anime` 是 `动画`，`movie` 是 `电影`。
+`open-api-drive.quark.cn` 上的请求带 `x-pan-client-id`、`x-pan-tm`、`x-pan-token`（`sha256("METHOD&path&毫秒时间戳&sign_key")`）和 `Authorization: Bearer <access_token>`；分享详情走 `drive-pc.quark.cn` 的网盘接口，不签名，只带 `Authorization`。两类请求的查询参数里都有 `req_id`、`access_token`、`device_id`。签名用的客户端标识是官方 Skill 1.0.26 里分发的第三方 agent 身份，不是用户凭据。
+
+分类目录名：`tv` 是 `电视剧`，`anime` 是 `动画`，`movie` 是 `电影`。配置了 `QUARK_STAGE_FID` 时，返回给下载端的路径前缀不是写死的 `staging`，而是先用 `GET /open/v1/file/info` 读出该 fid 的真实目录名，再逐级向上拼到根目录，所以像 `/guyu-staging/电视剧/…` 或嵌套目录都能对上 OpenList 里的实际路径。
 
 **选文件的规则**（这是最关键的一步）：
 
 - 带了 `episode`：只转存**集号等于它的那个视频文件**；候选里已经有校验写进的文件名时，优先用它。同一集有多个版本时留**最大的**。找不到就失败，`error` 是 `分享内没有第 N 集，已放弃转存`，**不会整夹转存**。
-- 没带 `episode`：转存整个分享（顶层的所有文件和目录）。
-- 转存放在「建目录」之前决定，所以失败时不会在你的网盘里留下空目录。
+- 没带 `episode` 但候选带了明确文件名：只转存这些文件；一个都对不上就失败，不回退成整个分享。
+- 没带 `episode` 也没有文件名：转存整个分享（顶层的所有文件和目录）。
+- 转存放在「建目录」之前决定；选中文件为空时直接结束，所以失败时不会在你的网盘里留下空目录，也不会误触发整链接转存。
 
 ## 7. 下载
 
@@ -294,4 +303,4 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 - 缺集只对照 `MEDIA_ROOT` 这台机器上的媒体库；如果 Jellyfin 里有、但宿主本机的 `MEDIA_ROOT` 里没有，会被当成缺集重新补。
 - 元数据只看 TMDb 第一季的累计集号，多季编号的剧还没处理。
 - 查看分享内容有次数上限（15 个分享、命中 4 个就停），候选特别多时靠后的不会被检查。
-- 经 HTTP 提交后走完整流水线，重构后还没用真实凭据重跑（提交、4xx 与失败传播已验证）；本页的接口与参数是按代码和 2026-12-08 的点播实测整理的。
+- 经 HTTP 提交后走完整流水线，重构后还没用真实凭据重跑（提交、4xx 与失败传播已验证）；本页的接口与参数是按代码和 2026-12-10 的协议核对整理的。

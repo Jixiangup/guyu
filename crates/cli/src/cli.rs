@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 提交一次点播任务并跟踪到终态（需要先启动 server，且 Key 一致）
+    /// 保存草稿、显式开始并跟踪到终态（需要先启动 server，且 Key 一致）
     OnDemand {
         /// 剧名/片名
         title: String,
@@ -435,18 +435,29 @@ fn on_demand(
         bail!("没有任务创建成功");
     }
 
-    let by_id = fetch_page(&base, &client, &api_key)?;
-    let mut tasks = Vec::new();
+    // 新契约：创建只产生草稿。显式开始后才入队；开始失败时草稿保留，把 ID 告诉用户。
+    let mut started = Vec::new();
     for (episode, id) in created_ids {
-        match by_id.get(&id) {
-            Some(view) => tasks.push((episode, view.clone())),
-            None => eprintln!("任务 {id} 不在任务列表里（可能已被删除）"),
+        match start_task(&base, &client, &api_key, &id) {
+            Ok(view) => started.push((episode, view)),
+            Err(error) => eprintln!(
+                "任务 {id} 开始失败：{error}；草稿已保存，可在控制台任务 {id} 里修正后重新开始"
+            ),
         }
     }
-    if tasks.is_empty() {
-        bail!("创建的任务都查不到，请检查 server 状态");
+    if started.is_empty() {
+        bail!("没有任务成功入队；草稿已保存，可在控制台继续编辑");
     }
-    println!("已提交 {} 个任务：{title}", tasks.len());
+
+    let by_id = fetch_page(&base, &client, &api_key)?;
+    let mut tasks = Vec::new();
+    for (episode, view) in started {
+        match by_id.get(&view.id) {
+            Some(fresh) => tasks.push((episode, fresh.clone())),
+            None => tasks.push((episode, view)),
+        }
+    }
+    println!("已开始 {} 个任务：{title}", tasks.len());
 
     track(&base, &client, &api_key, tasks)
 }
@@ -490,6 +501,9 @@ fn track(
             task = fresh.clone();
 
             match fresh.status {
+                RunStatus::Draft => {
+                    eprintln!("任务 {} 仍是草稿，没有入队", fresh.id);
+                }
                 RunStatus::Parked => {
                     println!(
                         "任务 {} 停在等待选择，用 HTTP 接口确认，或改用 --strategy auto",
@@ -524,6 +538,23 @@ fn track(
         bail!("{} 个任务失败", failed.len());
     }
     Ok(())
+}
+
+/// 显式开始一条草稿任务。
+fn start_task(
+    base: &str,
+    client: &reqwest::blocking::Client,
+    api_key: &str,
+    id: &str,
+) -> anyhow::Result<TaskView> {
+    decode(
+        base,
+        client
+            .post(format!("{base}/api/v1/tasks/{id}/start"))
+            .bearer_auth(api_key)
+            .send()
+            .with_context(|| format!("开始任务 {id} 失败"))?,
+    )
 }
 
 /// 读最近一页任务列表，按 id 建索引。

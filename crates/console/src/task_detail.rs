@@ -6,20 +6,28 @@
 
 use std::rc::Rc;
 
-use crate::workbench::theme::{FONT_BODY, FONT_META, FONT_SMALL, FONT_TINY, WorkbenchTheme};
+use crate::workbench::{
+    state::parse_episodes_input,
+    theme::{FONT_BODY, FONT_META, FONT_SMALL, FONT_TINY, WorkbenchTheme},
+};
 use gpui_kit::{
-    AnyElement, AsyncApp, ClipboardItem, Context, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Task, Window,
+    AnyElement, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, StyledImage as _, Task, Window,
+    assets::IconName as AssetIconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
-        h_flex, v_flex,
+        h_flex,
+        input::{Input, InputState},
+        v_flex,
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
-use guyu_api::{Candidate, ItemStatus, MediaKind, RunStatus, TaskRow};
+use guyu_api::{
+    Candidate, ItemStatus, MediaKind, MetadataStatus, RunStatus, TaskRow, UpdateTaskRequest,
+};
 use guyu_client::Client;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -28,6 +36,22 @@ enum DetailCommand {
     Cancel,
     Retry,
     Confirm(String),
+    Start,
+    Unqueue,
+    RevertToDraft,
+    Copy,
+    RefreshMetadata,
+}
+
+/// 草稿编辑面板的表单状态。
+struct DraftEditor {
+    title: Entity<InputState>,
+    episodes: Entity<InputState>,
+    share_url: Entity<InputState>,
+    profile: Entity<InputState>,
+    kind: MediaKind,
+    saving: bool,
+    error: Option<String>,
 }
 
 /// 一个任务标签页的详情视图。
@@ -45,6 +69,9 @@ pub(crate) struct TaskDetail {
     pending: Option<DetailCommand>,
     confirming_cancel: bool,
     copied: bool,
+    draft_editor: Option<DraftEditor>,
+    confirming_delete: bool,
+    notice: Option<String>,
     refresh_task: Option<Task<()>>,
     operation: Option<Task<()>>,
     on_show_activity: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
@@ -72,6 +99,9 @@ impl TaskDetail {
             pending: None,
             confirming_cancel: false,
             copied: false,
+            draft_editor: None,
+            confirming_delete: false,
+            notice: None,
             refresh_task: None,
             operation: None,
             on_show_activity,
@@ -99,6 +129,9 @@ impl TaskDetail {
         self.load_error = None;
         if row.status.is_terminal() {
             self.confirming_cancel = false;
+        }
+        if !row.actions.edit {
+            self.draft_editor = None;
         }
         self.row = Some(row);
         cx.notify();
@@ -143,16 +176,30 @@ impl TaskDetail {
         cx.notify();
 
         self.operation = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
-            let result = match command {
+            let copied = matches!(command, DetailCommand::Copy);
+            let result = match &command {
                 DetailCommand::Cancel => client.cancel_task(&task_id).await,
                 DetailCommand::Retry => client.retry_task(&task_id).await,
                 DetailCommand::Confirm(candidate_id) => {
-                    client.confirm_candidate(&task_id, &candidate_id).await
+                    client.confirm_candidate(&task_id, candidate_id).await
                 }
+                DetailCommand::Start => client.start_task(&task_id).await,
+                DetailCommand::Unqueue => client.unqueue_task(&task_id).await,
+                DetailCommand::RevertToDraft => client.revert_to_draft(&task_id).await,
+                DetailCommand::RefreshMetadata => client.refresh_metadata(&task_id).await,
+                DetailCommand::Copy => client.copy_task(&task_id).await,
             };
             if let Err(error) = view.update(cx, |view, cx| {
                 match result {
-                    Ok(row) => view.apply_row(row, cx),
+                    // 复制得到的是另一条任务：只提示新草稿 ID，不覆盖当前页面。
+                    Ok(row) if copied => {
+                        view.notice = Some(format!("已复制为草稿，新任务 {}", row.id));
+                        view.action_error = None;
+                    }
+                    Ok(row) => {
+                        view.notice = None;
+                        view.apply_row(row, cx);
+                    }
                     Err(error) => view.action_error = Some(error.to_string()),
                 }
                 view.pending = None;
@@ -161,6 +208,396 @@ impl TaskDetail {
                 tracing::debug!(%error, "任务操作结果到达时详情视图已关闭");
             }
         }));
+    }
+
+    fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.row.as_ref() else {
+            return;
+        };
+        let episodes = if !row.episodes.is_empty() {
+            format_episodes(&row.episodes)
+        } else if let Some(episode) = row.episode {
+            episode.to_string()
+        } else {
+            String::new()
+        };
+        let editor = DraftEditor {
+            title: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(row.title.clone())
+                    .placeholder("片名")
+            }),
+            episodes: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(episodes)
+                    .placeholder("选填，如 203 或 1-5,7")
+            }),
+            share_url: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(row.share_url.clone().unwrap_or_default())
+                    .placeholder("选填，跳过搜索")
+            }),
+            profile: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(row.profile.clone())
+                    .placeholder("方案名，留空保持当前方案")
+            }),
+            kind: row.kind,
+            saving: false,
+            error: None,
+        };
+        self.draft_editor = Some(editor);
+        self.action_error = None;
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn submit_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.draft_editor.as_mut() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        let title = editor.title.read(cx).value().trim().to_owned();
+        if title.is_empty() || title.chars().count() > 200 {
+            editor.error = Some("请输入 1 到 200 个字符的片名。".to_owned());
+            cx.notify();
+            return;
+        }
+        let episodes = match parse_episodes_input(&editor.episodes.read(cx).value()) {
+            Ok(episodes) => episodes,
+            Err(error) => {
+                editor.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let share_url = editor.share_url.read(cx).value().trim().to_owned();
+        let profile = editor.profile.read(cx).value().trim().to_owned();
+        let kind = editor.kind;
+        let patch = UpdateTaskRequest {
+            title: Some(title),
+            kind: Some(kind),
+            episode: Some(episodes.first().copied()).filter(|_| episodes.len() == 1),
+            episodes: Some(episodes.clone()),
+            profile: (!profile.is_empty()).then_some(profile),
+            decision_strategy: None,
+            share_url: Some(share_url),
+            decision_params: None,
+            force: None,
+        };
+        editor.saving = true;
+        editor.error = None;
+
+        let client = self.client.clone();
+        let task_id = self.task_id.clone();
+        self.operation = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
+            let result = client.update_task(&task_id, &patch).await;
+            if let Err(error) = view.update(cx, |view, cx| {
+                match result {
+                    Ok(row) => {
+                        view.draft_editor = None;
+                        view.notice = Some("草稿已保存。".to_owned());
+                        view.apply_row(row, cx);
+                    }
+                    Err(error) => {
+                        if let Some(editor) = view.draft_editor.as_mut() {
+                            editor.saving = false;
+                            editor.error = Some(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!(%error, "草稿保存结果到达时视图已关闭");
+            }
+        }));
+        cx.notify();
+    }
+
+    fn delete_draft(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let client = self.client.clone();
+        let task_id = self.task_id.clone();
+        self.pending = Some(DetailCommand::Cancel);
+        self.action_error = None;
+        self.operation = Some(cx.spawn(async move |view, cx: &mut AsyncApp| {
+            let result = client.delete_task(&task_id).await;
+            if let Err(error) = view.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => {
+                        view.row = None;
+                        view.draft_editor = None;
+                        view.confirming_delete = false;
+                        view.loading = false;
+                        view.load_error = Some("任务已删除".to_owned());
+                    }
+                    Err(error) => view.action_error = Some(error.to_string()),
+                }
+                view.pending = None;
+                cx.notify();
+            }) {
+                tracing::debug!(%error, "删除任务结果到达时详情视图已关闭");
+            }
+        }));
+        cx.notify();
+    }
+
+    fn render_delete_confirmation(&self, theme: WorkbenchTheme, cx: &Context<Self>) -> AnyElement {
+        let busy = self.pending.is_some();
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.failed_border)
+            .bg(theme.failed_soft)
+            .child(
+                div()
+                    .text_size(FONT_BODY)
+                    .font_semibold()
+                    .text_color(theme.fg)
+                    .child("删除这条草稿？"),
+            )
+            .child(
+                div()
+                    .text_size(FONT_META)
+                    .text_color(theme.fg_2)
+                    .child("只删除任务记录，已经下载或发布的文件不会被删除。"),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("task-detail-delete-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("取消")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.confirming_delete = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("task-detail-delete-confirm")
+                            .danger()
+                            .xsmall()
+                            .label("删除草稿")
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, _, cx| view.delete_draft(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_editor(&self, theme: WorkbenchTheme, cx: &Context<Self>) -> AnyElement {
+        let Some(editor) = self.draft_editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let busy = editor.saving;
+        let kinds = [MediaKind::Tv, MediaKind::Movie, MediaKind::Anime];
+        let mut kind_buttons = Vec::new();
+        for kind in kinds {
+            let selected = editor.kind == kind;
+            let mut button = Button::new(SharedString::from(format!(
+                "draft-kind-{}",
+                media_kind_label(kind)
+            )))
+            .xsmall()
+            .label(media_kind_label(kind));
+            button = if selected {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            kind_buttons.push(button.on_click(cx.listener(move |view, _, _, cx| {
+                if let Some(editor) = view.draft_editor.as_mut() {
+                    editor.kind = kind;
+                }
+                cx.notify();
+            })));
+        }
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_2)
+            .child(section_head(
+                theme,
+                "编辑草稿",
+                Some("只有草稿能改执行参数".to_owned()),
+            ))
+            .child(Input::new(&editor.title).id("draft-title").small())
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(FONT_TINY)
+                            .text_color(theme.muted)
+                            .child("媒体类型"),
+                    )
+                    .child(h_flex().gap(px(6.)).children(kind_buttons)),
+            )
+            .child(Input::new(&editor.episodes).id("draft-episodes").small())
+            .child(Input::new(&editor.share_url).id("draft-share").small())
+            .child(Input::new(&editor.profile).id("draft-profile").small())
+            .children(editor.error.clone().map(|error| {
+                div()
+                    .text_size(FONT_META)
+                    .text_color(theme.failed)
+                    .child(error)
+            }))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("draft-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("收起")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.draft_editor = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("draft-save")
+                            .primary()
+                            .xsmall()
+                            .label(if busy { "保存中…" } else { "保存草稿" })
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, _, cx| view.submit_editor(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_metadata(
+        &self,
+        row: &TaskRow,
+        theme: WorkbenchTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let busy = self.pending.is_some();
+        let status = row.metadata.as_ref().map(|metadata| metadata.status);
+        let (status_text, status_color) = match status {
+            None | Some(MetadataStatus::Idle) => ("尚未查询元数据".to_string(), theme.muted),
+            Some(MetadataStatus::Loading) => ("正在查询真实元数据…".to_string(), theme.primary),
+            Some(MetadataStatus::Matched) => ("已匹配".to_string(), theme.done),
+            Some(MetadataStatus::NoMatch) => ("没有匹配到结果".to_string(), theme.parked),
+            Some(MetadataStatus::NoExtension) => (
+                "未安装可用的元数据扩展（安装 metadata-tmdb 后重新查询）".to_string(),
+                theme.parked,
+            ),
+            Some(MetadataStatus::Failed) => ("查询失败".to_string(), theme.failed),
+        };
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(theme.border_soft);
+        body = body.child(section_head(theme, "媒体元数据", Some(status_text.clone())));
+        if let Some(metadata) = row.metadata.as_ref() {
+            if let Some(error) = metadata.error.clone() {
+                body = body.child(
+                    div()
+                        .text_size(FONT_META)
+                        .text_color(theme.failed)
+                        .child(error),
+                );
+            }
+            if metadata.is_matched() {
+                let mut details = Vec::new();
+                if !metadata.matched_title.is_empty() && metadata.matched_title != row.title {
+                    details.push(("匹配标题", metadata.matched_title.clone()));
+                }
+                if let Some(year) = metadata.year {
+                    details.push(("年份", year.to_string()));
+                }
+                if !metadata.source.is_empty() {
+                    details.push(("来源", format!("{} {}", metadata.source, metadata.media_id)));
+                }
+                let overview = metadata.overview.clone();
+                body = body.child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(12.))
+                        .when_some(metadata.poster_url.clone(), |el, poster| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(92.))
+                                    .h(px(132.))
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .bg(theme.surface_3)
+                                    .child(
+                                        gpui_kit::img(poster)
+                                            .object_fit(gpui_kit::ObjectFit::Cover)
+                                            .w_full()
+                                            .h_full()
+                                            .with_fallback(|| {
+                                                Icon::new(AssetIconName::Film)
+                                                    .size(px(20.))
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .text_size(FONT_META)
+                                .text_color(theme.muted)
+                                .children(details.into_iter().map(|(label, value)| {
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(div().text_color(theme.muted_2).child(label))
+                                        .child(div().min_w_0().child(value))
+                                        .into_any_element()
+                                }))
+                                .children(overview.filter(|text| !text.is_empty()).map(|text| {
+                                    div()
+                                        .mt(px(2.))
+                                        .text_size(FONT_SMALL)
+                                        .text_color(theme.fg_2)
+                                        .child(text)
+                                })),
+                        ),
+                );
+            }
+        }
+        body = body.child(
+            h_flex().gap(px(6.)).child(
+                Button::new("task-detail-metadata-refresh")
+                    .outline()
+                    .xsmall()
+                    .label(if status == Some(MetadataStatus::Loading) {
+                        "查询中…"
+                    } else {
+                        "重新查询元数据"
+                    })
+                    .disabled(busy || status == Some(MetadataStatus::Loading))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.run_command(DetailCommand::RefreshMetadata, cx)
+                    })),
+            ),
+        );
+        let _ = status_color;
+        body.into_any_element()
     }
 
     fn render_loaded(&self, cx: &Context<Self>) -> AnyElement {
@@ -174,12 +611,23 @@ impl TaskDetail {
             .child(self.render_header(row, theme, cx))
             .children(self.render_status(theme))
             .child(self.render_summary(row, theme, cx))
+            .children(self.notice.clone().map(|notice| {
+                div()
+                    .text_size(FONT_META)
+                    .text_color(theme.done)
+                    .child(notice)
+            }))
+            .child(self.render_metadata(row, theme, cx))
+            .child(self.render_editor(theme, cx))
             .children(self.render_failure(row, theme, cx))
             .children(self.render_candidates(row, theme, cx))
             .child(self.render_items(row, theme))
             .child(self.render_activity(row, theme, cx));
         if self.confirming_cancel {
             content = content.child(self.render_cancel_confirmation(theme, cx));
+        }
+        if self.confirming_delete {
+            content = content.child(self.render_delete_confirmation(theme, cx));
         }
         content.into_any_element()
     }
@@ -309,8 +757,98 @@ impl TaskDetail {
                                 cx.notify();
                             })),
                     )
+                    .when(row.actions.start, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("task-detail-start/{task_id}")))
+                                .primary()
+                                .xsmall()
+                                .label("开始任务")
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.run_command(DetailCommand::Start, cx)
+                                })),
+                        )
+                    })
+                    .when(row.actions.edit, |this| {
+                        let open = self.draft_editor.is_some();
+                        this.child(
+                            Button::new(SharedString::from(format!("task-detail-edit/{task_id}")))
+                                .outline()
+                                .xsmall()
+                                .label(if open { "收起编辑" } else { "编辑草稿" })
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if view.draft_editor.is_some() {
+                                        view.draft_editor = None;
+                                        cx.notify();
+                                    } else {
+                                        view.open_editor(window, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(row.actions.unqueue, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "task-detail-unqueue/{task_id}"
+                            )))
+                            .outline()
+                            .xsmall()
+                            .label("取消排队")
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                |view, _, _, cx| view.run_command(DetailCommand::Unqueue, cx),
+                            )),
+                        )
+                    })
+                    .when(row.actions.revert_to_draft, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "task-detail-revert/{task_id}"
+                            )))
+                            .outline()
+                            .xsmall()
+                            .label("转回草稿")
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                |view, _, _, cx| view.run_command(DetailCommand::RevertToDraft, cx),
+                            )),
+                        )
+                    })
+                    .when(row.actions.copy, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "task-detail-copy-draft/{task_id}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .label("复制为草稿")
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                |view, _, _, cx| view.run_command(DetailCommand::Copy, cx),
+                            )),
+                        )
+                    })
+                    .when(row.actions.edit && !self.confirming_delete, |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "task-detail-delete/{task_id}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .label("删除草稿")
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                |view, _, _, cx| {
+                                    view.confirming_delete = true;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
                     .when(
-                        !row.status.is_terminal() && !self.confirming_cancel,
+                        matches!(row.status, RunStatus::Running | RunStatus::Parked)
+                            && !self.confirming_cancel,
                         |this| {
                             this.child(
                                 Button::new(SharedString::from(format!(
@@ -937,6 +1475,7 @@ fn error_alert(
 
 fn status_label(status: RunStatus) -> &'static str {
     match status {
+        RunStatus::Draft => "草稿",
         RunStatus::Queued => "排队中",
         RunStatus::Running => "运行中",
         RunStatus::Parked => "等待选择",

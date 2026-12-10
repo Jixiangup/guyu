@@ -185,6 +185,7 @@ impl WorkbenchTheme {
     /// 状态对应的文字色与浅底。
     pub fn status(&self, status: RunStatus) -> (Hsla, Hsla) {
         match status {
+            RunStatus::Draft => (self.queued, self.queued_soft),
             RunStatus::Queued => (self.queued, self.queued_soft),
             RunStatus::Running => (self.running, self.running_soft),
             RunStatus::Parked => (self.parked, self.parked_soft),

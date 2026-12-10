@@ -201,19 +201,48 @@ macro_rules! define_conversions {
             }
         }
 
-        impl From<guyu_core::SeriesInfo> for $m::guyu::abi::types::SeriesInfo {
-            fn from(v: guyu_core::SeriesInfo) -> Self {
+        impl From<guyu_core::LookupStatus> for $m::guyu::abi::types::LookupStatus {
+            fn from(v: guyu_core::LookupStatus) -> Self {
+                match v {
+                    guyu_core::LookupStatus::Matched => Self::Matched,
+                    guyu_core::LookupStatus::NoMatch => Self::NoMatch,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::LookupStatus> for guyu_core::LookupStatus {
+            fn from(v: $m::guyu::abi::types::LookupStatus) -> Self {
+                match v {
+                    $m::guyu::abi::types::LookupStatus::Matched => Self::Matched,
+                    $m::guyu::abi::types::LookupStatus::NoMatch => Self::NoMatch,
+                }
+            }
+        }
+
+        impl From<guyu_core::MediaInfo> for $m::guyu::abi::types::MediaInfo {
+            fn from(v: guyu_core::MediaInfo) -> Self {
                 Self {
-                    name: v.name,
+                    status: v.status.into(),
+                    source: v.source,
+                    media_id: v.media_id,
+                    title: v.title,
+                    year: v.year,
+                    overview: v.overview,
+                    poster_url: v.poster_url,
                     latest_aired: v.latest_aired,
                     aired: v.aired,
                 }
             }
         }
-        impl From<$m::guyu::abi::types::SeriesInfo> for guyu_core::SeriesInfo {
-            fn from(v: $m::guyu::abi::types::SeriesInfo) -> Self {
+        impl From<$m::guyu::abi::types::MediaInfo> for guyu_core::MediaInfo {
+            fn from(v: $m::guyu::abi::types::MediaInfo) -> Self {
                 Self {
-                    name: v.name,
+                    status: v.status.into(),
+                    source: v.source,
+                    media_id: v.media_id,
+                    title: v.title,
+                    year: v.year,
+                    overview: v.overview,
+                    poster_url: v.poster_url,
                     latest_aired: v.latest_aired,
                     aired: v.aired,
                 }

@@ -7,6 +7,12 @@ use guyu_core::{
 };
 use guyu_host::{Config, Engine, ExtensionRegistry, State, state::TaskStepOutput};
 
+fn create_queued(state: &State, request: &TaskRequest) -> Result<String> {
+    let id = state.create_task(request, None)?;
+    state.start_task(&id)?;
+    Ok(id)
+}
+
 fn engine(config: Config) -> Result<Engine> {
     Ok(Engine::new(
         config,
@@ -33,7 +39,7 @@ fn task_uses_the_saved_snapshot_and_requires_every_merge_member() -> Result<()> 
     let engine = engine(Config::from_envs(Default::default())?)?;
     let saved = Profile::parse("name: 聚合\nsteps:\n  - merge: [finder-a, finder-b]\n")?;
     engine.state.save_profile(&saved, true)?;
-    let id = engine.state.create_task(&series())?;
+    let id = create_queued(&engine.state, &series())?;
     let replacement = Profile::parse("name: 新默认\nsteps: [other-finder]\n")?;
     engine.state.save_profile(&replacement, true)?;
 
@@ -56,7 +62,7 @@ fn resume_uses_step_position_when_the_same_extension_appears_twice() -> Result<(
     let engine = engine(Config::from_envs(Default::default())?)?;
     let saved = Profile::parse("name: 顺序\nsteps: [finder, check, check]\n")?;
     engine.state.save_profile(&saved, true)?;
-    let id = engine.state.create_task(&series())?;
+    let id = create_queued(&engine.state, &series())?;
     let candidate = Candidate {
         id: "found".into(),
         title: "雨季".into(),
@@ -99,7 +105,7 @@ fn resume_rejects_a_checkpoint_that_disagrees_with_the_saved_plan() -> Result<()
     let engine = engine(Config::from_envs(Default::default())?)?;
     let saved = Profile::parse("name: 校验断点\nsteps: [finder]\n")?;
     engine.state.save_profile(&saved, true)?;
-    let id = engine.state.create_task(&series())?;
+    let id = create_queued(&engine.state, &series())?;
     engine.state.set_task_step_at(&id, 0, "unrelated")?;
 
     let error = engine.run_task(&id).expect_err("断点名称错误时应停止");
@@ -129,7 +135,7 @@ fn retry_resume_does_not_organize_an_already_finished_episode() -> Result<()> {
     let engine = engine(config)?;
     let saved = Profile::parse("name: 已下载\nsteps: [finder, choose, store, download]\n")?;
     engine.state.save_profile(&saved, true)?;
-    let id = engine.state.create_task(&request)?;
+    let id = create_queued(&engine.state, &request)?;
     engine.state.set_episode_result(&id, 1, false, None)?;
     engine.mark_failed(&id, "第 2 集下载失败")?;
     let queued = engine.retry_task(&id)?;
@@ -177,8 +183,8 @@ async fn worker_recovers_queued_and_running_tasks_at_startup() -> Result<()> {
     let engine = Arc::new(engine(Config::from_envs(Default::default())?)?);
     let saved = Profile::parse("name: 续跑\nsteps: [missing-finder]\n")?;
     engine.state.save_profile(&saved, true)?;
-    let queued = engine.state.create_task(&series())?;
-    let running = engine.state.create_task(&series())?;
+    let queued = create_queued(&engine.state, &series())?;
+    let running = create_queued(&engine.state, &series())?;
     engine
         .state
         .set_task_step_at(&running, 0, "missing-finder")?;
@@ -216,7 +222,7 @@ async fn worker_uses_the_saved_park_time_after_restart() -> Result<()> {
         let state = State::open(directory.path())?;
         let mut request = series();
         request.decision_params = Some(r#"{"timeout_sec": 3600}"#.into());
-        let id = state.create_task(&request)?;
+        let id = create_queued(&state, &request)?;
         state.mark_parked(&id, "等待用户选择候选")?;
         id
     };

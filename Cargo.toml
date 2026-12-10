@@ -66,6 +66,8 @@ time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
 url = "2"
 wasmtime = "51"
 wit-bindgen = "0.64"
@@ -77,3 +79,14 @@ wildcard_imports = "deny"
 
 [profile.release]
 lto = "thin"
+
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+# 锁定版本的 GPUI 文本整形用 harfrust（不是 rustybuzz），按实际依赖树设置。
+harfrust = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }

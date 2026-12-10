@@ -345,7 +345,14 @@ fn sends_only_creation_fields_and_preserves_idempotency_key() -> TestResult {
         json_response(&mut connection, "201 Created", &task())
     });
     let client = Client::new(&origin, TOKEN)?;
-    let created = runtime()?.block_on(client.create_task("测试剧集", Some(7), Some("draft-42")))?;
+    let created = runtime()?.block_on(client.create_task(
+        &guyu_api::CreateTaskRequest {
+            title: "测试剧集".into(),
+            episode: Some(7),
+            ..guyu_api::CreateTaskRequest::default()
+        },
+        Some("draft-42"),
+    ))?;
     assert_eq!(created.episode, Some(7));
     assert_eq!(created.id, "task-42");
     server.join().expect("fixture panicked")?;
@@ -413,7 +420,13 @@ fn distinguishes_auth_failure_from_an_invalid_response() -> TestResult {
     });
     let client = Client::new(&origin, TOKEN)?;
     let error = runtime()?
-        .block_on(client.create_task("测试剧集", None, None))
+        .block_on(client.create_task(
+            &guyu_api::CreateTaskRequest {
+                title: "测试剧集".into(),
+                ..guyu_api::CreateTaskRequest::default()
+            },
+            None,
+        ))
         .expect_err("invalid key");
     let ClientError::Http {
         status: 401,
@@ -557,6 +570,68 @@ fn dropping_native_subscription_closes_the_connection() -> TestResult {
     let client = Client::new(&origin, TOKEN)?;
     let subscription = runtime()?.block_on(client.subscribe_tasks())?;
     drop(subscription);
+    server.join().expect("fixture panicked")?;
+    Ok(())
+}
+
+#[test]
+fn draft_commands_use_the_host_paths() -> TestResult {
+    for path in [
+        "/api/v1/tasks/task-42/start",
+        "/api/v1/tasks/task-42/unqueue",
+        "/api/v1/tasks/task-42/revert-to-draft",
+        "/api/v1/tasks/task-42/copy",
+        "/api/v1/tasks/task-42/metadata/refresh",
+    ] {
+        let (origin, server) = fixture(move |mut connection| {
+            let (line, _, body) = request(&mut connection)?;
+            assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
+            assert!(body.is_empty());
+            let mut updated = task();
+            updated["status"] = json!("draft");
+            json_response(&mut connection, "200 OK", &updated)
+        });
+        let client = Client::new(&origin, TOKEN)?;
+        let row = runtime()?.block_on(async {
+            match path {
+                p if p.ends_with("/start") => client.start_task("task-42").await,
+                p if p.ends_with("/unqueue") => client.unqueue_task("task-42").await,
+                p if p.ends_with("/revert-to-draft") => client.revert_to_draft("task-42").await,
+                p if p.ends_with("/copy") => client.copy_task("task-42").await,
+                _ => client.refresh_metadata("task-42").await,
+            }
+        })?;
+        assert_eq!(row.status, RunStatus::Draft);
+        server.join().expect("fixture panicked")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn update_task_patches_only_editable_fields() -> TestResult {
+    let (origin, server) = fixture(|mut connection| {
+        let (line, _, body) = request(&mut connection)?;
+        assert_eq!(line, "PATCH /api/v1/tasks/task-42 HTTP/1.1\r\n");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"title": "新片名", "kind": "movie"})
+        );
+        let mut updated = task();
+        updated["title"] = json!("新片名");
+        updated["kind"] = json!("movie");
+        updated["status"] = json!("draft");
+        json_response(&mut connection, "200 OK", &updated)
+    });
+    let client = Client::new(&origin, TOKEN)?;
+    let row = runtime()?.block_on(client.update_task(
+        "task-42",
+        &guyu_api::UpdateTaskRequest {
+            title: Some("新片名".into()),
+            kind: Some(MediaKind::Movie),
+            ..guyu_api::UpdateTaskRequest::default()
+        },
+    ))?;
+    assert_eq!(row.title, "新片名");
     server.join().expect("fixture panicked")?;
     Ok(())
 }

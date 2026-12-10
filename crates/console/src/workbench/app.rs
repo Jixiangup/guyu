@@ -11,41 +11,53 @@ use gpui_kit::TaskExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyBinding, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    actions,
+    IntoElement, KeyBinding, MouseButton, ParentElement as _, Pixels, Render, ScrollHandle,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Task, Window, actions,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+        VirtualListScrollHandle,
         button::{Button, ButtonVariants as _},
         h_flex, h_resizable,
         input::{Input, InputContentType, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         resizable_panel,
         scroll::ScrollableElement as _,
         status_bar::StatusBar,
-        v_flex, v_resizable,
+        v_flex, v_resizable, v_virtual_list,
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
-use guyu_api::{CatalogVersion, RunStatus, TaskEvent, TaskRow};
+use guyu_api::{
+    CatalogVersion, CreateTaskRequest, MediaKind, RunStatus, TaskEvent, TaskRow, UpdateTaskRequest,
+};
 use guyu_client::{Client, ExtensionCatalogSnapshot};
+use std::{
+    sync::OnceLock,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{
     extensions::Extensions,
-    settings::Settings,
     store::Store,
     task_detail::TaskDetail,
-    workbench::state::{
-        TabId, TabSet, TaskFilter, can_cancel, can_delete, can_retry, context_targets,
-        filter_tasks, format_host_clock, format_host_short,
-    },
     workbench::theme::{
         BREADCRUMB_HEIGHT, CHECKBOX_SIZE, DOC_PADDING_BOTTOM, DOC_PADDING_TOP, DOC_PADDING_X,
         DOCK_DEFAULT_WIDTH, DOCK_HEAD_HEIGHT, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH, FONT_BODY, FONT_META,
         FONT_ROW_TITLE, FONT_SMALL, FONT_TINY, LOG_LEVEL_WIDTH, LOG_TIME_WIDTH,
         PANEL_DEFAULT_HEIGHT, PANEL_HEAD_HEIGHT, ROW_THUMB_HEIGHT, ROW_THUMB_WIDTH,
         STATUSBAR_HEIGHT, TABBAR_HEIGHT, WorkbenchTheme,
+    },
+    workbench::{
+        preferences,
+        settings_window::{self, HostSnapshot},
+        state::{
+            AnchorOutcome, BoundedLog, EventLevel, HostLogEntry, LevelFilter, TabId, TabSet,
+            TaskFilter, TaskLogEntry, can_cancel, can_delete, can_retry, context_targets,
+            format_host_clock, format_host_short, parse_episodes_input, resolve_anchor,
+        },
     },
 };
 
@@ -58,22 +70,46 @@ actions!([
     RefreshDocument,
     CloseDocument,
     NewTaskShortcut,
+    OpenSettings,
     DismissOverlay
 ]);
 
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:5266";
 const CONSOLE_TITLE: &str = "Guyu 控制台";
-const TASK_LIMIT: usize = 200;
+/// 任务列表每页条数：首屏与「加载更多」共用，不把宿主总量一次性拉完。
+const TASK_PAGE_SIZE: usize = 100;
+/// 左侧任务行的固定高度，供虚拟列表按行定位。
+const TASK_ROW_HEIGHT: gpui_kit::Pixels = px(64.);
 const EVENT_LIMIT: usize = 2000;
-const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug)]
-struct HostProfile {
-    id: u64,
-    name: String,
-    origin: String,
-    api_key: String,
+/// 日志面板诊断开关：设置 `GUYU_CONSOLE_LOG_METRICS=1` 时把每帧构建的行数打到 stderr。
+fn static_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GUYU_CONSOLE_LOG_METRICS").is_some())
 }
+
+/// 分页诊断开关：设置 `GUYU_CONSOLE_PAGE_TRACE=1` 时把分页请求与结果打到 stderr。
+fn trace_tasks_page(message: String) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("GUYU_CONSOLE_PAGE_TRACE").is_some()) {
+        eprintln!("[tasks-page] {message}");
+    }
+}
+
+/// 游标只打印前 8 位，便于对照日志又不刷屏。
+fn short_cursor(cursor: &str) -> String {
+    cursor.chars().take(8).collect()
+}
+
+static LOG_ROWS_BUILT: AtomicU64 = AtomicU64::new(0);
+static LOG_LIST_RENDERS: AtomicU64 = AtomicU64::new(0);
+static LOG_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LOG_STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// 主窗口的最小逻辑尺寸：低于它时侧栏、标签与状态栏会互相挤压。
+const MAIN_WINDOW_MIN_SIZE: gpui_kit::Size<gpui_kit::Pixels> = gpui_kit::size(px(900.), px(640.));
+
+use crate::workbench::connection::{ConnectionProfile as HostProfile, LaunchContext};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DockPane {
@@ -95,57 +131,6 @@ enum BottomTab {
     HostEvents,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-enum EventLevel {
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-enum LevelFilter {
-    All,
-    Warn,
-    Error,
-}
-
-impl LevelFilter {
-    fn matches(self, level: EventLevel) -> bool {
-        match self {
-            Self::All => true,
-            Self::Warn => matches!(level, EventLevel::Warn | EventLevel::Error),
-            Self::Error => level == EventLevel::Error,
-        }
-    }
-
-    #[allow(dead_code)]
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Warn => "警告+",
-            Self::Error => "错误",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct TaskLogEntry {
-    at: i64,
-    task_id: Option<String>,
-    level: EventLevel,
-    text: String,
-}
-
-#[derive(Clone, Debug)]
-struct HostLogEntry {
-    at: i64,
-    kind: &'static str,
-    text: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BatchKind {
     Retry,
@@ -153,13 +138,80 @@ enum BatchKind {
     Confirm(String),
 }
 
-#[derive(Default)]
+/// 日志行的固定行高：虚拟列表只按可见区构建行，行高保持一致。
+const LOG_ROW_HEIGHT: gpui_kit::Pixels = px(20.);
+
+/// 虚拟列表视图的缓存键：视图、过滤条件与数据修订号。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogCacheKey {
+    tab: BottomTab,
+    level: LevelFilter,
+    task: Option<String>,
+    revision: u64,
+}
+
+/// 一行日志：任务事件或宿主事件。
+#[derive(Clone)]
+enum LogLine {
+    Task(std::rc::Rc<TaskLogEntry>),
+    Host(std::rc::Rc<HostLogEntry>),
+}
+
+impl LogLine {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Task(entry) => entry.id,
+            Self::Host(entry) => entry.id,
+        }
+    }
+}
+
+/// 过滤后的可见行与尺寸表；只在数据或过滤条件变化时重建。
+struct LogCache {
+    key: LogCacheKey,
+    lines: Vec<LogLine>,
+    sizes: std::rc::Rc<Vec<gpui_kit::Size<gpui_kit::Pixels>>>,
+}
+
+/// 缓存重建后要执行的滚动动作。
+#[derive(Clone, Copy, Debug)]
+enum ScrollCommand {
+    /// 跟随最新：滚到底部。
+    Bottom,
+    /// 保持阅读锚点：滚到指定行。
+    Item(usize),
+}
+
 struct BottomState {
     tab: Option<BottomTab>,
     level: Option<LevelFilter>,
     paused: bool,
-    paused_len: usize,
     pending: usize,
+    /// 是否跟随最新；翻看旧记录时为 false。
+    follow: bool,
+    /// 离开底部后新增的事件数。
+    new_since_leave: usize,
+    cache: Option<LogCache>,
+    scroll_command: Option<ScrollCommand>,
+    log_scroll: VirtualListScrollHandle,
+    host_scroll: VirtualListScrollHandle,
+}
+
+impl Default for BottomState {
+    fn default() -> Self {
+        Self {
+            tab: None,
+            level: None,
+            paused: false,
+            pending: 0,
+            follow: true,
+            new_since_leave: 0,
+            cache: None,
+            scroll_command: None,
+            log_scroll: VirtualListScrollHandle::new(),
+            host_scroll: VirtualListScrollHandle::new(),
+        }
+    }
 }
 
 impl BottomState {
@@ -170,6 +222,28 @@ impl BottomState {
     fn level(&self) -> LevelFilter {
         self.level.unwrap_or(LevelFilter::All)
     }
+
+    fn scroll(&self) -> &VirtualListScrollHandle {
+        match self.tab() {
+            BottomTab::HostEvents => &self.host_scroll,
+            BottomTab::Log | BottomTab::CurrentTask => &self.log_scroll,
+        }
+    }
+}
+
+/// 左侧任务列表的缓存键：筛选、搜索与任务集合修订号。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DockCacheKey {
+    filter: TaskFilter,
+    search: String,
+    revision: u64,
+}
+
+/// 过滤后的任务下标与固定行高尺寸表，只在任务集合或过滤条件变化时重建。
+struct DockCache {
+    key: DockCacheKey,
+    indices: Vec<usize>,
+    sizes: std::rc::Rc<Vec<gpui_kit::Size<gpui_kit::Pixels>>>,
 }
 
 struct Session {
@@ -177,6 +251,24 @@ struct Session {
     profile: HostProfile,
     client: Client,
     tasks: Vec<TaskRow>,
+    /// 宿主返回的下一页游标；`None` 表示已经到末尾。
+    next_cursor: Option<String>,
+    /// 是否正在加载下一页。
+    loading_more: bool,
+    /// 最近一次分页失败的原因；失败时保留 next_cursor，供「重试」请求同一页。
+    load_more_error: Option<String>,
+    /// 分页批次：刷新列表时递增，旧批次的分页响应不得回写。
+    pagination_epoch: u64,
+    /// 这一帧是否已经安排过预取，避免每帧重复排队。
+    prefetch_pending: bool,
+    /// 任务集合修订号：分页、推送、刷新、删除都会变化，用于任务列表缓存。
+    tasks_revision: u64,
+    dock_cache: Option<DockCache>,
+    dock_scroll: VirtualListScrollHandle,
+    /// 会话建立时间：用它区分「推送的新任务」与订阅时的历史快照事件。
+    started_at: i64,
+    /// 最近一次已知的任务状态：系统通知按真实状态变化去重。
+    last_status: BTreeMap<String, guyu_api::RunStatus>,
     selected_tasks: BTreeSet<String>,
     dock: DockPane,
     filter: TaskFilter,
@@ -187,10 +279,9 @@ struct Session {
     task_docs: BTreeMap<String, Entity<TaskDetail>>,
     extensions: Entity<Extensions>,
     store: Entity<Store>,
-    settings: Option<Entity<Settings>>,
     catalog: Option<CatalogVersion>,
-    task_events: Vec<TaskLogEntry>,
-    host_events: Vec<HostLogEntry>,
+    task_events: BoundedLog<TaskLogEntry>,
+    host_events: BoundedLog<HostLogEntry>,
     bottom: BottomState,
     task_feed: FeedState,
     catalog_feed: FeedState,
@@ -210,7 +301,35 @@ impl Session {
         self.tabs.active().and_then(TabId::task_id)
     }
 
+    /// 合并一批任务（分页/刷新）：按 ID 去重，保留 `updated_at` 更新的那份，
+    /// 排序与修订号只更新一次，避免逐条插入反复重排。
+    fn merge_tasks(&mut self, rows: impl IntoIterator<Item = TaskRow>) {
+        let mut changed = false;
+        for row in rows {
+            if let Some(existing) = self.tasks.iter_mut().find(|existing| existing.id == row.id) {
+                if row.updated_at >= existing.updated_at {
+                    *existing = row;
+                    changed = true;
+                }
+            } else {
+                self.tasks.push(row);
+                changed = true;
+            }
+        }
+        if changed {
+            self.tasks.sort_unstable_by(|left, right| {
+                right
+                    .created_at
+                    .cmp(&left.created_at)
+                    .then_with(|| right.id.cmp(&left.id))
+            });
+            self.tasks_revision = self.tasks_revision.wrapping_add(1);
+            self.dock_cache = None;
+        }
+    }
+
     fn upsert_task(&mut self, row: TaskRow) {
+        self.last_status.insert(row.id.clone(), row.status);
         if let Some(existing) = self.tasks.iter_mut().find(|existing| existing.id == row.id) {
             if row.updated_at >= existing.updated_at {
                 *existing = row;
@@ -224,48 +343,35 @@ impl Session {
                 .cmp(&left.created_at)
                 .then_with(|| right.id.cmp(&left.id))
         });
-        self.tasks.truncate(TASK_LIMIT);
-    }
-
-    fn retain_open_task_tabs(&mut self) {
-        let existing: BTreeSet<String> = self.tasks.iter().map(|row| row.id.clone()).collect();
-        let stale: Vec<TabId> = self
-            .tabs
-            .tabs()
-            .iter()
-            .filter(|tab| matches!(tab, TabId::Task(id) if !existing.contains(id)))
-            .cloned()
-            .collect();
-        for tab in stale {
-            self.tabs.remove(&tab);
-        }
+        self.tasks_revision = self.tasks_revision.wrapping_add(1);
+        self.dock_cache = None;
     }
 
     fn push_task_event(&mut self, event: &TaskEvent) {
         let (level, text) = task_event_text(event);
-        self.task_events.push(TaskLogEntry {
-            at: event.at,
-            task_id: Some(event.task_id.clone()),
+        let task_id = event.task_id.clone();
+        let at = event.at;
+        self.task_events.push(move |id| TaskLogEntry {
+            id,
+            at,
+            task_id: Some(task_id),
             level,
             text,
         });
-        if self.task_events.len() > EVENT_LIMIT {
-            let overflow = self.task_events.len() - EVENT_LIMIT;
-            self.task_events.drain(0..overflow);
-            if self.bottom.paused {
-                self.bottom.paused_len = self.bottom.paused_len.saturating_sub(overflow);
-            }
-        }
         if self.bottom.paused {
             self.bottom.pending += 1;
+        } else if !self.bottom.follow {
+            self.bottom.new_since_leave += 1;
         }
     }
 
     fn push_host_event(&mut self, at: i64, kind: &'static str, text: String) {
-        self.host_events.push(HostLogEntry { at, kind, text });
-        if self.host_events.len() > EVENT_LIMIT {
-            let overflow = self.host_events.len() - EVENT_LIMIT;
-            self.host_events.drain(0..overflow);
+        self.host_events
+            .push(move |id| HostLogEntry { id, at, kind, text });
+        if self.bottom.paused {
+            self.bottom.pending += 1;
+        } else if !self.bottom.follow {
+            self.bottom.new_since_leave += 1;
         }
     }
 }
@@ -306,6 +412,7 @@ fn now_millis() -> i64 {
 
 fn status_label(status: RunStatus) -> &'static str {
     match status {
+        RunStatus::Draft => "草稿",
         RunStatus::Queued => "排队中",
         RunStatus::Running => "运行中",
         RunStatus::Parked => "等待选择",
@@ -319,15 +426,28 @@ fn status_label(status: RunStatus) -> &'static str {
 /// 任务详情里的「在底部面板查看活动」回调。
 type ActivityCallback = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManagerMode {
+    /// 连接列表：选择、测试、编辑、移除。
+    List,
+    /// 添加或编辑表单；`Some` 表示编辑已有记录。
+    Form(Option<u64>),
+}
+
 struct ManagerState {
     open: bool,
-    editing: bool,
+    mode: ManagerMode,
+    /// 列表里选中的连接；与当前连接分开。
+    selected: Option<u64>,
     name: Entity<InputState>,
     origin: Entity<InputState>,
     key: Entity<InputState>,
     error: Option<String>,
     feedback: Option<(String, bool)>,
+    /// 正在测试的连接。
     testing: Option<u64>,
+    /// 测试、连接或校验进行中，禁用列表操作。
+    busy: bool,
 }
 
 struct PaletteState {
@@ -340,6 +460,10 @@ struct NewTaskState {
     open: bool,
     title: Entity<InputState>,
     episode: Entity<InputState>,
+    share_url: Entity<InputState>,
+    profile: Entity<InputState>,
+    /// 空表示由宿主按片名推断媒体类型。
+    kind: Option<MediaKind>,
     error: Option<String>,
     busy: bool,
 }
@@ -347,7 +471,6 @@ struct NewTaskState {
 #[derive(Clone, Debug)]
 enum ConfirmAction {
     SwitchProfile(u64),
-    Disconnect,
     Batch(BatchKind, Vec<String>),
 }
 
@@ -355,17 +478,6 @@ struct ConfirmState {
     title: SharedString,
     body: SharedString,
     action: ConfirmAction,
-}
-
-#[derive(Clone, Debug)]
-enum ContextTarget {
-    Tab(usize),
-    Task(String),
-}
-
-struct ContextMenuState {
-    target: ContextTarget,
-    position: Point<gpui_kit::Pixels>,
 }
 
 pub(crate) struct WorkbenchApp {
@@ -382,26 +494,35 @@ pub(crate) struct WorkbenchApp {
     palette: PaletteState,
     new_task: NewTaskState,
     confirm: Option<ConfirmState>,
-    context_menu: Option<ContextMenuState>,
     notice: Option<(String, bool)>,
     left_visible: bool,
     bottom_visible: bool,
     background_tasks: Vec<Task<()>>,
+    /// 一帧内只合并通知一次，避免高频日志事件逐条重绘整个工作台。
+    render_scheduled: bool,
+    /// 系统通知点击后待打开的任务；在下次渲染时打开标签。
+    pending_open_task: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkbenchApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let origin_default = std::env::var("GUYU_CONSOLE_ORIGIN")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
+        let launch = if cx.has_global::<LaunchContext>() {
+            cx.global::<LaunchContext>().clone()
+        } else {
+            LaunchContext::default()
+        };
+        let profiles: Vec<HostProfile> = launch.profiles;
+        let initial = launch.initial;
+        let origin_default = profiles
+            .first()
+            .map(|profile| profile.origin.clone())
             .unwrap_or_else(|| DEFAULT_ORIGIN.to_owned());
-        let key_default = std::env::var("GUYU_CONSOLE_API_KEY").unwrap_or_default();
-        let auto_connect = !key_default.trim().is_empty();
 
         let manager = ManagerState {
             open: false,
-            editing: false,
+            mode: ManagerMode::List,
+            selected: None,
             name: cx.new(|cx| InputState::new(window, cx)),
             origin: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -412,31 +533,37 @@ impl WorkbenchApp {
             error: None,
             feedback: None,
             testing: None,
+            busy: false,
         };
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索任务、扩展或运行命令"));
         let new_task = NewTaskState {
             open: false,
             title: cx.new(|cx| InputState::new(window, cx).placeholder("例如：葬送的芙莉莲")),
-            episode: cx.new(|cx| InputState::new(window, cx).placeholder("选填，1–9999")),
+            episode: cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 203 或 1-5,7")),
+            share_url: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("选填，https://pan.quark.cn/s/…")
+            }),
+            profile: cx
+                .new(|cx| InputState::new(window, cx).placeholder("选填，方案名（默认方案）")),
+            kind: None,
             error: None,
             busy: false,
         };
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let profile = HostProfile {
-            id: 1,
-            name: "本机".to_owned(),
-            origin: origin_default,
-            api_key: key_default,
-        };
-        let profile_id = profile.id;
+        let next_profile_id = profiles
+            .iter()
+            .map(|profile| profile.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let mut app = Self {
             focus_handle,
-            profiles: vec![profile],
+            profiles,
             active_profile: None,
-            next_profile_id: 2,
+            next_profile_id,
             next_session_generation: 1,
             session: None,
             connecting: None,
@@ -450,21 +577,25 @@ impl WorkbenchApp {
             },
             new_task,
             confirm: None,
-            context_menu: None,
             notice: None,
             left_visible: true,
             bottom_visible: true,
             background_tasks: Vec::new(),
+            render_scheduled: false,
+            pending_open_task: None,
             _subscriptions: Vec::new(),
         };
 
         let subscriptions = [&app.manager.name, &app.manager.origin, &app.manager.key]
             .into_iter()
             .map(|input| {
-                cx.subscribe_in(input, window, |view, _, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        view.submit_profile(window, cx);
+                cx.subscribe_in(input, window, |view, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => view.submit_profile(window, cx),
+                    InputEvent::Change => {
+                        view.manager.error = None;
+                        cx.notify();
                     }
+                    InputEvent::Focus | InputEvent::Blur => {}
                 })
             })
             .collect();
@@ -502,7 +633,13 @@ impl WorkbenchApp {
             });
         app._subscriptions.push(episode_subscription);
 
-        if auto_connect {
+        // 跟随系统配色：系统外观变化时按本机偏好重新解析主题。
+        let appearance_subscription = window.observe_window_appearance(|window, cx| {
+            preferences::sync_system_appearance(Some(window), cx);
+        });
+        app._subscriptions.push(appearance_subscription);
+
+        if let Some(profile_id) = initial {
             cx.defer_in(window, move |view, window, cx| {
                 view.connect_profile(profile_id, window, cx);
             });
@@ -533,14 +670,14 @@ impl WorkbenchApp {
         self.active_profile = None;
         let generation = self.next_generation();
         let attempt = cx.spawn_in(window, async move |view, cx| {
-            let result = client.list_tasks().await;
+            let result = client.list_tasks_page(TASK_PAGE_SIZE, None).await;
             if view
                 .update_in(cx, |view, window, cx| {
                     if view.connecting != Some(id) {
                         return;
                     }
                     match result {
-                        Ok(rows) => {
+                        Ok(page) => {
                             view.connecting = None;
                             view.connection_task = None;
                             view.active_profile = Some(id);
@@ -550,14 +687,28 @@ impl WorkbenchApp {
                                 profile.clone(),
                                 generation,
                                 client,
-                                rows,
+                                page.items,
+                                page.next_cursor,
                             );
+                            if view.manager.open {
+                                view.manager.open = false;
+                                view.manager.busy = false;
+                                view.manager.mode = ManagerMode::List;
+                                view.manager.selected = Some(id);
+                            }
+                            settings_window::sync_open(cx);
                         }
                         Err(error) => {
                             view.connecting = None;
                             view.connection_task = None;
                             view.connection_error =
                                 Some(format!("无法连接 {}：{error}", profile.origin));
+                            view.manager.selected = Some(id);
+                            if view.manager.open {
+                                view.manager.busy = false;
+                                view.manager.feedback =
+                                    Some((format!("连接失败：{error} 原连接未改变。"), false));
+                            }
                             cx.notify();
                         }
                     }
@@ -577,6 +728,7 @@ impl WorkbenchApp {
         generation
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_session(
         &mut self,
         window: &mut Window,
@@ -585,6 +737,7 @@ impl WorkbenchApp {
         generation: u64,
         client: Client,
         rows: Vec<TaskRow>,
+        next_cursor: Option<String>,
     ) {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索任务"));
         let extensions = cx.new(|_| Extensions::new(client.clone()));
@@ -595,6 +748,16 @@ impl WorkbenchApp {
             profile,
             client: client.clone(),
             tasks: rows,
+            next_cursor,
+            loading_more: false,
+            load_more_error: None,
+            pagination_epoch: 0,
+            prefetch_pending: false,
+            tasks_revision: 0,
+            dock_cache: None,
+            dock_scroll: VirtualListScrollHandle::new(),
+            started_at: now_millis(),
+            last_status: BTreeMap::new(),
             selected_tasks: BTreeSet::new(),
             dock: DockPane::Tasks,
             filter: TaskFilter::All,
@@ -605,10 +768,9 @@ impl WorkbenchApp {
             task_docs: BTreeMap::new(),
             extensions: extensions.clone(),
             store: store.clone(),
-            settings: None,
             catalog: None,
-            task_events: Vec::new(),
-            host_events: Vec::new(),
+            task_events: BoundedLog::with_capacity(EVENT_LIMIT),
+            host_events: BoundedLog::with_capacity(EVENT_LIMIT),
             bottom: BottomState::default(),
             task_feed: FeedState::Connecting,
             catalog_feed: FeedState::Connecting,
@@ -624,7 +786,10 @@ impl WorkbenchApp {
                 .cmp(&left.created_at)
                 .then_with(|| right.id.cmp(&left.id))
         });
-        session.tasks.truncate(TASK_LIMIT);
+        session.tasks_revision = session.tasks_revision.wrapping_add(1);
+        for row in &session.tasks {
+            session.last_status.insert(row.id.clone(), row.status);
+        }
         session.push_host_event(
             now_millis(),
             "connection",
@@ -716,10 +881,21 @@ impl WorkbenchApp {
                                 Ok(event) => {
                                     delay = Duration::from_secs(1);
                                     let needs_details = view
-                                        .update_in(cx, |view, _, cx| {
-                                            view.on_task_event(generation, &event, cx)
+                                        .update_in(cx, |view, window, cx| {
+                                            view.on_task_event(generation, &event, window, cx)
                                         })
                                         .unwrap_or(false);
+                                    // 只有订阅之后才发生的未知任务事件才值得补详情：
+                                    // 订阅时的历史快照可能一次带上几百条旧任务，逐条 GET 会把
+                                    // 分页列表一次性拉满，违背按页加载的约定。
+                                    let is_fresh_event = view
+                                        .read_with(cx, |view, _| {
+                                            view.session.as_ref().is_some_and(|session| {
+                                                event.at >= session.started_at.saturating_sub(5_000)
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    let needs_details = needs_details && is_fresh_event;
                                     if needs_details
                                         && let Ok(row) = client.get_task(&event.task_id).await
                                         && view
@@ -760,16 +936,15 @@ impl WorkbenchApp {
                 }
                 cx.background_executor().timer(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(30));
-                if let Ok(rows) = client.list_tasks().await
+                if let Ok(page) = client.list_tasks_page(TASK_PAGE_SIZE, None).await
                     && view
                         .update_in(cx, |view, _, cx| {
                             if let Some(session) = view.session.as_mut()
                                 && session.generation == generation
                             {
-                                for row in rows {
+                                for row in page.items {
                                     session.upsert_task(row);
                                 }
-                                session.retain_open_task_tabs();
                             }
                             cx.notify();
                         })
@@ -885,29 +1060,130 @@ impl WorkbenchApp {
         &mut self,
         generation: u64,
         event: &TaskEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(session) = self.session.as_mut() else {
-            return false;
+        let (known, watched) = {
+            let Some(session) = self.session.as_mut() else {
+                return false;
+            };
+            if session.generation != generation {
+                return false;
+            }
+            session.push_task_event(event);
+            let previous = session
+                .last_status
+                .insert(event.task_id.clone(), event.status);
+            let watched = crate::workbench::state::should_notify_status(
+                previous,
+                event.status,
+                event.at,
+                session.started_at,
+            );
+            let known =
+                if let Some(row) = session.tasks.iter_mut().find(|row| row.id == event.task_id) {
+                    row.apply_event(event);
+                    true
+                } else {
+                    false
+                };
+            if let Some(doc) = session.task_docs.get(&event.task_id).cloned()
+                && let Some(row) = session.task_by_id(&event.task_id).cloned()
+            {
+                doc.update(cx, |doc, cx| doc.apply_row(row, cx));
+            }
+            (known, watched)
+        };
+        if watched {
+            let event = event.clone();
+            self.notify_task_status(generation, &event, window, cx);
+        }
+        self.schedule_render(window, cx);
+        known
+    }
+
+    /// 任务进入结束或等待选择状态时投递系统通知。
+    ///
+    /// 只投递系统通道：同一条事件不再额外弹应用内 toast，避免一次操作两份提示。
+    /// 通知标题只含任务标题与集数，不含地址、凭据或内部路径；点击后只有当前连接
+    /// 仍是同一个会话时才打开该任务。
+    fn notify_task_status(
+        &mut self,
+        generation: u64,
+        event: &TaskEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::workbench::preferences::preferences(cx).system_notifications {
+            return;
+        }
+        let Some(label) = crate::workbench::state::notify_status(event.status) else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            return;
         };
         if session.generation != generation {
-            return false;
+            return;
         }
-        session.push_task_event(event);
-        let known = if let Some(row) = session.tasks.iter_mut().find(|row| row.id == event.task_id)
-        {
-            row.apply_event(event);
-            true
-        } else {
-            false
+        let Some(row) = session.task_by_id(&event.task_id).cloned() else {
+            return;
         };
-        if let Some(doc) = session.task_docs.get(&event.task_id).cloned()
-            && let Some(row) = session.task_by_id(&event.task_id).cloned()
-        {
-            doc.update(cx, |doc, cx| doc.apply_row(row, cx));
+        let message = match row.episode {
+            Some(episode) => format!("{} · 第 {episode} 集", row.title),
+            None => row.title.clone(),
+        };
+        let weak = cx.entity().downgrade();
+        let task_id = event.task_id.clone();
+        let note_weak = weak.clone();
+        let note_task_id = task_id.clone();
+        let note = gpui_kit::component::notification::Notification::new()
+            .id1::<TaskStatusNotice>(format!("{generation}:{task_id}"))
+            .title(label.to_owned())
+            .message(message)
+            .system()
+            .on_click(move |_, window, cx| {
+                let weak = note_weak.clone();
+                let task_id = note_task_id.clone();
+                window.activate_window();
+                // on_click 只拿到 App，切回视图上下文后再打开任务。
+                cx.defer(move |cx| {
+                    if let Err(error) = weak.update(cx, |view, cx| {
+                        view.open_task_from_notification(generation, &task_id, cx);
+                    }) {
+                        tracing::debug!(%error, "任务通知点击时控制台已关闭");
+                    }
+                });
+            });
+        gpui_kit::component::WindowExt::push_notification(window, note, cx);
+    }
+
+    /// 打开通知点名的任务；只接受与通知同一会话代次的任务，切换宿主后不再生效。
+    fn open_task_from_notification(
+        &mut self,
+        generation: u64,
+        task_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.generation != generation || session.task_by_id(task_id).is_none() {
+            return;
         }
+        self.pending_open_task = Some(task_id.to_owned());
         cx.notify();
-        !known
+    }
+
+    fn schedule_render(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.render_scheduled {
+            return;
+        }
+        self.render_scheduled = true;
+        cx.defer_in(window, |view, _window, cx| {
+            view.render_scheduled = false;
+            cx.notify();
+        });
     }
 
     fn on_task_row(&mut self, generation: u64, row: TaskRow, cx: &mut Context<Self>) {
@@ -922,7 +1198,6 @@ impl WorkbenchApp {
         if let Some(doc) = session.task_docs.get(&id).cloned() {
             doc.update(cx, |doc, cx| doc.apply_row(row, cx));
         }
-        session.retain_open_task_tabs();
         cx.notify();
     }
 
@@ -1025,23 +1300,6 @@ impl WorkbenchApp {
                     store.update(cx, |store, cx| store.select(&name, cx));
                 }
             }
-            TabId::Settings => {
-                let needs_settings = self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.settings.is_none());
-                if needs_settings {
-                    let client = self
-                        .session
-                        .as_ref()
-                        .map(|session| session.client.clone())
-                        .expect("session checked above");
-                    let settings = cx.new(|cx| Settings::new(window, cx, client));
-                    if let Some(session) = self.session.as_mut() {
-                        session.settings = Some(settings);
-                    }
-                }
-            }
         }
         if let Some(session) = self.session.as_mut() {
             session.tabs.open(tab);
@@ -1098,20 +1356,6 @@ impl WorkbenchApp {
             session
                 .tabs
                 .active()
-                .and_then(|tab| session.tab_focus.get(tab).cloned())
-        });
-        match handle {
-            Some(handle) => handle.focus(window, cx),
-            None => self.focus_handle.focus(window, cx),
-        }
-    }
-
-    fn focus_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = self.session.as_ref().and_then(|session| {
-            session
-                .tabs
-                .tabs()
-                .get(index)
                 .and_then(|tab| session.tab_focus.get(tab).cloned())
         });
         match handle {
@@ -1225,11 +1469,6 @@ impl WorkbenchApp {
                 let store = session.store.clone();
                 store.update(cx, |store, cx| store.refresh(cx));
             }
-            Some(TabId::Settings) => {
-                if let Some(settings) = session.settings.clone() {
-                    settings.update(cx, |settings, cx| settings.reload(window, cx));
-                }
-            }
             None => {}
         }
         cx.notify();
@@ -1286,24 +1525,54 @@ impl WorkbenchApp {
             cx.notify();
             return;
         }
-        let raw_episode = self.new_task.episode.read(cx).value();
-        let episode = if raw_episode.trim().is_empty() {
-            None
-        } else {
-            match raw_episode.trim().parse::<u32>() {
-                Ok(value) if (1..=9999).contains(&value) => Some(value),
-                _ => {
-                    self.new_task.error = Some("集号应为 1 到 9999 的整数。".to_owned());
-                    cx.notify();
-                    return;
-                }
+        let episodes = match parse_episodes_input(&self.new_task.episode.read(cx).value()) {
+            Ok(episodes) => episodes,
+            Err(error) => {
+                self.new_task.error = Some(error);
+                cx.notify();
+                return;
             }
         };
+        let share_url = self.new_task.share_url.read(cx).value().trim().to_owned();
+        let profile = self.new_task.profile.read(cx).value().trim().to_owned();
+        let request = CreateTaskRequest {
+            title,
+            kind: self.new_task.kind,
+            episode: (episodes.len() == 1).then(|| episodes[0]),
+            episodes,
+            decision_strategy: None,
+            share_url: (!share_url.is_empty()).then_some(share_url),
+            decision_params: None,
+            force: false,
+        };
+        let profile = (!profile.is_empty()).then_some(profile);
+
         let client = session.client.clone();
         let generation = session.generation;
         self.new_task.busy = true;
         let request = cx.spawn_in(window, async move |view, cx| {
-            let result = client.create_task(&title, episode, None).await;
+            let result = match &profile {
+                Some(profile) => {
+                    // 方案不是创建接口的必填字段：先保存草稿，再按方案名改一次。
+                    match client.create_task(&request, None).await {
+                        Ok(row) => match client
+                            .update_task(
+                                &row.id,
+                                &UpdateTaskRequest {
+                                    profile: Some(profile.clone()),
+                                    ..UpdateTaskRequest::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(updated) => Ok(updated),
+                            Err(error) => Err(error),
+                        },
+                        Err(error) => Err(error),
+                    }
+                }
+                None => client.create_task(&request, None).await,
+            };
             if view
                 .update_in(cx, |view, window, cx| {
                     if view
@@ -1319,6 +1588,7 @@ impl WorkbenchApp {
                             let id = row.id.clone();
                             view.on_task_row(generation, row, cx);
                             view.new_task.open = false;
+                            view.new_task.error = None;
                             view.open_tab(TabId::Task(id), window, cx);
                         }
                         Err(error) => view.new_task.error = Some(error.to_string()),
@@ -1327,7 +1597,7 @@ impl WorkbenchApp {
                 })
                 .is_err()
             {
-                tracing::debug!("创建任务结果到达时窗口已关闭");
+                tracing::debug!("创建草稿结果到达时窗口已关闭");
             }
         });
         self.background_tasks.push(request);
@@ -1344,13 +1614,6 @@ impl WorkbenchApp {
             session.selected_tasks.remove(id);
         }
         cx.notify();
-    }
-
-    fn context_task_targets(&self, clicked: &str) -> Vec<String> {
-        self.session
-            .as_ref()
-            .map(|session| context_targets(&session.selected_tasks, clicked))
-            .unwrap_or_else(|| vec![clicked.to_owned()])
     }
 
     fn request_batch(&mut self, kind: BatchKind, ids: Vec<String>, cx: &mut Context<Self>) {
@@ -1444,6 +1707,8 @@ impl WorkbenchApp {
                 if matches!(kind, BatchKind::Delete) {
                     let ids: BTreeSet<&String> = ids.iter().collect();
                     session.tasks.retain(|row| !ids.contains(&row.id));
+                    session.tasks_revision = session.tasks_revision.wrapping_add(1);
+                    session.dock_cache = None;
                     for id in &ids {
                         session.task_docs.remove(*id);
                         session.tabs.remove(&TabId::Task((*id).clone()));
@@ -1482,7 +1747,6 @@ impl WorkbenchApp {
         };
         match confirm.action {
             ConfirmAction::SwitchProfile(id) => self.switch_or_connect(id, window, cx),
-            ConfirmAction::Disconnect => self.disconnect(cx),
             ConfirmAction::Batch(kind, ids) => {
                 if kind == BatchKind::Delete {
                     self.run_batch(BatchKind::Delete, ids, cx);
@@ -1532,93 +1796,383 @@ impl WorkbenchApp {
 
     fn open_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.manager.open = true;
-        self.manager.editing = false;
+        self.manager.mode = ManagerMode::List;
         self.manager.error = None;
         self.manager.feedback = None;
+        self.manager.busy = false;
+        self.manager.testing = None;
+        let selection_is_valid = self
+            .manager
+            .selected
+            .is_some_and(|id| self.profiles.iter().any(|profile| profile.id == id));
+        if !selection_is_valid {
+            self.manager.selected = self
+                .active_profile
+                .or_else(|| self.profiles.first().map(|profile| profile.id));
+        }
+        self.reset_manager_inputs(window, cx);
+        cx.notify();
+    }
+
+    fn close_manager(&mut self, cx: &mut Context<Self>) {
+        self.manager.open = false;
+        self.manager.mode = ManagerMode::List;
+        self.manager.busy = false;
+        self.manager.testing = None;
+        cx.notify();
+    }
+
+    /// 清空表单输入：地址回落到选中或当前连接，Key 恢复遮罩。
+    fn reset_manager_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = self
+            .manager
+            .selected
+            .and_then(|id| self.profile(id))
+            .or_else(|| self.active_profile.and_then(|id| self.profile(id)))
+            .map(|profile| profile.origin.clone())
+            .unwrap_or_else(|| DEFAULT_ORIGIN.to_owned());
         self.manager
             .name
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.manager
-            .key
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.manager.origin.update(cx, |input, cx| {
-            let active = self
-                .active_profile
-                .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
-                .map(|profile| profile.origin.clone());
-            if let Some(origin) = active {
-                input.set_value(origin, window, cx);
-            }
+            .origin
+            .update(cx, |input, cx| input.set_value(origin, window, cx));
+        self.manager.key.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_masked(true, window, cx);
+            input.set_placeholder("API Key", window, cx);
         });
+    }
+
+    fn selected_profile(&self) -> Option<&HostProfile> {
+        self.manager.selected.and_then(|id| self.profile(id))
+    }
+
+    fn select_profile(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.manager.selected != Some(id) {
+            self.manager.selected = Some(id);
+            self.manager.feedback = None;
+            self.manager.error = None;
+        }
         cx.notify();
     }
 
-    fn submit_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.manager.editing {
-            return;
-        }
-        let name = self.manager.name.read(cx).value().trim().to_owned();
-        let origin = self.manager.origin.read(cx).value().trim().to_owned();
-        let key = self.manager.key.read(cx).value().to_string();
-        if name.is_empty() {
-            self.manager.error = Some("请填写连接名称。".to_owned());
+    /// 方向键在列表里移动选择，只改选择、不连接。
+    fn move_selection(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.profiles.is_empty() {
+            self.manager.selected = None;
             cx.notify();
             return;
         }
-        if !(origin.starts_with("http://") || origin.starts_with("https://")) {
-            self.manager.error = Some("服务器地址需要以 http:// 或 https:// 开头。".to_owned());
-            cx.notify();
-            return;
-        }
-        if key.trim().is_empty() {
-            self.manager.error = Some("请填写 API Key。".to_owned());
-            cx.notify();
-            return;
-        }
-        let id = self.next_profile_id;
-        self.next_profile_id += 1;
-        self.profiles.push(HostProfile {
-            id,
-            name,
-            origin,
-            api_key: key,
-        });
-        self.manager.editing = false;
+        let current = self
+            .manager
+            .selected
+            .and_then(|id| self.profiles.iter().position(|profile| profile.id == id));
+        let count = self.profiles.len() as isize;
+        let next = match current {
+            Some(index) => (index as isize + step).rem_euclid(count) as usize,
+            None => 0,
+        };
+        self.manager.selected = self.profiles.get(next).map(|profile| profile.id);
+        self.manager.feedback = None;
         self.manager.error = None;
-        self.manager.feedback = Some(("已添加连接".to_owned(), false));
-        self.manager
-            .key
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        // 新连接默认不自动切换，由用户点“连接”。
-        let _ = window;
         cx.notify();
     }
 
-    fn test_profile(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn manager_has_selection(&self) -> bool {
+        self.selected_profile().is_some()
+    }
+
+    fn manager_can_test(&self) -> bool {
+        !self.manager.busy && self.manager_has_selection()
+    }
+
+    fn manager_can_edit(&self) -> bool {
+        !self.manager.busy && self.manager_has_selection()
+    }
+
+    fn manager_can_remove(&self) -> bool {
+        !self.manager.busy
+            && self
+                .selected_profile()
+                .is_some_and(|profile| Some(profile.id) != self.active_profile)
+    }
+
+    fn manager_can_connect(&self) -> bool {
+        !self.manager.busy
+            && self
+                .selected_profile()
+                .is_some_and(|profile| Some(profile.id) != self.active_profile)
+    }
+
+    fn start_add_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.manager.mode = ManagerMode::Form(None);
+        self.manager.error = None;
+        self.manager.feedback = None;
+        self.reset_manager_inputs(window, cx);
+        self.manager
+            .name
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 打开已有连接的编辑表单：不回填 API Key，留空表示保持不变。
+    fn start_edit_profile(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = self.profile(id).cloned() else {
+            return;
+        };
+        self.manager.mode = ManagerMode::Form(Some(id));
+        self.manager.error = None;
+        self.manager.feedback = None;
+        self.manager
+            .name
+            .update(cx, |input, cx| input.set_value(profile.name, window, cx));
+        self.manager
+            .origin
+            .update(cx, |input, cx| input.set_value(profile.origin, window, cx));
+        self.manager.key.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_masked(true, window, cx);
+            input.set_placeholder("留空保持原 API Key", window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.manager.mode = ManagerMode::List;
+        self.manager.error = None;
+        self.manager.feedback = None;
+        self.reset_manager_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// 保存表单：新增按原 id 生成新记录，编辑按原记录更新，不产生重复项。
+    fn submit_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ManagerMode::Form(editing) = self.manager.mode else {
+            return;
+        };
+        let raw_name = self.manager.name.read(cx).value().to_string();
+        let origin = self.manager.origin.read(cx).value().to_string();
+        let key = self.manager.key.read(cx).value().to_string();
+        let origin = match crate::workbench::state::parse_connection_origin(&origin) {
+            Ok(origin) => origin,
+            Err(error) => {
+                self.manager.error = Some(error.message().to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        let other_names: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|profile| Some(profile.id) != editing)
+            .map(|profile| profile.name.clone())
+            .collect();
+        let name = match crate::workbench::state::validate_connection_name(
+            &raw_name,
+            other_names.iter().map(String::as_str),
+        ) {
+            Ok(name) if name.is_empty() => crate::workbench::state::auto_connection_name(
+                &origin,
+                other_names.iter().map(String::as_str),
+            ),
+            Ok(name) => name,
+            Err(problem) => {
+                self.manager.error = Some(problem.message().to_owned());
+                cx.notify();
+                return;
+            }
+        };
+        match editing {
+            Some(id) => self.submit_profile_edit(id, name, origin, key, window, cx),
+            None => {
+                if key.trim().is_empty() {
+                    self.manager.error = Some("请填写 API Key。".to_owned());
+                    cx.notify();
+                    return;
+                }
+                let id = self.next_profile_id;
+                self.next_profile_id += 1;
+                self.profiles.push(HostProfile {
+                    id,
+                    name,
+                    origin,
+                    api_key: key,
+                });
+                self.manager.mode = ManagerMode::List;
+                self.manager.selected = Some(id);
+                self.manager.error = None;
+                self.manager.feedback = Some(("已添加服务器，尚未连接。".to_owned(), true));
+                self.reset_manager_inputs(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 保存已有连接的修改：只改名称时直接生效；改地址或凭据时先测试候选配置，
+    /// 测试失败保留原记录与当前会话，成功后复用切换流程。
+    fn submit_profile_edit(
+        &mut self,
+        id: u64,
+        name: String,
+        origin: String,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(existing) = self.profile(id).cloned() else {
+            self.manager.error = Some("这个连接已不存在。".to_owned());
+            cx.notify();
+            return;
+        };
+        let key_changed = !key.trim().is_empty();
+        let api_key = if key_changed {
+            key.clone()
+        } else {
+            existing.api_key.clone()
+        };
+        let connection_changed = existing.origin != origin || key_changed;
+        let is_current = self.active_profile == Some(id);
+        if !connection_changed {
+            let mut renamed_to = name.clone();
+            if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
+                profile.name = name.clone();
+                renamed_to = profile.name.clone();
+            }
+            if let Some(session) = self.session.as_mut()
+                && is_current
+            {
+                session.profile.name = renamed_to.clone();
+            }
+            self.manager.mode = ManagerMode::List;
+            self.manager.selected = Some(id);
+            self.manager.error = None;
+            self.manager.feedback = Some(("已保存修改。".to_owned(), true));
+            self.reset_manager_inputs(window, cx);
+            self.notice = Some((format!("已更新连接「{renamed_to}」的名称"), false));
+            cx.notify();
+            return;
+        }
+        if !is_current {
+            if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
+                profile.name = name.clone();
+                profile.origin = origin.clone();
+                profile.api_key = api_key;
+            }
+            self.manager.mode = ManagerMode::List;
+            self.manager.selected = Some(id);
+            self.manager.error = None;
+            self.manager.feedback = Some(("已保存修改。".to_owned(), true));
+            self.reset_manager_inputs(window, cx);
+            cx.notify();
+            return;
+        }
+        let client = match Client::new(&origin, &api_key) {
+            Ok(client) => client,
+            Err(error) => {
+                self.manager.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.manager.busy = true;
+        self.manager.testing = Some(id);
+        self.manager.error = None;
+        self.manager.feedback = Some((format!("正在验证新的连接配置（{origin}）…"), true));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = client.list_tasks().await;
+            if view
+                .update_in(cx, |view, window, cx| {
+                    view.manager.busy = false;
+                    view.manager.testing = None;
+                    match result {
+                        Ok(rows) => {
+                            if let Some(profile) =
+                                view.profiles.iter_mut().find(|profile| profile.id == id)
+                            {
+                                profile.name = name.clone();
+                                profile.origin = origin.clone();
+                                profile.api_key = api_key.clone();
+                            }
+                            view.manager.mode = ManagerMode::List;
+                            view.manager.selected = Some(id);
+                            view.manager.feedback = Some((
+                                format!("已保存修改，连接正常（{} 个任务）。", rows.len()),
+                                true,
+                            ));
+                            view.notice =
+                                Some(("连接配置已更新，正在按新配置重连".to_owned(), false));
+                            view.reset_manager_inputs(window, cx);
+                            view.reconnect_edited(id, window, cx);
+                        }
+                        Err(error) => {
+                            view.manager.feedback =
+                                Some((format!("候选配置连接失败：{error}；原配置未改变。"), false));
+                        }
+                    }
+                    cx.notify();
+                })
+                .is_err()
+            {
+                tracing::debug!("连接编辑测试结果到达时控制台窗口已关闭");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 地址或凭据变更后重连：有未保存草稿时先确认，取消不影响原会话。
+    fn reconnect_edited(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let has_drafts = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.extensions.read(cx).has_unsaved_changes(cx));
+        if has_drafts {
+            self.close_manager(cx);
+            self.confirm = Some(ConfirmState {
+                title: "重新连接？".into(),
+                body: "连接配置已更新。当前扩展详情有未保存的草稿，重连会丢弃这些修改。".into(),
+                action: ConfirmAction::SwitchProfile(id),
+            });
+            cx.notify();
+        } else {
+            self.close_manager(cx);
+            self.switch_or_connect(id, window, cx);
+        }
+    }
+
+    /// 测试选中的连接：只验证，不改当前连接、不切换宿主。
+    fn test_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.manager_can_test() {
+            return;
+        }
+        let Some(profile) = self.selected_profile().cloned() else {
             return;
         };
         let client = match Client::new(&profile.origin, &profile.api_key) {
             Ok(client) => client,
             Err(error) => {
-                self.manager.feedback = Some((error.to_string(), true));
+                self.manager.feedback = Some((error.to_string(), false));
                 cx.notify();
                 return;
             }
         };
-        self.manager.testing = Some(id);
-        self.manager.feedback = None;
+        self.manager.busy = true;
+        self.manager.testing = Some(profile.id);
+        self.manager.feedback = Some(("正在测试所选服务器…".to_owned(), true));
+        cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let result = client.list_tasks().await;
             if view
                 .update_in(cx, |view, _, cx| {
+                    view.manager.busy = false;
                     view.manager.testing = None;
                     view.manager.feedback = Some(match result {
                         Ok(rows) => (
-                            format!("{} 连接正常，读取到 {} 个任务", profile.origin, rows.len()),
-                            false,
+                            format!("连接正常，读取到 {} 个任务。当前连接未改变。", rows.len()),
+                            true,
                         ),
-                        Err(error) => (format!("连接失败：{error}"), true),
+                        Err(error) => (format!("连接失败：{error} 当前连接未改变。"), false),
                     });
                     cx.notify();
                 })
@@ -1628,14 +2182,36 @@ impl WorkbenchApp {
             }
         })
         .detach();
-        cx.notify();
     }
 
-    fn remove_profile(&mut self, id: u64, cx: &mut Context<Self>) {
+    /// 连接选中的服务器；成功后关闭连接管理，失败保留原会话。
+    fn connect_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.manager_can_connect() {
+            return;
+        }
+        let Some(id) = self.manager.selected else {
+            return;
+        };
         if self.active_profile == Some(id) {
+            self.connect_profile(id, window, cx);
+            return;
+        }
+        self.manager.busy = true;
+        self.manager.feedback = Some(("正在连接所选服务器…".to_owned(), true));
+        self.request_switch_profile(id, window, cx);
+    }
+
+    fn remove_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.manager.selected else {
+            return;
+        };
+        if self.active_profile == Some(id) || self.manager.busy {
             return;
         }
         self.profiles.retain(|profile| profile.id != id);
+        self.manager.selected = self.profiles.first().map(|profile| profile.id);
+        self.manager.feedback = Some(("已移除连接。".to_owned(), true));
+        self.reset_manager_inputs(window, cx);
         cx.notify();
     }
 }
@@ -1690,7 +2266,6 @@ impl WorkbenchApp {
                 .find(|item| &item.name == id)
                 .map(|item| item.label.clone())
                 .unwrap_or_else(|| id.clone()),
-            TabId::Settings => "设置".to_owned(),
         }
     }
 
@@ -1801,7 +2376,7 @@ impl WorkbenchApp {
             PaletteAction::ToggleLeft => self.toggle_left(cx),
             PaletteAction::ToggleBottom => self.toggle_bottom(cx),
             PaletteAction::OpenStore => self.open_tab(TabId::Store, window, cx),
-            PaletteAction::OpenSettings => self.open_tab(TabId::Settings, window, cx),
+            PaletteAction::OpenSettings => self.open_settings(cx),
             PaletteAction::RefreshTasks => self.refresh_task_list(cx),
             PaletteAction::RefreshExtensions => self.refresh_extension_list(cx),
             PaletteAction::ReloadExtensions => self.reload_extensions(cx),
@@ -1821,16 +2396,21 @@ impl WorkbenchApp {
         let client = session.client.clone();
         let generation = session.generation;
         cx.spawn(async move |view, cx| {
-            let result = client.list_tasks().await;
+            let result = client.list_tasks_page(TASK_PAGE_SIZE, None).await;
             if let Err(error) = view.update(cx, |view, cx| {
                 if let Some(session) = view.session.as_mut()
                     && session.generation == generation
                 {
                     match result {
-                        Ok(rows) => {
-                            for row in rows {
-                                session.upsert_task(row);
-                            }
+                        Ok(page) => {
+                            // 刷新只重读首屏：旧分页响应按批次丢弃，已打开的任务标签不关闭。
+                            session.pagination_epoch = session.pagination_epoch.wrapping_add(1);
+                            session.tasks.clear();
+                            session.merge_tasks(page.items);
+                            session.next_cursor = page.next_cursor;
+                            session.loading_more = false;
+                            session.load_more_error = None;
+                            session.prefetch_pending = false;
                             session.notice = Some(("任务列表已刷新".to_owned(), false));
                         }
                         Err(error) => {
@@ -1845,6 +2425,121 @@ impl WorkbenchApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// 加载任务列表的下一页；按任务 ID 合并去重，不改变已打开的任务标签。
+    ///
+    /// 同一游标最多一个进行中的请求；响应回写前同时校验连接代次与分页批次，
+    /// 切换宿主或刷新列表后到达的旧响应直接丢弃。游标没有推进时进入可重试错误态，
+    /// 避免对同一页反复请求。
+    fn load_more_tasks(&mut self, cx: &mut Context<Self>) {
+        self.load_more_tasks_inner(false, cx);
+    }
+
+    /// `force` 用于「重试」：只有它才允许在错误态下再发同一页请求，避免滚动时
+    /// 自动预取在失败后不断重试。
+    fn load_more_tasks_inner(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.loading_more || (!force && session.load_more_error.is_some()) {
+            return;
+        }
+        let Some(cursor) = session.next_cursor.clone() else {
+            return;
+        };
+        let client = session.client.clone();
+        let generation = session.generation;
+        let epoch = session.pagination_epoch;
+        let loaded_before = session.tasks.len();
+        session.loading_more = true;
+        session.prefetch_pending = false;
+        session.load_more_error = None;
+        trace_tasks_page(format!(
+            "request cursor={} loaded={loaded_before} epoch={epoch}",
+            short_cursor(&cursor)
+        ));
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = client
+                .list_tasks_page(TASK_PAGE_SIZE, Some(cursor.as_str()))
+                .await;
+            if let Err(error) = view.update(cx, |view, cx| {
+                let Some(session) = view.session.as_mut() else {
+                    return;
+                };
+                if !crate::workbench::state::page_response_applies(
+                    generation,
+                    epoch,
+                    session.generation,
+                    session.pagination_epoch,
+                ) {
+                    trace_tasks_page(format!(
+                        "discard stale response generation_ok={} epoch_ok={}",
+                        session.generation == generation,
+                        session.pagination_epoch == epoch
+                    ));
+                    return;
+                }
+                session.loading_more = false;
+                session.prefetch_pending = false;
+                match result {
+                    Ok(page) => {
+                        let received = page.items.len();
+                        let advanced = crate::workbench::state::cursor_advanced(
+                            &cursor,
+                            page.next_cursor.as_deref(),
+                        );
+                        if !advanced {
+                            session.load_more_error =
+                                Some("宿主返回了相同的分页游标，已停止继续加载。".to_owned());
+                            trace_tasks_page(format!(
+                                "cursor-not-advanced cursor={}",
+                                short_cursor(&cursor)
+                            ));
+                        } else {
+                            let next = page.next_cursor.clone();
+                            session.merge_tasks(page.items);
+                            session.next_cursor = next;
+                            trace_tasks_page(format!(
+                                "ok cursor={} items={received} loaded={} next={}",
+                                short_cursor(&cursor),
+                                session.tasks.len(),
+                                session
+                                    .next_cursor
+                                    .as_deref()
+                                    .map(short_cursor)
+                                    .unwrap_or_else(|| "-".to_owned())
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        session.load_more_error = Some(format!("加载更多任务失败：{error}"));
+                        trace_tasks_page(format!(
+                            "error cursor={} error={error}",
+                            short_cursor(&cursor)
+                        ));
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!(%error, "加载更多任务结果到达时窗口已关闭");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 分页失败后重试同一页：只有当前没有进行中的请求时才允许。
+    fn retry_load_more(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.loading_more || session.next_cursor.is_none() {
+            return;
+        }
+        session.load_more_error = None;
+        self.load_more_tasks_inner(true, cx);
     }
 
     fn refresh_extension_list(&mut self, cx: &mut Context<Self>) {
@@ -1896,16 +2591,21 @@ impl WorkbenchApp {
 
 impl Render for WorkbenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_notice(window, cx);
+        if let Some(task_id) = self.pending_open_task.take() {
+            let valid = self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.task_by_id(&task_id).is_some());
+            if valid {
+                self.open_tab(TabId::Task(task_id), window, cx);
+            }
+        }
         let theme = WorkbenchTheme::get(cx);
-        let notice = self
-            .session
-            .as_ref()
-            .and_then(|session| session.notice.clone())
-            .or_else(|| self.notice.clone());
-        let body_height = window.viewport_size().height
-            - px(34.)
-            - STATUSBAR_HEIGHT
-            - if notice.is_some() { px(24.) } else { px(0.) };
+        if static_enabled() {
+            LOG_STARTED.get_or_init(std::time::Instant::now);
+        }
+
         v_flex()
             .id("workbench-root")
             .size_full()
@@ -1949,11 +2649,10 @@ impl Render for WorkbenchApp {
             .child(self.render_titlebar(window, cx))
             .child(
                 div()
-                    .h(body_height)
+                    .flex_1()
                     .w_full()
                     .min_h_0()
                     .min_w_0()
-                    .pt(px(4.))
                     .overflow_hidden()
                     .child(if self.session.is_some() {
                         self.render_workspace(window, cx).into_any_element()
@@ -1961,7 +2660,6 @@ impl Render for WorkbenchApp {
                         self.render_connection_landing(cx).into_any_element()
                     }),
             )
-            .children(notice.map(|(message, failed)| self.render_notice(message, failed, cx)))
             .child(self.render_statusbar(window, cx))
             .children(self.render_overlays(window, cx))
     }
@@ -1986,7 +2684,7 @@ impl WorkbenchApp {
             .trim_start_matches("https://")
             .trim_end_matches('/')
             .to_owned();
-        TitleBar::new().child(
+        TitleBar::new().flex_shrink_0().child(
             h_flex()
                 .h_full()
                 .w_full()
@@ -2011,13 +2709,15 @@ impl WorkbenchApp {
                                 .justify_center()
                                 .child("G"),
                         )
-                        .child(
-                            div()
-                                .text_size(FONT_ROW_TITLE)
-                                .font_semibold()
-                                .text_color(theme.fg_2)
-                                .child(CONSOLE_TITLE),
-                        )
+                        .when(window.viewport_size().width >= px(760.), |row| {
+                            row.child(
+                                div()
+                                    .text_size(FONT_ROW_TITLE)
+                                    .font_semibold()
+                                    .text_color(theme.fg_2)
+                                    .child(CONSOLE_TITLE),
+                            )
+                        })
                         .when(
                             !host.is_empty() && window.viewport_size().width >= px(900.),
                             |row| {
@@ -2035,7 +2735,7 @@ impl WorkbenchApp {
                 )
                 .child(div().flex_1())
                 .child(
-                    div().w(px(420.)).flex_shrink(1.0).child(
+                    div().w(px(420.)).min_w(px(160.)).flex_shrink(1.0).child(
                         Button::new("palette-trigger")
                             .ghost()
                             .w_full()
@@ -2057,53 +2757,128 @@ impl WorkbenchApp {
                 )
                 .child(div().flex_1())
                 .child(
-                    h_flex().flex_shrink_0().gap(px(2.)).child(
-                        Button::new("titlebar-theme")
-                            .ghost()
-                            .small()
-                            .icon(if theme.is_dark() {
-                                IconName::Sun
-                            } else {
-                                IconName::Moon
-                            })
-                            .tooltip("切换主题")
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_theme(cx))),
-                    ),
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(px(2.))
+                        .child(
+                            Button::new("titlebar-store")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Store)
+                                .tooltip("扩展商店")
+                                .accessibility_label("扩展商店")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_tab(TabId::Store, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("titlebar-settings")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Settings)
+                                .tooltip("设置  ⌘,")
+                                .accessibility_label("设置")
+                                .on_click(cx.listener(|view, _, _, cx| view.open_settings(cx))),
+                        ),
                 ),
         )
     }
 
     fn render_connection_landing(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = WorkbenchTheme::get(cx);
+        let selected = self
+            .manager
+            .selected
+            .or(self.active_profile)
+            .and_then(|id| self.profile(id))
+            .cloned();
+        let connecting = self.connecting.is_some();
+        let name = selected
+            .as_ref()
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| "未选择服务器".to_owned());
+        let origin = selected
+            .as_ref()
+            .map(|profile| profile.origin.clone())
+            .unwrap_or_default();
+        let retry_id = selected.as_ref().map(|profile| profile.id);
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
             .gap(px(10.))
+            .px(px(24.))
             .child(
                 div()
                     .text_size(px(18.))
                     .font_semibold()
                     .text_color(theme.fg)
-                    .child(CONSOLE_TITLE),
+                    .child(if self.connection_error.is_some() {
+                        "无法连接到服务器"
+                    } else {
+                        "还没有连接宿主"
+                    }),
             )
             .child(
                 div()
                     .text_size(FONT_META)
                     .text_color(theme.muted)
-                    .child("连接 Guyu 宿主后，从左侧任务与扩展面板开始工作。"),
-            )
-            .child(
-                Button::new("landing-connect")
-                    .primary()
-                    .small()
-                    .label(if self.connecting.is_some() {
-                        "正在连接…"
+                    .child(if connecting {
+                        format!("正在连接 {name}…")
                     } else {
-                        "连接管理…"
-                    })
-                    .disabled(self.connecting.is_some())
-                    .on_click(cx.listener(|view, _, window, cx| view.open_manager(window, cx))),
+                        "还没有连接宿主。重新连接已有服务器，或换一台服务器。".to_owned()
+                    }),
+            )
+            .when(!origin.is_empty(), |content| {
+                content.child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(FONT_BODY)
+                                .font_medium()
+                                .text_color(theme.fg_2)
+                                .child(name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(FONT_SMALL)
+                                .text_color(theme.muted)
+                                .child(origin.clone()),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("landing-retry")
+                            .primary()
+                            .small()
+                            .label(if connecting {
+                                "正在连接…"
+                            } else {
+                                "重试连接"
+                            })
+                            .disabled(connecting || retry_id.is_none())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(id) = retry_id {
+                                    view.connect_profile(id, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("landing-manage")
+                            .outline()
+                            .small()
+                            .label("管理连接…")
+                            .disabled(connecting)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.open_manager(window, cx)),
+                            ),
+                    ),
             )
             .children(self.connection_error.clone().map(|error| {
                 div()
@@ -2114,7 +2889,7 @@ impl WorkbenchApp {
             }))
     }
 
-    fn render_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = WorkbenchTheme::get(cx);
         div()
             .flex()
@@ -2128,7 +2903,7 @@ impl WorkbenchApp {
                             .size(DOCK_DEFAULT_WIDTH)
                             .size_range(DOCK_MIN_WIDTH..DOCK_MAX_WIDTH)
                             .visible(self.left_visible)
-                            .child(self.render_dock(cx)),
+                            .child(self.render_dock(window, cx)),
                     )
                     .child(
                         resizable_panel().child(
@@ -2140,15 +2915,22 @@ impl WorkbenchApp {
                                 .child(self.render_tabbar(cx))
                                 .child(self.render_breadcrumb(cx))
                                 .child(
-                                    v_resizable("workbench-center")
-                                        .child(resizable_panel().child(self.render_document(cx)))
-                                        .child(
-                                            resizable_panel()
-                                                .size(PANEL_DEFAULT_HEIGHT + PANEL_HEAD_HEIGHT)
-                                                .size_range(px(80.)..px(420.))
-                                                .visible(self.bottom_visible)
-                                                .child(self.render_bottom(cx)),
-                                        ),
+                                    // v_resizable 自身按 size_full 布局，必须放进一个
+                                    // flex_1 的容器里，否则它会忽略标签条与面包屑占用的高度，
+                                    // 把底部面板挤到状态栏下面（日志末行因此被挡住）。
+                                    div().flex().flex_col().flex_1().min_h_0().min_w_0().child(
+                                        v_resizable("workbench-center")
+                                            .child(
+                                                resizable_panel().child(self.render_document(cx)),
+                                            )
+                                            .child(
+                                                resizable_panel()
+                                                    .size(PANEL_DEFAULT_HEIGHT + PANEL_HEAD_HEIGHT)
+                                                    .size_range(px(80.)..px(420.))
+                                                    .visible(self.bottom_visible)
+                                                    .child(self.render_bottom(cx)),
+                                            ),
+                                    ),
                                 ),
                         ),
                     ),
@@ -2156,13 +2938,14 @@ impl WorkbenchApp {
             .into_any_element()
     }
 
-    fn render_dock(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = WorkbenchTheme::get(cx);
         let Some(session) = &self.session else {
             return v_flex().size_full().into_any_element();
         };
         let pane = session.dock;
         let task_pane = pane == DockPane::Tasks;
+        let has_selection = !session.selected_tasks.is_empty();
 
         let head = h_flex()
             .h(DOCK_HEAD_HEIGHT)
@@ -2214,40 +2997,19 @@ impl WorkbenchApp {
                 ))
             });
 
-        let list = v_flex()
-            .flex_1()
-            .min_h_0()
-            .id("dock-list")
-            .overflow_y_scrollbar()
-            .px(px(6.))
-            .pb(px(10.))
-            .children(if task_pane {
-                vec![self.render_task_rows(cx)]
-            } else {
-                vec![self.render_extension_rows(cx)]
-            });
-
-        let footer = h_flex()
-            .flex_shrink_0()
-            .gap(px(2.))
-            .px(px(6.))
-            .py(px(5.))
-            .border_t_1()
-            .border_color(theme.border_soft)
-            .child(self.dock_foot_button(
-                "dock-store",
-                IconName::Store,
-                "商店",
-                cx,
-                |view, window, cx| view.open_tab(TabId::Store, window, cx),
-            ))
-            .child(self.dock_foot_button(
-                "dock-settings",
-                IconName::Settings,
-                "设置",
-                cx,
-                |view, window, cx| view.open_tab(TabId::Settings, window, cx),
-            ));
+        let list: AnyElement = if task_pane {
+            self.render_task_list(window, cx)
+        } else {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .id("dock-list")
+                .overflow_y_scrollbar()
+                .px(px(6.))
+                .pb(px(10.))
+                .child(self.render_extension_rows(cx))
+                .into_any_element()
+        };
 
         v_flex()
             .size_full()
@@ -2260,12 +3022,9 @@ impl WorkbenchApp {
             .child(self.render_dock_search(cx))
             .when(task_pane, |dock| {
                 dock.child(self.render_filters(cx))
-                    .when(!session.selected_tasks.is_empty(), |dock| {
-                        dock.child(self.render_batch_bar(cx))
-                    })
+                    .when(has_selection, |dock| dock.child(self.render_batch_bar(cx)))
             })
             .child(list)
-            .child(footer)
             .into_any_element()
     }
 
@@ -2320,36 +3079,6 @@ impl WorkbenchApp {
             .icon(icon)
             .tooltip(tooltip)
             .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
-    }
-
-    fn dock_foot_button(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        label: &'static str,
-        cx: &mut Context<Self>,
-        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let theme = WorkbenchTheme::get(cx);
-        div()
-            .id(id)
-            .flex_1()
-            .h(px(24.))
-            .px(px(6.))
-            .rounded(px(5.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(FONT_META)
-            .text_color(theme.muted)
-            .hover(|button| button.bg(theme.hover).text_color(theme.fg_2))
-            .focusable()
-            .tab_stop(true)
-            .role(gpui_kit::Role::Button)
-            .aria_label(label)
-            .on_click(cx.listener(move |view, _, window, cx| action(view, window, cx)))
-            .child(Icon::new(icon).size(px(13.)))
-            .child(label)
     }
 
     fn render_dock_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2548,48 +3277,213 @@ impl WorkbenchApp {
             .into_any_element()
     }
 
-    fn render_task_rows(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = WorkbenchTheme::get(cx);
-        let Some(session) = &self.session else {
-            return v_flex().into_any_element();
+    /// 重建左侧任务列表缓存：只在任务集合修订号、筛选或搜索变化时做。
+    fn ensure_dock_cache(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
         };
         let needle = session.search.read(cx).value().to_string();
-        let visible: Vec<&TaskRow> = filter_tasks(&session.tasks, session.filter, &needle);
-        if visible.is_empty() {
-            return empty_state(
-                theme,
-                IconName::Inbox,
-                if session.tasks.is_empty() {
-                    "这个连接还没有任务"
-                } else {
-                    "没有符合条件的任务"
-                },
-                if session.tasks.is_empty() {
-                    "在宿主上新建任务，或切换到其他连接。"
-                } else {
-                    "换个关键词，或清除筛选。"
-                },
-            );
+        let key = DockCacheKey {
+            filter: session.filter,
+            search: needle.clone(),
+            revision: session.tasks_revision,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session
+            .dock_cache
+            .as_ref()
+            .is_some_and(|cache| cache.key == key)
+        {
+            return;
         }
+        let indices: Vec<usize> = session
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| session.filter.matches(row))
+            .filter(|(_, row)| {
+                needle.is_empty() || row.title.to_lowercase().contains(&needle.to_lowercase())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let sizes = std::rc::Rc::new(vec![gpui_kit::size(px(1.), TASK_ROW_HEIGHT); indices.len()]);
+        session.dock_cache = Some(DockCache {
+            key,
+            indices,
+            sizes,
+        });
+    }
+
+    /// 左侧任务列表：虚拟列表只构建视口附近的行，底部提供分页入口与已加载计数。
+    fn render_task_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = WorkbenchTheme::get(cx);
+        self.ensure_dock_cache(cx);
+        let Some(session) = self.session.as_ref() else {
+            return v_flex().into_any_element();
+        };
+        let Some(cache) = &session.dock_cache else {
+            return v_flex().into_any_element();
+        };
+
+        let loaded = session.tasks.len();
+        let has_more = session.next_cursor.is_some();
+        let loading_more = session.loading_more;
+        let error = session.load_more_error.clone();
+        let filter_active =
+            session.filter != TaskFilter::All || !session.search.read(cx).value().trim().is_empty();
+        let filtered_len = cache.indices.len();
+
+        // 根据虚拟列表的真实滚动位置判断是否接近末尾：滚轮、触控板、滚动条与键盘
+        // 滚动都会改变 offset，因此同一套判断覆盖所有输入方式。
+        let scroll_metrics = {
+            let handle = &session.dock_scroll;
+            (
+                f32::from(
+                    gpui_kit::base::ScrollbarHandle::viewport_bounds(handle)
+                        .size
+                        .height,
+                ),
+                f32::from(gpui_kit::base::ScrollbarHandle::content_size(handle).height),
+                -f32::from(gpui_kit::base::ScrollbarHandle::offset(handle).y),
+            )
+        };
+        let (viewport_height, content_height, offset) = scroll_metrics;
+        let viewport_rows = (viewport_height / f32::from(TASK_ROW_HEIGHT)).ceil();
+        // 筛选后结果太少时不自动追历史页，只提示范围，避免一次滑到底连续拉取。
+        let auto_paused_by_filter = filter_active && (filtered_len as f32) <= viewport_rows + 6.0;
+        let near_end = content_height > 0.0
+            && offset + viewport_height + f32::from(TASK_ROW_HEIGHT) * 6.0 >= content_height;
+        let prefetch_pending = session.prefetch_pending;
+        let scroll_sizes = cache.sizes.clone();
+        let scroll_handle = session.dock_scroll.clone();
+        let tasks_empty = session.tasks.is_empty();
+        let should_prefetch = has_more
+            && !loading_more
+            && error.is_none()
+            && !auto_paused_by_filter
+            && near_end
+            && !prefetch_pending;
+        let footer = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(theme.border_soft)
+            .text_size(FONT_TINY)
+            .text_color(theme.muted)
+            .child(format!("已加载 {loaded} 条"))
+            .when(filter_active, |row| row.child("· 仅筛已加载"))
+            .when(auto_paused_by_filter && has_more, |row| {
+                row.child("· 清筛选可加载更早")
+            })
+            .child(div().flex_1())
+            .when(loading_more, |row| row.child("正在加载…"))
+            .when(error.is_some(), |row| {
+                row.child(
+                    Button::new("dock-load-more-retry")
+                        .ghost()
+                        .xsmall()
+                        .label("重试")
+                        .on_click(cx.listener(|view, _, _, cx| view.retry_load_more(cx))),
+                )
+            })
+            .when(!has_more, |row| row.child("已到末尾"));
+
+        if should_prefetch {
+            if let Some(session) = self.session.as_mut() {
+                session.prefetch_pending = true;
+            }
+            // 渲染阶段只做判断，请求交给后续回调启动。
+            cx.defer_in(window, |view, _window, cx| view.load_more_tasks(cx));
+        }
+
+        let sizes = scroll_sizes;
+        let scroll = scroll_handle;
+        let entity = cx.entity();
+        let list = v_virtual_list(
+            entity,
+            "dock-task-list",
+            sizes,
+            move |view, range, _window, cx| {
+                let theme = WorkbenchTheme::get(cx);
+                range
+                    .filter_map(|index| view.render_dock_task_row(index, theme, cx))
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&scroll);
+
+        if filtered_len == 0 {
+            return v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(div().flex_1().min_h_0().px(px(6.)).child(empty_state(
+                    theme,
+                    IconName::Inbox,
+                    if tasks_empty {
+                        "这个连接还没有任务"
+                    } else {
+                        "没有符合条件的任务"
+                    },
+                    if tasks_empty {
+                        "在宿主上新建任务，或切换到其他连接。"
+                    } else {
+                        "换个关键词，或清除筛选。"
+                    },
+                )))
+                .child(footer)
+                .into_any_element();
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .id("dock-task-viewport")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(6.))
+                    .child(list),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_dock_task_row(
+        &self,
+        index: usize,
+        theme: WorkbenchTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.session.as_ref()?;
+        let cache = session.dock_cache.as_ref()?;
+        let task_index = *cache.indices.get(index)?;
+        let row = session.tasks.get(task_index)?;
         let active = session
             .tabs
             .active()
             .and_then(TabId::task_id)
             .map(str::to_owned);
-        let mut list = v_flex().w_full();
-        for row in visible {
-            list = list.child(self.render_task_row(row, active.as_deref(), cx));
-        }
-        list.into_any_element()
+        Some(self.render_task_row(row, active.as_deref(), theme, cx))
     }
 
     fn render_task_row(
         &self,
         row: &TaskRow,
         active: Option<&str>,
+        theme: WorkbenchTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = WorkbenchTheme::get(cx);
         let Some(session) = &self.session else {
             return div().into_any_element();
         };
@@ -2603,11 +3497,23 @@ impl WorkbenchApp {
         } else {
             row.progress
         };
-        let meta = format!(
+        let mut meta = format!(
             "{} · {}",
             task_kind_label(row),
             row.step_label.as_deref().unwrap_or("等待步骤")
         );
+        if let Some(metadata) = row
+            .metadata
+            .as_ref()
+            .filter(|metadata| metadata.is_matched())
+        {
+            if let Some(year) = metadata.year {
+                meta.push_str(&format!(" · {year}"));
+            }
+            if !metadata.matched_title.is_empty() && metadata.matched_title != row.title {
+                meta.push_str(&format!(" · {}", metadata.matched_title));
+            }
+        }
         let checkbox = {
             let id = id.clone();
             cx.listener(move |view, checked: &bool, _, cx| {
@@ -2620,16 +3526,128 @@ impl WorkbenchApp {
                 view.open_tab(TabId::Task(id.clone()), window, cx)
             })
         };
-        let context = {
-            let id = id.clone();
-            cx.listener(move |view, event: &gpui_kit::MouseDownEvent, _, cx| {
-                view.context_menu = Some(ContextMenuState {
-                    target: ContextTarget::Task(id.clone()),
-                    position: event.position,
-                });
-                cx.notify();
-            })
+        let menu_weak = cx.entity().downgrade();
+        let menu_targets = context_targets(&session.selected_tasks, &id);
+        let menu_rows = session.tasks.clone();
+        let menu_retry = can_retry(&menu_rows, &menu_targets);
+        let menu_cancel = can_cancel(&menu_rows, &menu_targets);
+        let menu_delete = can_delete(&menu_rows, &menu_targets);
+        let menu_id = id.clone();
+        let menu_open_id = id.clone();
+        let menu_activity_id = id.clone();
+        let menu_copy_id = id.clone();
+        let menu_retry_ids = menu_targets.clone();
+        let menu_cancel_ids = menu_targets.clone();
+        let menu_delete_ids = menu_targets.clone();
+        let menu_single = menu_targets.len() == 1;
+        let task_menu = move |mut menu: PopupMenu,
+                              _window: &mut Window,
+                              _cx: &mut Context<PopupMenu>| {
+            let weak = menu_weak.clone();
+            let open_id = menu_open_id.clone();
+            menu = menu.item(
+                PopupMenuItem::new("打开任务")
+                    .icon(IconName::FileText)
+                    .on_click(move |_, window, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |view, cx| {
+                                view.open_tab(TabId::Task(open_id.clone()), window, cx)
+                            });
+                        }
+                    }),
+            );
+            let weak = menu_weak.clone();
+            let activity_id = menu_activity_id.clone();
+            menu = menu.item(
+                PopupMenuItem::new("在面板中查看活动")
+                    .icon(IconName::Activity)
+                    .on_click(move |_, window, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |view, cx| {
+                                view.show_task_activity(activity_id.clone(), window, cx)
+                            });
+                        }
+                    }),
+            );
+            menu = menu.separator();
+            let weak = menu_weak.clone();
+            let retry_ids = menu_retry_ids.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if menu_single {
+                    "重试任务"
+                } else {
+                    "重试所选任务"
+                })
+                .icon(IconName::RotateCw)
+                .disabled(!menu_retry)
+                .on_click(move |_, _, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |view, cx| {
+                            view.request_batch(BatchKind::Retry, retry_ids.clone(), cx)
+                        });
+                    }
+                }),
+            );
+            let weak = menu_weak.clone();
+            let cancel_ids = menu_cancel_ids.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if menu_single {
+                    "取消任务"
+                } else {
+                    "取消所选任务"
+                })
+                .icon(IconName::CircleX)
+                .disabled(!menu_cancel)
+                .on_click(move |_, _, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |view, cx| view.request_cancel(cancel_ids.clone(), cx));
+                    }
+                }),
+            );
+            menu = menu.separator();
+            let weak = menu_weak.clone();
+            let delete_ids = menu_delete_ids.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if menu_single {
+                    "删除记录"
+                } else {
+                    "删除所选记录"
+                })
+                .icon(IconName::Trash)
+                .danger()
+                .disabled(!menu_delete)
+                .on_click(move |_, _, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |view, cx| {
+                            view.request_batch(BatchKind::Delete, delete_ids.clone(), cx)
+                        });
+                    }
+                }),
+            );
+            if menu_single {
+                menu = menu.separator();
+                let weak = menu_weak.clone();
+                let copy_id = menu_copy_id.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("复制任务 ID")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                copy_id.clone(),
+                            ));
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |view, cx| {
+                                    view.notice = Some(("已复制任务 ID".to_owned(), false));
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+            }
+            let _ = &menu_id;
+            menu
         };
+
         div()
             .id(SharedString::from(format!("task-row-{id}")))
             .relative()
@@ -2637,6 +3655,9 @@ impl WorkbenchApp {
             .items_start()
             .gap(px(7.))
             .w_full()
+            .h(TASK_ROW_HEIGHT)
+            .flex_shrink_0()
+            .overflow_hidden()
             .p(px(7.))
             .mb(px(1.))
             .rounded(px(5.))
@@ -2673,7 +3694,7 @@ impl WorkbenchApp {
                     .role(gpui_kit::Role::Button)
                     .aria_label(format!("打开任务 {}；{}", row.title, status))
                     .on_click(open)
-                    .on_mouse_down(MouseButton::Right, context)
+                    .context_menu(task_menu)
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2688,10 +3709,36 @@ impl WorkbenchApp {
                             })
                             .bg(theme.surface_3)
                             .text_color(theme.muted)
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(media_icon(row)).size(px(17.))),
+                            .when_some(
+                                row.metadata
+                                    .as_ref()
+                                    .and_then(|metadata| metadata.poster_url.clone()),
+                                |el, poster| {
+                                    // 海报加载失败时回退媒体类型图标，不留空白块。
+                                    el.child(
+                                        gpui_kit::img(poster)
+                                            .object_fit(gpui_kit::ObjectFit::Cover)
+                                            .w_full()
+                                            .h_full()
+                                            .with_fallback(|| {
+                                                Icon::new(IconName::Film)
+                                                    .size(px(17.))
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                },
+                            )
+                            .when(
+                                row.metadata
+                                    .as_ref()
+                                    .and_then(|metadata| metadata.poster_url.clone())
+                                    .is_none(),
+                                |el| el.child(Icon::new(media_icon(row)).size(px(17.))),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -2989,22 +4036,113 @@ impl WorkbenchApp {
                     }
                 }
             };
-            let context = {
-                let weak = weak.clone();
-                move |event: &gpui_kit::MouseDownEvent, window: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    if let Some(entity) = weak.upgrade() {
-                        entity.update(cx, |view, cx| {
-                            view.context_menu = Some(ContextMenuState {
-                                target: ContextTarget::Tab(index),
-                                position: event.position,
-                            });
-                            view.focus_tab(index, window, cx);
-                            cx.notify();
-                        });
-                    }
+            let menu_weak = cx.entity().downgrade();
+            let menu_title = title.clone();
+            let menu_task_id = tab.task_id().map(str::to_owned);
+            let menu_index = index;
+            let menu_active = active;
+            let tab_menu = move |mut menu: PopupMenu,
+                                 _window: &mut Window,
+                                 _cx: &mut Context<PopupMenu>| {
+                let weak = menu_weak.clone();
+                let close_menu = PopupMenuItem::new("关闭").icon(IconName::X);
+                menu = if menu_active {
+                    // 只有活动标签的「关闭」与 ⌘W 的绑定目标一致，才显示快捷键。
+                    menu.item(close_menu.action(Box::new(CloseDocument)))
+                } else {
+                    menu.item(close_menu.on_click(move |_, window, cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |view, cx| view.close_tab(menu_index, window, cx));
+                        }
+                    }))
+                };
+                let weak = menu_weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("关闭其他")
+                        .icon(IconName::Columns2)
+                        .disabled(false)
+                        .on_click(move |_, window, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |view, cx| {
+                                    view.close_other_tabs(menu_index, window, cx)
+                                });
+                            }
+                        }),
+                );
+                let weak = menu_weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("关闭右侧标签")
+                        .icon(IconName::ArrowRightToLine)
+                        .on_click(move |_, window, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |view, cx| {
+                                    view.close_tabs_to_right(menu_index, window, cx)
+                                });
+                            }
+                        }),
+                );
+                let weak = menu_weak.clone();
+                menu = menu
+                    .item(PopupMenuItem::new("关闭全部").icon(IconName::X).on_click(
+                        move |_, window, cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |view, cx| view.close_all_tabs(window, cx));
+                            }
+                        },
+                    ))
+                    .separator();
+                let weak = menu_weak.clone();
+                let copy_title = menu_title.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("复制标题")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                copy_title.clone(),
+                            ));
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |view, cx| {
+                                    view.notice = Some(("已复制标签标题".to_owned(), false));
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+                if let Some(task_id) = menu_task_id.clone() {
+                    let weak = menu_weak.clone();
+                    let copy_id = task_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("复制任务 ID")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    copy_id.clone(),
+                                ));
+                                if let Some(entity) = weak.upgrade() {
+                                    entity.update(cx, |view, cx| {
+                                        view.notice = Some(("已复制任务 ID".to_owned(), false));
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+                    let weak = menu_weak.clone();
+                    let activity_id = task_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("在面板中查看活动")
+                            .icon(IconName::Activity)
+                            .on_click(move |_, window, cx| {
+                                if let Some(entity) = weak.upgrade() {
+                                    entity.update(cx, |view, cx| {
+                                        view.show_task_activity(activity_id.clone(), window, cx)
+                                    });
+                                }
+                            }),
+                    );
                 }
+                menu
             };
+
             let mut element = h_flex()
                 .id(SharedString::from(format!("workbench-tab-{index}")))
                 .flex_shrink_0()
@@ -3038,7 +4176,7 @@ impl WorkbenchApp {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.activate_tab_index(index, window, cx);
                 }))
-                .on_mouse_down(MouseButton::Right, context)
+                .context_menu(tab_menu)
                 .child(div().min_w_0().truncate().child(truncate_text(&title, 22)))
                 .child(
                     div()
@@ -3173,9 +4311,6 @@ impl WorkbenchApp {
                             .child(id.clone()),
                     );
             }
-            TabId::Settings => {
-                crumb = crumb.child("设置");
-            }
         }
         crumb.into_any_element()
     }
@@ -3215,10 +4350,6 @@ impl WorkbenchApp {
             },
             TabId::Extension(_) => session.extensions.clone().into_any_element(),
             TabId::Store | TabId::StoreDetail(_) => session.store.clone().into_any_element(),
-            TabId::Settings => match &session.settings {
-                Some(settings) => settings.clone().into_any_element(),
-                None => empty_state(theme, IconName::Settings, "设置尚未加载", ""),
-            },
         };
         div()
             .id("doc-scroll")
@@ -3275,6 +4406,20 @@ impl WorkbenchApp {
                             .bg(theme.border_strong),
                     )
             })
+            .when(!session.bottom.paused && !session.bottom.follow, |tools| {
+                tools.child(
+                    Button::new("bottom-follow-latest")
+                        .ghost()
+                        .xsmall()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .text_size(FONT_TINY)
+                        .text_color(theme.primary)
+                        .icon(IconName::ArrowDownToLine)
+                        .label(format!("回到最新 · {} 条", session.bottom.new_since_leave))
+                        .on_click(cx.listener(|view, _, _, cx| view.resume_follow(cx))),
+                )
+            })
             .child(
                 Button::new("bottom-pause")
                     .ghost()
@@ -3295,19 +4440,7 @@ impl WorkbenchApp {
                     .when(session.bottom.paused, |button| {
                         button.bg(theme.parked_soft).text_color(theme.parked)
                     })
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(session) = view.session.as_mut() {
-                            if session.bottom.paused {
-                                session.bottom.paused = false;
-                                session.bottom.pending = 0;
-                            } else {
-                                session.bottom.paused = true;
-                                session.bottom.paused_len = session.task_events.len();
-                                session.bottom.pending = 0;
-                            }
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_bottom_pause(cx))),
             )
             .child(
                 Button::new("bottom-clear")
@@ -3326,23 +4459,9 @@ impl WorkbenchApp {
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_bottom(cx))),
             );
 
-        let body: AnyElement = match session.bottom.tab() {
-            BottomTab::HostEvents => self.render_host_events(cx),
-            BottomTab::Log => self.render_log_view(None, cx),
-            BottomTab::CurrentTask => match session.active_task_id().map(str::to_owned) {
-                Some(id) => self.render_log_view(Some(id), cx),
-                None => div()
-                    .p(px(20.))
-                    .w_full()
-                    .text_center()
-                    .text_size(FONT_META)
-                    .text_color(theme.muted)
-                    .child("当前标签不是任务。选中任务标签后这里会跟随它的活动。")
-                    .into_any_element(),
-            },
-        };
+        let body: AnyElement = self.render_log_panel(cx);
 
-        v_flex()
+        let element = v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -3352,14 +4471,55 @@ impl WorkbenchApp {
             .child(head)
             .child(
                 div()
-                    .id("bottom-scroll")
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .py(px(4.))
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(body),
             )
-            .into_any_element()
+            .into_any_element();
+
+        if static_enabled() {
+            let frames = LOG_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            if frames.is_multiple_of(30) {
+                let rows = LOG_ROWS_BUILT.swap(0, Ordering::Relaxed);
+                let list_renders = LOG_LIST_RENDERS.swap(0, Ordering::Relaxed);
+                let (buffer, visible, follow, paused) = self
+                    .session
+                    .as_ref()
+                    .map(|session| {
+                        let buffer = match session.bottom.tab() {
+                            BottomTab::HostEvents => session.host_events.len(),
+                            BottomTab::Log | BottomTab::CurrentTask => session.task_events.len(),
+                        };
+                        let visible = session
+                            .bottom
+                            .cache
+                            .as_ref()
+                            .map_or(0, |cache| cache.lines.len());
+                        (
+                            buffer,
+                            visible,
+                            session.bottom.follow,
+                            session.bottom.paused,
+                        )
+                    })
+                    .unwrap_or((0, 0, true, false));
+                let elapsed = LOG_STARTED
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs_f64();
+                eprintln!(
+                    "[log-metrics] frame={frames} elapsed={elapsed:.2} fps={:.1} rows={rows} list_renders={list_renders} avg_rows_per_frame={:.1} avg_rows_per_list_render={:.1} buffer={buffer} visible={visible} follow={follow} paused={paused}",
+                    frames as f64 / elapsed.max(0.001),
+                    rows as f64 / 120.0,
+                    rows as f64 / list_renders.max(1) as f64
+                );
+            }
+        }
+        element
     }
 
     fn bottom_tab_button(
@@ -3430,103 +4590,336 @@ impl WorkbenchApp {
             }))
     }
 
-    fn render_log_view(&self, task_id: Option<String>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = WorkbenchTheme::get(cx);
-        let Some(session) = &self.session else {
-            return v_flex().into_any_element();
+    /// 当前视图的任务过滤：`Log` 不过滤任务，`CurrentTask` 只看活动任务标签。
+    fn log_task_filter(&self) -> Option<Option<String>> {
+        let session = self.session.as_ref()?;
+        match session.bottom.tab() {
+            BottomTab::Log => Some(None),
+            BottomTab::CurrentTask => session.active_task_id().map(|id| Some(id.to_owned())),
+            BottomTab::HostEvents => Some(None),
+        }
+    }
+
+    /// 按需重建过滤后的行与尺寸表：只在数据修订号、过滤条件或视图变化时重建。
+    fn ensure_log_cache(&mut self, _cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
         };
+        let tab = session.bottom.tab();
         let level = session.bottom.level();
-        if let Some(id) = &task_id {
-            let title = session
-                .task_by_id(id)
-                .map(|row| row.title.clone())
-                .unwrap_or_else(|| id.clone());
-            let entries: Vec<&TaskLogEntry> = session
-                .task_events
-                .iter()
-                .filter(|entry| entry.task_id.as_deref() == Some(id.as_str()))
-                .collect();
-            let count = entries.len();
-            let visible: Vec<&TaskLogEntry> = entries
-                .into_iter()
-                .filter(|entry| level.matches(entry.level))
-                .collect();
-            let scope = h_flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(12.))
-                .pt(px(2.))
-                .pb(px(5.))
-                .mb(px(3.))
-                .border_b_1()
-                .border_color(theme.border_soft)
-                .text_size(px(11.))
-                .text_color(theme.fg_2)
-                .child(
-                    Icon::new(IconName::FileText)
-                        .size(px(12.))
-                        .text_color(theme.primary),
-                )
-                .child(div().min_w_0().truncate().child(SharedString::from(title)))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(theme.muted)
-                        .child(format!("{count} 条 · 只显示这个任务")),
+        let task = self.log_task_filter().flatten();
+        let revision = match tab {
+            BottomTab::HostEvents => session.host_events.revision(),
+            BottomTab::Log | BottomTab::CurrentTask => session.task_events.revision(),
+        };
+        let key = LogCacheKey {
+            tab,
+            level,
+            task: task.clone(),
+            revision,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let cached_matches_view = session
+            .bottom
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.key.tab == tab && cache.key.task == task);
+        if session.bottom.paused && cached_matches_view {
+            // 暂停期间冻结可见列表，新事件只进缓冲与计数。
+            return;
+        }
+        if session
+            .bottom
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.key == key)
+        {
+            return;
+        }
+
+        let anchor = if session.bottom.follow {
+            None
+        } else {
+            session.bottom.cache.as_ref().and_then(|cache| {
+                // GPUI 向下滚动时 offset.y 为负，取绝对值换算成第一条可见行。
+                let offset = session.bottom.scroll().base_handle().offset().y;
+                let row = (-f32::from(offset) / f32::from(LOG_ROW_HEIGHT)).floor();
+                let index = row.max(0.) as usize;
+                cache.lines.get(index).map(LogLine::id)
+            })
+        };
+
+        let mut lines: Vec<LogLine> = Vec::new();
+        match tab {
+            BottomTab::HostEvents => {
+                lines.extend(
+                    session
+                        .host_events
+                        .iter()
+                        .map(|entry| LogLine::Host(entry.clone())),
                 );
-            if visible.is_empty() {
-                return v_flex()
-                    .w_full()
-                    .child(scope)
-                    .child(log_empty(theme, "这个任务还没有活动记录。"))
-                    .into_any_element();
             }
-            return v_flex()
+            BottomTab::Log | BottomTab::CurrentTask => {
+                for entry in session.task_events.iter() {
+                    if !level.matches(entry.level) {
+                        continue;
+                    }
+                    if let Some(task) = &task
+                        && entry.task_id.as_deref() != Some(task.as_str())
+                    {
+                        continue;
+                    }
+                    lines.push(LogLine::Task(entry.clone()));
+                }
+            }
+        }
+
+        let mut scroll_command = if session.bottom.follow {
+            Some(ScrollCommand::Bottom)
+        } else {
+            None
+        };
+        if let Some(anchor) = anchor {
+            let ids: Vec<u64> = lines.iter().map(LogLine::id).collect();
+            match resolve_anchor(&ids, Some(anchor)) {
+                AnchorOutcome::Found(index) => scroll_command = Some(ScrollCommand::Item(index)),
+                AnchorOutcome::Evicted => {
+                    scroll_command = Some(ScrollCommand::Item(0));
+                    session.notice = Some((
+                        "更早的日志已被淘汰，已回到仍保留的最旧位置".to_owned(),
+                        true,
+                    ));
+                }
+                AnchorOutcome::Missing => {}
+            }
+        }
+
+        let count = lines.len();
+        session.bottom.cache = Some(LogCache {
+            key,
+            lines,
+            sizes: std::rc::Rc::new(vec![gpui_kit::size(px(1.), LOG_ROW_HEIGHT); count]),
+        });
+        session.bottom.scroll_command = scroll_command;
+    }
+
+    /// 让底部面板重新对齐到最新位置。
+    fn resume_follow(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_mut() {
+            session.bottom.follow = true;
+            session.bottom.new_since_leave = 0;
+            session.bottom.pending = 0;
+            session.bottom.cache = None;
+        }
+        cx.notify();
+    }
+
+    /// 手动暂停／恢复跟随；暂停后新日志只进缓冲，不计入可见列表。
+    fn toggle_bottom_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.bottom.paused {
+            session.bottom.paused = false;
+            session.bottom.pending = 0;
+            session.bottom.follow = true;
+            session.bottom.cache = None;
+        } else {
+            session.bottom.paused = true;
+            session.bottom.pending = 0;
+            session.bottom.follow = false;
+        }
+        cx.notify();
+    }
+
+    /// 底部面板内容区：三种视图共用一条纵向虚拟列表。
+    fn render_log_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = WorkbenchTheme::get(cx);
+        if self.session.is_none() {
+            return v_flex().into_any_element();
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.bottom.tab() == BottomTab::CurrentTask)
+            && self.log_task_filter().is_none()
+        {
+            return div()
+                .p(px(20.))
                 .w_full()
-                .child(scope)
-                .children(visible.into_iter().map(|entry| self.log_line(entry, cx)))
+                .text_center()
+                .text_size(FONT_META)
+                .text_color(theme.muted)
+                .child("当前标签不是任务。选中任务标签后这里会跟随它的活动。")
                 .into_any_element();
         }
 
-        let entries: Vec<&TaskLogEntry> = session
-            .task_events
-            .iter()
-            .filter(|entry| level.matches(entry.level))
-            .collect();
-        if entries.is_empty() {
-            return log_empty(
-                theme,
-                if level == LevelFilter::All {
-                    "还没有宿主任务事件。"
-                } else {
-                    "没有匹配当前级别的日志。"
-                },
-            );
+        self.ensure_log_cache(cx);
+
+        let Some(session) = self.session.as_mut() else {
+            return v_flex().into_any_element();
+        };
+        let Some(cache) = &session.bottom.cache else {
+            return v_flex().into_any_element();
+        };
+        if cache.lines.is_empty() {
+            let tab = session.bottom.tab();
+            let message = match tab {
+                BottomTab::HostEvents => "还没有目录快照、连接或重载事件。",
+                BottomTab::CurrentTask => "本次连接尚未收到此任务的活动。",
+                BottomTab::Log => {
+                    if session.bottom.level() == LevelFilter::All {
+                        "还没有宿主任务事件。"
+                    } else {
+                        "没有匹配当前级别的日志。"
+                    }
+                }
+            };
+            return log_empty(theme, message);
         }
-        v_flex()
+        let sizes = cache.sizes.clone();
+        let scroll = session.bottom.scroll().clone();
+        let entity = cx.entity();
+
+        let list = v_virtual_list(
+            entity,
+            SharedString::from(format!("bottom-log-{:?}", session.bottom.tab())),
+            sizes,
+            move |view, range, _window, cx| {
+                let theme = WorkbenchTheme::get(cx);
+                if static_enabled() {
+                    LOG_ROWS_BUILT.fetch_add(range.len() as u64, Ordering::Relaxed);
+                    LOG_LIST_RENDERS.fetch_add(1, Ordering::Relaxed);
+                }
+                range
+                    .filter_map(|index| view.render_log_row(index, theme, cx))
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&scroll);
+
+        if let Some(command) = session.bottom.scroll_command.take() {
+            match command {
+                ScrollCommand::Bottom => scroll.scroll_to_bottom(),
+                ScrollCommand::Item(index) => scroll.scroll_to_item(index, ScrollStrategy::Top),
+            }
+        } else if session.bottom.follow && !session.bottom.paused && !cache.lines.is_empty() {
+            // 跟随状态下窗口或面板尺寸变化时视口会变高，缓存不必重建，
+            // 但滚动位置要重新贴住末尾，否则新日志会停在视口下方看不见。
+            let handle = session.bottom.scroll().clone();
+            let viewport = f32::from(
+                gpui_kit::base::ScrollbarHandle::viewport_bounds(&handle)
+                    .size
+                    .height,
+            );
+            let content = f32::from(gpui_kit::base::ScrollbarHandle::content_size(&handle).height);
+            let offset = -f32::from(gpui_kit::base::ScrollbarHandle::offset(&handle).y);
+            if content > viewport && offset + viewport + f32::from(LOG_ROW_HEIGHT) < content {
+                scroll.scroll_to_bottom();
+            }
+        }
+
+        div()
+            .id("bottom-log-viewport")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .children(entries.into_iter().map(|entry| self.log_line(entry, cx)))
+            .py(px(4.))
+            .on_scroll(cx.listener(|view, event: &gpui_kit::ScrollEvent, _, cx| {
+                // 滚轮向上翻看旧记录：停止自动跟随，记下当前锚点。
+                let delta = match event.delta {
+                    gpui_kit::ScrollDelta::Pixels(point) => f32::from(point.y),
+                    gpui_kit::ScrollDelta::Lines(point) => point.y,
+                };
+                if delta > 0.0
+                    && let Some(session) = view.session.as_mut()
+                    && !session.bottom.paused
+                    && session.bottom.follow
+                {
+                    session.bottom.follow = false;
+                    session.bottom.new_since_leave = 0;
+                    cx.notify();
+                }
+            }))
+            .child(list)
             .into_any_element()
     }
 
-    fn log_line(&self, entry: &TaskLogEntry, cx: &mut Context<Self>) -> AnyElement {
-        let theme = WorkbenchTheme::get(cx);
-        let task_id = entry.task_id.clone();
-        let (level_text, level_color) = match entry.level {
-            EventLevel::Debug => ("调试", theme.muted_2),
-            EventLevel::Info => ("信息", theme.running),
-            EventLevel::Warn => ("警告", theme.parked),
-            EventLevel::Error => ("错误", theme.failed),
+    /// 渲染单行日志；只有可见区附近的行会被调用。
+    fn render_log_row(
+        &self,
+        index: usize,
+        theme: WorkbenchTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.session.as_ref()?;
+        let line = session.bottom.cache.as_ref()?.lines.get(index)?.clone();
+        let line_id = line.id();
+        let row = match &line {
+            LogLine::Task(entry) => {
+                let (level_text, level_color) = match entry.level {
+                    EventLevel::Debug => ("调试", theme.muted_2),
+                    EventLevel::Info => ("信息", theme.running),
+                    EventLevel::Warn => ("警告", theme.parked),
+                    EventLevel::Error => ("错误", theme.failed),
+                };
+                self.log_row_base(
+                    theme,
+                    line_id,
+                    entry.at,
+                    (level_text, level_color),
+                    entry.text.clone(),
+                    entry.task_id.clone(),
+                    cx,
+                )
+            }
+            LogLine::Host(entry) => self.log_row_base(
+                theme,
+                line_id,
+                entry.at,
+                (entry.kind, theme.primary),
+                entry.text.clone(),
+                None,
+                cx,
+            ),
         };
+        Some(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_row_base(
+        &self,
+        theme: WorkbenchTheme,
+        line_id: u64,
+        at: i64,
+        level: (&'static str, Hsla),
+        text: String,
+        task_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (level, level_color) = level;
+        let weak = cx.entity().downgrade();
+        let full_text = format!("{} {level} {text}", format_host_clock(at));
+        let menu_text = text.clone();
+        let menu_weak = weak.clone();
         let row = h_flex()
+            .id(SharedString::from(format!("log-row-{line_id}")))
             .w_full()
-            .items_baseline()
+            .h(LOG_ROW_HEIGHT)
+            .flex_shrink_0()
+            .items_center()
             .gap(px(8.))
             .px(px(12.))
-            .py(px(3.))
             .text_size(px(11.5))
             .hover(|el| el.bg(theme.hover))
+            .focusable()
+            .tab_stop(true)
+            .role(gpui_kit::Role::Button)
+            .aria_label(full_text)
             .child(
                 div()
                     .flex_shrink_0()
@@ -3534,7 +4927,7 @@ impl WorkbenchApp {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(FONT_SMALL)
                     .text_color(theme.muted_2)
-                    .child(format_host_clock(entry.at)),
+                    .child(format_host_clock(at)),
             )
             .child(
                 div()
@@ -3542,45 +4935,46 @@ impl WorkbenchApp {
                     .w(LOG_LEVEL_WIDTH)
                     .text_size(FONT_TINY)
                     .text_color(level_color)
-                    .child(level_text),
+                    .child(level),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .truncate()
                     .text_color(theme.fg_2)
-                    .child(entry.text.clone()),
+                    .child(text),
             );
-        match task_id {
-            Some(id) => {
-                let weak = cx.entity().downgrade();
-                row.id(SharedString::from(format!("log-{}-{}", entry.at, id)))
-                    .focusable()
-                    .tab_stop(true)
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(format!(
-                        "{} {} {}",
-                        format_host_clock(entry.at),
-                        level_text,
-                        entry.text
-                    ))
-                    .on_click(move |_, window, cx| {
-                        if let Some(entity) = weak.upgrade() {
+        let row = match task_id {
+            Some(id) => row.on_click(move |_, window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |view, cx| {
+                        view.open_tab(TabId::Task(id.clone()), window, cx);
+                    });
+                }
+            }),
+            None => row,
+        };
+        row.context_menu(move |menu, _, _| {
+            let menu_text = menu_text.clone();
+            let menu_weak = menu_weak.clone();
+            menu.item(
+                gpui_kit::component::menu::PopupMenuItem::new("复制日志内容").on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                            menu_text.clone(),
+                        ));
+                        if let Some(entity) = menu_weak.upgrade() {
                             entity.update(cx, |view, cx| {
-                                view.open_tab(TabId::Task(id.clone()), window, cx);
+                                view.notice = Some(("已复制日志内容".to_owned(), false));
+                                cx.notify();
                             });
                         }
-                    })
-                    .into_any_element()
-            }
-            None => row
-                .id(SharedString::from(format!(
-                    "log-{}-{}",
-                    entry.at,
-                    entry.text.len()
-                )))
-                .into_any_element(),
-        }
+                    },
+                ),
+            )
+        })
+        .into_any_element()
     }
 
     fn clear_bottom_view(&mut self, cx: &mut Context<Self>) {
@@ -3598,121 +4992,54 @@ impl WorkbenchApp {
                 session
                     .task_events
                     .retain(|entry| entry.task_id.as_deref() != Some(active.as_str()));
-                session.bottom.paused_len = session.task_events.len();
                 session.bottom.pending = 0;
             }
             BottomTab::Log => {
                 session.task_events.clear();
-                session.bottom.paused_len = 0;
                 session.bottom.pending = 0;
             }
         }
+        session.bottom.cache = None;
+        session.bottom.new_since_leave = 0;
+        session.bottom.pending = 0;
         session.notice = Some(("已清空当前视图（宿主记录不受影响）".to_owned(), false));
         cx.notify();
     }
 
-    fn render_host_events(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = WorkbenchTheme::get(cx);
-        let Some(session) = &self.session else {
-            return v_flex().into_any_element();
+    /// 把当前待显示的结果推成应用内 toast。
+    ///
+    /// 通知层由窗口 Root 提供，不再手工堆一条通知栏，日志区和状态栏的布局因此
+    /// 与提示是否出现完全无关。相同文案的通知用同一个 id，重复触发只会替换，
+    /// 不会刷屏。
+    fn flush_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = self
+            .session
+            .as_mut()
+            .and_then(|session| session.notice.take())
+            .or_else(|| self.notice.take());
+        let Some((message, failed)) = notice else {
+            return;
         };
-        if session.host_events.is_empty() {
-            return log_empty(theme, "还没有目录快照、连接或重载事件。");
-        }
-        v_flex()
-            .w_full()
-            .children(session.host_events.iter().rev().map(|event| {
-                h_flex()
-                    .w_full()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(3.))
-                    .text_size(px(11.5))
-                    .hover(|el| el.bg(theme.hover))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(LOG_TIME_WIDTH)
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(FONT_SMALL)
-                            .text_color(theme.muted_2)
-                            .child(format_host_clock(event.at)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(LOG_LEVEL_WIDTH)
-                            .text_size(FONT_TINY)
-                            .text_color(theme.primary)
-                            .child(event.kind),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(theme.fg_2)
-                            .child(event.text.clone()),
-                    )
-            }))
-            .into_any_element()
-    }
-
-    fn render_notice(
-        &self,
-        message: String,
-        failed: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = WorkbenchTheme::get(cx);
-        h_flex()
-            .flex_shrink_0()
-            .h(px(24.))
-            .gap(px(8.))
-            .px(px(10.))
-            .border_t_1()
-            .border_color(theme.border_soft)
-            .bg(if failed {
-                theme.failed_soft
-            } else {
-                theme.done_soft
-            })
-            .text_size(FONT_META)
-            .text_color(if failed { theme.failed } else { theme.fg_2 })
-            .child(div().flex_1().min_w_0().truncate().child(message))
-            .child(
-                Button::new("notice-dismiss")
-                    .ghost()
-                    .xsmall()
-                    .size(px(16.))
-                    .icon(IconName::X)
-                    .tooltip("关闭提示")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(session) = view.session.as_mut() {
-                            session.notice = None;
-                        }
-                        view.notice = None;
-                        cx.notify();
-                    })),
-            )
+        push_toast(window, &message, failed, cx);
     }
 
     fn render_statusbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = WorkbenchTheme::get(cx);
         let (running, parked, failed) = self.task_counts();
         let compact = window.viewport_size().width < px(1000.);
-        let connection = match (&self.session, self.connecting) {
-            (Some(session), _) => {
-                let host = session
-                    .profile
-                    .origin
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://")
-                    .trim_end_matches('/');
-                format!("{} · {}", session.profile.name, host)
+        // 状态栏只放服务器图标按钮：名称与状态进提示与可访问名称。
+        let connection_label = match (&self.session, self.connecting) {
+            (Some(session), _) => format!("当前服务器：{}", session.profile.name),
+            (None, Some(_)) => "正在连接服务器…".to_owned(),
+            (None, None) => {
+                let known = self
+                    .manager
+                    .selected
+                    .or(self.active_profile)
+                    .and_then(|id| self.profile(id))
+                    .map(|profile| format!("当前服务器：{}（未连接）", profile.name));
+                known.unwrap_or_else(|| "未连接服务器".to_owned())
             }
-            (None, Some(_)) => "正在连接…".to_owned(),
-            (None, None) => "未连接".to_owned(),
         };
         let feed = self.session.as_ref().map(|session| session.task_feed);
         let (feed_text, feed_color) = match feed {
@@ -3735,15 +5062,16 @@ impl WorkbenchApp {
             .bg(theme.chrome)
             .text_size(px(11.))
             .text_color(theme.muted)
-            .left(status_button(
-                "status-connection",
-                Some(IconName::Server),
-                connection,
-                "连接管理",
-                theme,
-                cx,
-                |view, window, cx| view.open_manager(window, cx),
-            ))
+            .left(
+                Button::new("status-connection")
+                    .ghost()
+                    .xsmall()
+                    .size(px(22.))
+                    .icon(IconName::Server)
+                    .tooltip(SharedString::from(connection_label.clone()))
+                    .accessibility_label(format!("连接管理，{connection_label}"))
+                    .on_click(cx.listener(|view, _, window, cx| view.open_manager(window, cx))),
+            )
             .left(
                 div()
                     .flex_shrink_0()
@@ -4079,9 +5407,21 @@ fn task_kind_label(row: &TaskRow) -> String {
 }
 
 impl WorkbenchApp {
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        let mode = crate::workbench::theme::toggled_mode(cx);
-        gpui_kit::component::Theme::change(mode, None, cx);
+    /// 当前连接的快照，供设置窗口展示目标服务器并读取宿主设置。
+    pub(crate) fn host_snapshot(&self) -> Option<HostSnapshot> {
+        let session = self.session.as_ref()?;
+        Some(settings_window::host_snapshot(
+            session.generation,
+            session.profile.name.clone(),
+            session.profile.origin.clone(),
+            session.client.clone(),
+        ))
+    }
+
+    /// 打开独立设置窗口；已经打开时只激活，不新建。
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.palette.open = false;
+        settings_window::open(cx.entity().downgrade(), self.host_snapshot(), cx);
         cx.notify();
     }
 
@@ -4116,8 +5456,9 @@ impl WorkbenchApp {
         cx.notify();
     }
 
-    fn show_activity_for(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.activate_tab_index(index, window, cx);
+    /// 打开任务标签并把底部面板切到它自己的活动。
+    fn show_task_activity(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(TabId::Task(task_id), window, cx);
         if let Some(session) = self.session.as_mut() {
             session.bottom.tab = Some(BottomTab::CurrentTask);
         }
@@ -4126,26 +5467,76 @@ impl WorkbenchApp {
     }
 }
 
+/// 推送一条应用内 toast：右上角、自动消失、相同文案替换而非堆叠。
+pub(crate) fn push_toast(window: &mut Window, message: &str, failed: bool, cx: &mut App) {
+    use gpui_kit::component::{WindowExt as _, notification::Notification};
+    let note = if failed {
+        Notification::error(message.to_owned())
+    } else {
+        Notification::success(message.to_owned())
+    }
+    .id1::<ToastNotice>(message.to_owned())
+    .autohide(true)
+    .placement(gpui_kit::Anchor::TopRight);
+    window.push_notification(note, cx);
+}
+
+/// toast 的 id 类型，用于按文案合并同一条提示。
+struct ToastNotice;
+
+/// 系统通知的 id 类型，按会话代次 + 任务 ID 去重。
+struct TaskStatusNotice;
+
 /// 启动桌面工作台窗口。
 pub fn run_desktop() {
-    let options = TitleBar::window_options();
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            bind_workbench_keys(cx);
+    let mut options = TitleBar::window_options();
+    options.window_min_size = Some(MAIN_WINDOW_MIN_SIZE);
+    let http_client = crate::http_client::ReqwestHttpClient::shared();
+    let mut application =
+        gpui_kit::application().with_assets(crate::workbench::assets::DesktopAssets);
+    match http_client {
+        Ok(client) => application = application.with_http_client(client),
+        Err(error) => tracing::warn!(%error, "控制台图片加载不可用"),
+    }
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        gpui_kit::component::set_locale("zh-CN");
+        preferences::init(cx);
+        bind_workbench_keys(cx);
+        let launch = crate::workbench::connection::profiles_from_environment();
+        if launch.profiles.is_empty() {
+            crate::workbench::connection_setup::open(cx);
+        } else {
+            cx.set_global(launch);
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| WorkbenchApp::new(window, cx))
             })
             .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+        }
+        cx.activate(true);
+    });
+}
+
+/// 用给定启动上下文打开工作台窗口，返回窗口真正打开的结果。
+pub(crate) fn open_workspace_with(
+    cx: &mut App,
+    context: crate::workbench::connection::LaunchContext,
+) -> Task<gpui_kit::Result<(gpui_kit::AnyWindowHandle, Entity<WorkbenchApp>)>> {
+    cx.set_global(context);
+    let mut options = TitleBar::window_options();
+    options.window_min_size = Some(MAIN_WINDOW_MIN_SIZE);
+    // 由首次连接窗口打开时没有可继承的主窗口尺寸，给一个明确的工作台初始尺寸。
+    options.window_bounds = Some(gpui_kit::WindowBounds::Windowed(
+        gpui_kit::Bounds::centered(None, gpui_kit::size(px(1200.), px(820.)), cx),
+    ));
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| WorkbenchApp::new(window, cx))
+    })
 }
 
 fn bind_workbench_keys(cx: &mut App) {
     #[allow(unused_mut)]
     let mut bindings = vec![
-        KeyBinding::new("escape", DismissOverlay, None),
         KeyBinding::new("cmd-k", TogglePalette, None),
         KeyBinding::new("cmd-b", ToggleLeftPanel, None),
         KeyBinding::new("cmd-j", ToggleBottomPanel, None),
@@ -4154,11 +5545,13 @@ fn bind_workbench_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", RefreshDocument, None),
         KeyBinding::new("cmd-w", CloseDocument, None),
         KeyBinding::new("cmd-n", NewTaskShortcut, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        // 中文等输入法会把逗号映射成全角字符，两个写法都注册同一命令。
+        KeyBinding::new("cmd-，", OpenSettings, None),
     ];
     #[cfg(not(target_os = "macos"))]
     {
         bindings = vec![
-            KeyBinding::new("escape", DismissOverlay, None),
             KeyBinding::new("ctrl-k", TogglePalette, None),
             KeyBinding::new("ctrl-b", ToggleLeftPanel, None),
             KeyBinding::new("ctrl-j", ToggleBottomPanel, None),
@@ -4167,6 +5560,7 @@ fn bind_workbench_keys(cx: &mut App) {
             KeyBinding::new("ctrl-r", RefreshDocument, None),
             KeyBinding::new("ctrl-w", CloseDocument, None),
             KeyBinding::new("ctrl-n", NewTaskShortcut, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
         ];
     }
     cx.bind_keys(bindings);
@@ -4180,6 +5574,10 @@ impl WorkbenchApp {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.platform && matches!(key, "," | "，") {
+            self.open_settings(cx);
+            return;
+        }
         if key == "escape" {
             self.dismiss_overlay(window, cx);
             return;
@@ -4213,8 +5611,6 @@ impl WorkbenchApp {
         if self.palette.open {
             self.palette.open = false;
             self.focus_handle.focus(window, cx);
-        } else if self.context_menu.is_some() {
-            self.context_menu = None;
         } else if self.confirm.is_some() {
             self.confirm = None;
         } else if self.new_task.open {
@@ -4233,11 +5629,8 @@ impl WorkbenchApp {
         }
     }
 
-    fn render_overlays(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut overlays = Vec::new();
-        if self.context_menu.is_some() {
-            overlays.push(self.render_context_menu(cx));
-        }
         if self.manager.open {
             overlays.push(self.render_manager(window, cx));
         }
@@ -4317,42 +5710,107 @@ impl WorkbenchApp {
             .into_any_element()
     }
 
-    fn render_manager(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_manager(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = WorkbenchTheme::get(cx);
-        let manager = &self.manager;
-        let busy = manager.testing.is_some() || self.connecting.is_some();
+        let busy = self.manager.busy || self.connecting.is_some();
+        let selected = self.manager.selected;
+        let active = self.active_profile;
+        let mut body = v_flex().w_full().min_w_0().gap(px(10.));
 
-        let mut list = v_flex().gap(px(4.));
-        for profile in &self.profiles {
-            let id = profile.id;
-            let active = self.active_profile == Some(id);
-            let testing = manager.testing == Some(id);
-            list = list.child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(10.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(if active {
-                        theme.primary_border
-                    } else {
-                        theme.border_soft
-                    })
-                    .bg(if active {
-                        theme.primary_soft
-                    } else {
-                        theme.surface_2
-                    })
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .gap(px(2.))
+        body = body.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_semibold()
+                        .text_color(theme.fg)
+                        .child("连接管理"),
+                )
+                .child(
+                    Button::new("manager-close")
+                        .ghost()
+                        .small()
+                        .icon(IconName::X)
+                        .tooltip("关闭连接管理")
+                        .on_click(cx.listener(|view, _, _, cx| view.close_manager(cx))),
+                ),
+        );
+
+        match self.manager.mode {
+            ManagerMode::List => {
+                body = body.child(
+                    div()
+                        .text_size(FONT_META)
+                        .text_color(theme.muted)
+                        .child("选择服务器后，再点击「连接」。"),
+                );
+                let mut list = v_flex().gap(px(5.)).max_h(px(260.)).overflow_y_scrollbar();
+                for (index, profile) in self.profiles.iter().enumerate() {
+                    let id = profile.id;
+                    let is_active = active == Some(id);
+                    let is_selected = selected == Some(id);
+                    let is_testing = self.manager.testing == Some(id);
+                    list = list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("manager-row-{id}")))
+                            .gap(px(10.))
+                            .px(px(11.))
+                            .py(px(8.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(if is_selected {
+                                theme.primary_border
+                            } else {
+                                theme.border_soft
+                            })
+                            .bg(if is_selected {
+                                theme.selected
+                            } else {
+                                theme.surface_2
+                            })
+                            .hover(|row| row.bg(theme.hover))
+                            .focusable()
+                            .tab_stop(true)
+                            .role(gpui_kit::Role::RadioButton)
+                            .aria_label(format!("选择连接 {}", profile.name))
+                            .aria_selected(is_selected)
+                            .on_click(
+                                cx.listener(move |view, _, _, cx| view.select_profile(id, cx)),
+                            )
+                            .on_key_down(cx.listener(
+                                move |view, event: &gpui_kit::KeyDownEvent, window, cx| {
+                                    match event.keystroke.key.as_str() {
+                                        "up" => view.move_selection(-1, cx),
+                                        "down" => view.move_selection(1, cx),
+                                        "enter" => view.connect_selected_profile(window, cx),
+                                        _ => {}
+                                    }
+                                },
+                            ))
                             .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .items_center()
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(13.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        theme.primary
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .when(is_selected, |dot| {
+                                        dot.p(px(3.)).child(
+                                            div().size_full().rounded_full().bg(theme.primary),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
                                     .child(
                                         div()
                                             .truncate()
@@ -4361,202 +5819,234 @@ impl WorkbenchApp {
                                             .text_color(theme.fg)
                                             .child(profile.name.clone()),
                                     )
-                                    .when(active, |row| {
-                                        row.child(
-                                            div()
-                                                .text_size(FONT_TINY)
-                                                .text_color(theme.done)
-                                                .child("当前连接"),
-                                        )
-                                    }),
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(FONT_SMALL)
+                                            .text_color(theme.muted)
+                                            .child(profile.origin.clone()),
+                                    ),
+                            )
+                            .when(is_testing, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(FONT_TINY)
+                                        .text_color(theme.primary)
+                                        .child("测试中…"),
+                                )
+                            })
+                            .when(is_active, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(FONT_TINY)
+                                        .text_color(theme.done)
+                                        .child("当前连接"),
+                                )
+                            })
+                            .when(index == 0, |row| row),
+                    );
+                }
+                body = body.child(
+                    div()
+                        .id("manager-list")
+                        .max_h(px(260.))
+                        .overflow_y_scrollbar()
+                        .child(list),
+                );
+                body = body.child(div().text_size(FONT_META).text_color(theme.muted).child(
+                    match self.selected_profile() {
+                        None => "未选择服务器。".to_owned(),
+                        Some(profile) if active == Some(profile.id) => {
+                            format!("已连接此服务器（{}）。", profile.name)
+                        }
+                        Some(profile) => format!("已选择 {}，尚未连接。", profile.name),
+                    },
+                ));
+                body = body.children(self.manager.feedback.clone().map(|(text, ok)| {
+                    div()
+                        .text_size(FONT_META)
+                        .text_color(if ok { theme.done } else { theme.failed })
+                        .child(SharedString::from(text))
+                }));
+                let has_selection = self.manager_has_selection();
+                body = body.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("manager-add")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .label("添加服务器")
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.start_add_profile(window, cx)
+                                })),
+                        )
+                        .when(has_selection, |row| {
+                            row.child(
+                                Button::new("manager-edit")
+                                    .outline()
+                                    .xsmall()
+                                    .label("编辑")
+                                    .disabled(!self.manager_can_edit())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if let Some(id) = view.manager.selected {
+                                            view.start_edit_profile(id, window, cx);
+                                        }
+                                    })),
                             )
                             .child(
-                                div()
-                                    .truncate()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(FONT_SMALL)
-                                    .text_color(theme.muted)
-                                    .child(profile.origin.clone()),
+                                Button::new("manager-test")
+                                    .outline()
+                                    .xsmall()
+                                    .label(if self.manager.testing.is_some() {
+                                        "测试中…"
+                                    } else {
+                                        "测试"
+                                    })
+                                    .loading(self.manager.testing.is_some())
+                                    .disabled(!self.manager_can_test())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.test_selected_profile(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("manager-remove")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("移除")
+                                    .disabled(!self.manager_can_remove())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.remove_selected_profile(window, cx)
+                                    })),
+                            )
+                        }),
+                );
+                body = body.child(
+                    h_flex()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("manager-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .label("关闭")
+                                .on_click(cx.listener(|view, _, _, cx| view.close_manager(cx))),
+                        )
+                        .child(
+                            Button::new("manager-connect")
+                                .primary()
+                                .xsmall()
+                                .label(if busy { "正在处理…" } else { "连接" })
+                                .disabled(!self.manager_can_connect())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.connect_selected_profile(window, cx)
+                                })),
+                        ),
+                );
+            }
+            ManagerMode::Form(editing) => {
+                let editing_existing = editing.is_some();
+                body = body.child(
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(FONT_BODY)
+                                .font_medium()
+                                .text_color(theme.fg)
+                                .child(if editing_existing {
+                                    "编辑连接"
+                                } else {
+                                    "添加服务器"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(FONT_TINY)
+                                .text_color(theme.muted)
+                                .child("API Key 留空表示保持不变；只改名称不会重连。"),
+                        ),
+                );
+                body = body
+                    .child(
+                        v_flex()
+                            .gap(px(3.))
+                            .child(field_label("服务器地址", theme))
+                            .child(
+                                Input::new(&self.manager.origin)
+                                    .id("manager-origin")
+                                    .small(),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap(px(4.))
-                            .when(!active, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "profile-connect-{id}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .label(if testing { "连接中…" } else { "连接" })
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.request_switch_profile(id, window, cx)
-                                    })),
-                                )
-                            })
+                        v_flex()
+                            .gap(px(3.))
+                            .child(field_label("API Key", theme))
                             .child(
-                                Button::new(SharedString::from(format!("profile-test-{id}")))
+                                Input::new(&self.manager.key)
+                                    .id("manager-key")
+                                    .small()
+                                    .mask_toggle()
+                                    .content_type(InputContentType::Password),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(3.))
+                            .child(field_label("连接名称", theme))
+                            .child(Input::new(&self.manager.name).id("manager-name").small())
+                            .child(
+                                div().text_size(FONT_TINY).text_color(theme.muted).child(
+                                    "留空自动命名；本机连接名称不可重复，最多 32 个可见字符。",
+                                ),
+                            ),
+                    )
+                    .children(self.manager.error.clone().map(|error| {
+                        div()
+                            .text_size(FONT_META)
+                            .text_color(theme.failed)
+                            .child(SharedString::from(error))
+                    }))
+                    .children(self.manager.feedback.clone().map(|(text, ok)| {
+                        div()
+                            .text_size(FONT_META)
+                            .text_color(if ok { theme.done } else { theme.failed })
+                            .child(SharedString::from(text))
+                    }))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("manager-form-cancel")
                                     .ghost()
                                     .xsmall()
-                                    .label(if testing { "测试中…" } else { "测试" })
+                                    .label("取消")
                                     .disabled(busy)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.test_profile(id, window, cx)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.cancel_profile_form(window, cx)
                                     })),
                             )
-                            .when(!active && self.profiles.len() > 1, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("profile-remove-{id}")))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Trash)
-                                        .tooltip("移除连接")
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.remove_profile(id, cx)
-                                        })),
-                                )
-                            }),
-                    ),
-            );
+                            .child(
+                                Button::new("manager-form-save")
+                                    .primary()
+                                    .xsmall()
+                                    .label("保存")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.submit_profile(window, cx)
+                                    })),
+                            ),
+                    );
+            }
         }
-
-        let form = manager.editing.then(|| {
-            v_flex()
-                .gap(px(8.))
-                .p(px(10.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_2)
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .gap(px(3.))
-                                .child(field_label("名称", theme))
-                                .child(Input::new(&manager.name).id("profile-name").small()),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .gap(px(3.))
-                                .child(field_label("API Key", theme))
-                                .child(
-                                    Input::new(&manager.key)
-                                        .id("profile-key")
-                                        .small()
-                                        .content_type(InputContentType::Password),
-                                ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap(px(3.))
-                        .child(field_label("服务器地址", theme))
-                        .child(Input::new(&manager.origin).id("profile-origin").small()),
-                )
-                .children(manager.error.clone().map(|error| {
-                    div()
-                        .text_size(FONT_META)
-                        .text_color(theme.failed)
-                        .child(SharedString::from(error))
-                }))
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap(px(6.))
-                        .child(
-                            Button::new("profile-cancel")
-                                .ghost()
-                                .xsmall()
-                                .label("取消")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.manager.editing = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("profile-save")
-                                .outline()
-                                .xsmall()
-                                .label("保存")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.submit_profile(window, cx)
-                                })),
-                        ),
-                )
-        });
-
-        let body = v_flex()
-            .gap(px(10.))
-            .child(self.dialog_title("连接管理", "manager-close", theme, cx))
-            .child(
-                div()
-                    .text_size(FONT_META)
-                    .text_color(theme.muted)
-                    .child("凭据只保存在当前进程内存；不会写入日志或普通偏好。"),
-            )
-            .children(self.connection_error.clone().map(|error| {
-                div()
-                    .text_size(FONT_META)
-                    .text_color(theme.failed)
-                    .child(SharedString::from(error))
-            }))
-            .child(
-                div()
-                    .id("manager-list")
-                    .max_h(px(320.))
-                    .overflow_y_scrollbar()
-                    .child(list),
-            )
-            .children(form)
-            .children(manager.feedback.clone().map(|(message, failed)| {
-                div()
-                    .text_size(FONT_META)
-                    .text_color(if failed { theme.failed } else { theme.done })
-                    .child(SharedString::from(message))
-            }))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("manager-add")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label("添加服务器…")
-                            .disabled(busy)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.manager.editing = true;
-                                view.manager.error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .when(self.session.is_some(), |row| {
-                        row.child(
-                            Button::new("manager-disconnect")
-                                .ghost()
-                                .xsmall()
-                                .label("断开连接")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.confirm = Some(ConfirmState {
-                                        title: "断开当前连接？".into(),
-                                        body: "窗口和已有标签会关闭，切换到其他宿主后可重新连接。"
-                                            .into(),
-                                        action: ConfirmAction::Disconnect,
-                                    });
-                                    view.manager.open = false;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            );
 
         div()
             .absolute()
@@ -4664,9 +6154,33 @@ impl WorkbenchApp {
     fn render_new_task(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = WorkbenchTheme::get(cx);
         let busy = self.new_task.busy;
+        let mut kind_buttons = Vec::new();
+        for (label, value) in [
+            ("自动", None),
+            ("剧集", Some(MediaKind::Tv)),
+            ("电影", Some(MediaKind::Movie)),
+            ("动画", Some(MediaKind::Anime)),
+        ] {
+            let selected = self.new_task.kind == value;
+            let mut button = Button::new(SharedString::from(format!("new-task-kind-{label}")))
+                .xsmall()
+                .label(label);
+            if selected {
+                button = button.primary();
+            } else {
+                button = button.outline();
+            }
+            kind_buttons.push(button.on_click(cx.listener(move |view, _, _, cx| {
+                view.new_task.kind = value;
+                cx.notify();
+            })));
+        }
         let body = v_flex()
             .gap(px(10.))
             .child(self.dialog_title("新建任务", "new-task-close", theme, cx))
+            .child(div().text_size(FONT_META).text_color(theme.muted).child(
+                "保存为草稿后不会立即执行：宿主会先补全真实元数据，确认无误再点「开始任务」。",
+            ))
             .child(
                 v_flex()
                     .gap(px(3.))
@@ -4679,11 +6193,40 @@ impl WorkbenchApp {
             )
             .child(
                 v_flex()
+                    .gap(px(4.))
+                    .child(field_label("媒体类型", theme))
+                    .child(h_flex().gap(px(6.)).children(kind_buttons)),
+            )
+            .child(
+                v_flex()
                     .gap(px(3.))
-                    .child(field_label("集号（选填）", theme))
+                    .child(field_label(
+                        "集号（选填，如 203 或 1-5,7；留空=自动补全）",
+                        theme,
+                    ))
                     .child(
                         Input::new(&self.new_task.episode)
                             .id("new-task-episode")
+                            .small(),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(field_label("分享链接（选填，跳过搜索）", theme))
+                    .child(
+                        Input::new(&self.new_task.share_url)
+                            .id("new-task-share")
+                            .small(),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(field_label("方案（选填，默认方案）", theme))
+                    .child(
+                        Input::new(&self.new_task.profile)
+                            .id("new-task-profile")
                             .small(),
                     ),
             )
@@ -4711,7 +6254,7 @@ impl WorkbenchApp {
                         Button::new("new-task-submit")
                             .primary()
                             .xsmall()
-                            .label(if busy { "创建中…" } else { "创建任务" })
+                            .label(if busy { "保存中…" } else { "保存草稿" })
                             .disabled(busy)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.submit_new_task(window, cx)),
@@ -4725,7 +6268,7 @@ impl WorkbenchApp {
             .items_center()
             .justify_center()
             .children(Some(self.overlay_backdrop("new-task-backdrop", cx)))
-            .child(self.overlay_card(px(440.), cx, body))
+            .child(self.overlay_card(px(460.), cx, body))
             .into_any_element()
     }
 
@@ -4780,265 +6323,6 @@ impl WorkbenchApp {
             .children(Some(self.overlay_backdrop("confirm-backdrop", cx)))
             .child(self.overlay_card(px(420.), cx, body))
             .into_any_element()
-    }
-
-    fn render_context_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = WorkbenchTheme::get(cx);
-        let Some(menu) = &self.context_menu else {
-            return div().into_any_element();
-        };
-        let position = menu.position;
-        let mut items: Vec<AnyElement> = Vec::new();
-        match &menu.target {
-            ContextTarget::Tab(index) => {
-                let index = *index;
-                let title = self
-                    .session
-                    .as_ref()
-                    .and_then(|session| session.tabs.tabs().get(index).cloned())
-                    .map(|tab| self.tab_title(&tab, cx))
-                    .unwrap_or_default();
-                let task_id = self
-                    .session
-                    .as_ref()
-                    .and_then(|session| session.tabs.tabs().get(index))
-                    .and_then(TabId::task_id)
-                    .map(str::to_owned);
-                let entry = |id: &'static str, label: &'static str| {
-                    Button::new(id)
-                        .ghost()
-                        .small()
-                        .h(px(24.))
-                        .px(px(8.))
-                        .justify_start()
-                        .label(label)
-                };
-                items.push(
-                    entry("ctx-tab-close", "关闭")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.context_menu = None;
-                            view.close_tab(index, window, cx);
-                        }))
-                        .into_any_element(),
-                );
-                items.push(
-                    entry("ctx-tab-close-other", "关闭其他")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.context_menu = None;
-                            view.close_other_tabs(index, window, cx);
-                        }))
-                        .into_any_element(),
-                );
-                items.push(
-                    entry("ctx-tab-close-right", "关闭右侧标签")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.context_menu = None;
-                            view.close_tabs_to_right(index, window, cx);
-                        }))
-                        .into_any_element(),
-                );
-                items.push(
-                    entry("ctx-tab-close-all", "关闭全部")
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.context_menu = None;
-                            view.close_all_tabs(window, cx);
-                        }))
-                        .into_any_element(),
-                );
-                items.push(
-                    div()
-                        .h(px(1.))
-                        .my(px(3.))
-                        .bg(theme.border)
-                        .into_any_element(),
-                );
-                let copy_title = title.clone();
-                items.push(
-                    entry("ctx-tab-copy", "复制标题")
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                copy_title.clone(),
-                            ));
-                            view.context_menu = None;
-                            view.notice = Some(("已复制标签标题".to_owned(), false));
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
-                if let Some(task_id) = task_id {
-                    let id = task_id.clone();
-                    items.push(
-                        entry("ctx-tab-copy-id", "复制任务 ID")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    id.clone(),
-                                ));
-                                view.context_menu = None;
-                                view.notice = Some(("已复制任务 ID".to_owned(), false));
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    );
-                    items.push(
-                        entry("ctx-tab-activity", "在面板中查看活动")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.context_menu = None;
-                                view.show_activity_for(index, window, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                }
-            }
-            ContextTarget::Task(task_id) => {
-                let targets = self.context_task_targets(task_id);
-                let single = targets.len() == 1;
-                items.push(
-                    Button::new("ctx-task-open")
-                        .ghost()
-                        .small()
-                        .label("打开任务")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.context_menu = None;
-                            let id = view.context_task_id();
-                            if let Some(id) = id {
-                                view.open_tab(TabId::Task(id), window, cx);
-                            }
-                        }))
-                        .into_any_element(),
-                );
-                items.push(
-                    Button::new("ctx-task-activity")
-                        .ghost()
-                        .small()
-                        .label("在面板中查看活动")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.context_menu = None;
-                            if let Some(id) = view.context_task_id() {
-                                view.open_tab(TabId::Task(id), window, cx);
-                            }
-                            if let Some(session) = view.session.as_mut() {
-                                session.bottom.tab = Some(BottomTab::CurrentTask);
-                            }
-                            view.bottom_visible = true;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
-                items.push(div().h(px(1.)).bg(theme.border).into_any_element());
-                let retry_targets = targets.clone();
-                items.push(
-                    Button::new("ctx-task-retry")
-                        .ghost()
-                        .small()
-                        .label(if single {
-                            "重试任务"
-                        } else {
-                            "重试所选任务"
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.context_menu = None;
-                            view.request_batch(BatchKind::Retry, retry_targets.clone(), cx);
-                        }))
-                        .into_any_element(),
-                );
-                let cancel_targets = targets.clone();
-                items.push(
-                    Button::new("ctx-task-cancel")
-                        .ghost()
-                        .small()
-                        .label(if single {
-                            "取消任务"
-                        } else {
-                            "取消所选任务"
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.context_menu = None;
-                            view.request_cancel(cancel_targets.clone(), cx);
-                        }))
-                        .into_any_element(),
-                );
-                let delete_targets = targets.clone();
-                items.push(
-                    Button::new("ctx-task-delete")
-                        .ghost()
-                        .small()
-                        .text_color(theme.failed)
-                        .label(if single {
-                            "删除记录"
-                        } else {
-                            "删除所选记录"
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.context_menu = None;
-                            view.request_batch(BatchKind::Delete, delete_targets.clone(), cx);
-                        }))
-                        .into_any_element(),
-                );
-                if single {
-                    let id = task_id.clone();
-                    items.push(
-                        Button::new("ctx-task-copy-id")
-                            .ghost()
-                            .small()
-                            .label("复制任务 ID")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    id.clone(),
-                                ));
-                                view.context_menu = None;
-                                view.notice = Some(("已复制任务 ID".to_owned(), false));
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    );
-                }
-            }
-        }
-
-        div()
-            .absolute()
-            .inset_0()
-            .children(Some(
-                div()
-                    .id("context-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _, _, cx| {
-                            view.context_menu = None;
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-            ))
-            .child(
-                v_flex()
-                    .absolute()
-                    .left(position.x)
-                    .top(position.y)
-                    .w(px(208.))
-                    .gap(px(1.))
-                    .p(px(5.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.surface)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(items),
-            )
-            .into_any_element()
-    }
-
-    fn context_task_id(&self) -> Option<String> {
-        match &self.context_menu {
-            Some(ContextMenuState {
-                target: ContextTarget::Task(id),
-                ..
-            }) => Some(id.clone()),
-            _ => None,
-        }
     }
 }
 

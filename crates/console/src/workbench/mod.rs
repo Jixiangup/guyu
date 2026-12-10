@@ -5,6 +5,17 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod app;
+/// 桌面端图标资源源。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod assets;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod connection;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod connection_setup;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod preferences;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod settings_window;
 pub mod state;
 #[allow(dead_code)]
 pub(crate) mod theme;

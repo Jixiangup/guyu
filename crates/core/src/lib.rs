@@ -23,6 +23,10 @@
 //! `task-stage` 与 `task-status` 已从 WIT 删除。扩展只导出 `run` / `act`，不再接收管线阶段。
 //! 版本号仍是 `guyu:abi@0.1.0`，已编译的 `.wasm` 需要用 `./scripts/build-extensions.sh` 重新构建。
 //!
+//! 之后 `series-info` 改为 `media-info`：metadata 扩展除了已播集数，还要返回来源、稳定媒体 ID、
+//! 匹配标题和可选的海报/年份/简介，电影查询同样走这个记录；`step-output` 的 `series` 变体
+//! 相应改名为 `media`。旧的 `.wasm` 需要重新构建。
+//!
 //! 之后新增 `lock` 与 `clock` 两个宿主能力：前者提供按扩展隔离、调用结束自动释放的命名锁，
 //! 用于串行化跨调用的先读后写；后者返回 Unix 毫秒时间，供签名请求使用。旧组件不导入这两个
 //! 接口仍可加载；导入它们的新组件需要当前宿主，`guyu doctor` 会报告不匹配。
@@ -61,7 +65,7 @@ pub use organizer::{
     local_episodes, missing_episodes, season_dir, video_extension,
 };
 pub use types::{
-    Candidate, CloudFile, Decision, DecisionContext, DownloadedFile, MediaKind, PublishedFile,
-    RunStatus, ScheduleStatus, SearchQuery, SeriesInfo, StatusParseError, Subscription, TaskEvent,
-    TaskRequest, TransferResult,
+    Candidate, CloudFile, Decision, DecisionContext, DownloadedFile, LookupStatus, MediaInfo,
+    MediaKind, PublishedFile, RunStatus, ScheduleStatus, SearchQuery, StatusParseError,
+    Subscription, TaskEvent, TaskRequest, TransferResult,
 };

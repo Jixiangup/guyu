@@ -182,7 +182,20 @@ pub fn router(app: AppState) -> Router {
         .route("/tasks/batch-delete", post(tasks::batch_delete))
         .route(
             "/tasks/{task_id}",
-            get(tasks::get_task).delete(tasks::delete_task),
+            get(tasks::get_task)
+                .patch(tasks::update_task)
+                .delete(tasks::delete_task),
+        )
+        .route("/tasks/{task_id}/start", post(tasks::start_task))
+        .route("/tasks/{task_id}/unqueue", post(tasks::unqueue_task))
+        .route(
+            "/tasks/{task_id}/revert-to-draft",
+            post(tasks::revert_to_draft),
+        )
+        .route("/tasks/{task_id}/copy", post(tasks::copy_task))
+        .route(
+            "/tasks/{task_id}/metadata/refresh",
+            post(tasks::refresh_metadata),
         )
         .route("/tasks/{task_id}/retry", post(tasks::retry_task))
         .route("/tasks/{task_id}/cancel", post(tasks::cancel_task))

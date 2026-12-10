@@ -41,6 +41,8 @@ impl MediaKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleStatus {
+    /// 已保存的草稿，尚未入队，执行参数可编辑。
+    Draft,
     /// 等待被宿主调度。
     Queued,
     /// 正在执行编排步骤。
@@ -57,7 +59,8 @@ pub enum ScheduleStatus {
 
 impl ScheduleStatus {
     /// 此类型支持的全部状态。
-    pub const ALL: [ScheduleStatus; 6] = [
+    pub const ALL: [ScheduleStatus; 7] = [
+        ScheduleStatus::Draft,
         ScheduleStatus::Queued,
         ScheduleStatus::Running,
         ScheduleStatus::Parked,
@@ -77,6 +80,7 @@ impl ScheduleStatus {
     /// 返回此值的 JSON 字符串拼写。
     pub fn as_str(self) -> &'static str {
         match self {
+            ScheduleStatus::Draft => "draft",
             ScheduleStatus::Queued => "queued",
             ScheduleStatus::Running => "running",
             ScheduleStatus::Parked => "parked",
@@ -108,6 +112,8 @@ impl std::str::FromStr for ScheduleStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    /// 已保存的草稿，尚未入队。
+    Draft,
     /// 等待被宿主调度。
     Queued,
     /// 正在执行编排步骤。
@@ -126,7 +132,8 @@ pub enum RunStatus {
 
 impl RunStatus {
     /// 此类型支持的全部状态。
-    pub const ALL: [RunStatus; 7] = [
+    pub const ALL: [RunStatus; 8] = [
+        RunStatus::Draft,
         RunStatus::Queued,
         RunStatus::Running,
         RunStatus::Parked,
@@ -147,6 +154,7 @@ impl RunStatus {
     /// 返回此值的 JSON 字符串拼写。
     pub fn as_str(self) -> &'static str {
         match self {
+            RunStatus::Draft => "draft",
             RunStatus::Queued => "queued",
             RunStatus::Running => "running",
             RunStatus::Parked => "parked",
@@ -168,6 +176,7 @@ impl RunStatus {
 impl From<ScheduleStatus> for RunStatus {
     fn from(status: ScheduleStatus) -> Self {
         match status {
+            ScheduleStatus::Draft => RunStatus::Draft,
             ScheduleStatus::Queued => RunStatus::Queued,
             ScheduleStatus::Running => RunStatus::Running,
             ScheduleStatus::Parked => RunStatus::Parked,
@@ -201,6 +210,120 @@ impl fmt::Display for StatusParseError {
 }
 
 impl std::error::Error for StatusParseError {}
+
+/// 草稿元数据查询的当前状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataStatus {
+    /// 还没有发起查询（例如刚保存、还没来得及调度）。
+    #[default]
+    Idle,
+    /// 正在查询。
+    Loading,
+    /// 查询到了结果。
+    Matched,
+    /// 数据源确认没有匹配。
+    NoMatch,
+    /// 没有安装可用的 metadata 扩展。
+    NoExtension,
+    /// 查询失败；`TaskMetadata::error` 给出可修正原因。
+    Failed,
+}
+
+impl MetadataStatus {
+    /// 此类型支持的全部状态。
+    pub const ALL: [MetadataStatus; 6] = [
+        MetadataStatus::Idle,
+        MetadataStatus::Loading,
+        MetadataStatus::Matched,
+        MetadataStatus::NoMatch,
+        MetadataStatus::NoExtension,
+        MetadataStatus::Failed,
+    ];
+
+    /// 返回此值的 JSON 字符串拼写。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MetadataStatus::Idle => "idle",
+            MetadataStatus::Loading => "loading",
+            MetadataStatus::Matched => "matched",
+            MetadataStatus::NoMatch => "no_match",
+            MetadataStatus::NoExtension => "no_extension",
+            MetadataStatus::Failed => "failed",
+        }
+    }
+
+    /// 解析 JSON 状态字符串。未知值返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
+/// 任务展示用的真实媒体元数据。自动匹配只用于丰富展示，执行仍以用户输入为准。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TaskMetadata {
+    /// 本次查询状态。
+    pub status: MetadataStatus,
+    /// 数据源名称，例如 `tmdb`。没有结果时省略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// 数据源里的稳定媒体 ID。没有结果时省略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub media_id: String,
+    /// 数据源里匹配到的标题。没有结果时省略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub matched_title: String,
+    /// 发行年份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    /// 简介。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    /// 海报地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    /// 已播出的最新一集；电影或没有集数时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_aired: Option<u32>,
+    /// 已播出的全部集号，升序。电影为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aired: Vec<u32>,
+    /// 可恢复失败的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl TaskMetadata {
+    /// 是否已经拿到可用于展示的匹配结果。
+    pub fn is_matched(&self) -> bool {
+        self.status == MetadataStatus::Matched
+    }
+}
+
+/// 宿主允许在任务上执行的操作。界面按这里的判断展示按钮，不在客户端重复推导状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TaskActions {
+    /// 可以编辑执行参数（仅草稿）。
+    pub edit: bool,
+    /// 可以开始任务（仅草稿）。
+    pub start: bool,
+    /// 可以复制成新草稿。
+    pub copy: bool,
+    /// 可以取消排队（仅从未被领取的排队任务）。
+    pub unqueue: bool,
+    /// 可以转回草稿（仅取消来源是取消排队的任务）。
+    pub revert_to_draft: bool,
+}
+
+impl TaskActions {
+    /// 是否没有任何可执行操作。
+    pub fn is_empty(&self) -> bool {
+        !(self.edit || self.start || self.copy || self.unqueue || self.revert_to_draft)
+    }
+}
 
 /// 候选资源
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,6 +466,12 @@ pub struct TaskEvent {
     /// 与任务接口相同的分集状态与失败原因。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<EpisodeItem>,
+    /// 展示用媒体元数据；变化时即时推送给控制台。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<TaskMetadata>,
+    /// 宿主允许的操作；状态变化后客户端据此更新按钮。
+    #[serde(default, skip_serializing_if = "TaskActions::is_empty")]
+    pub actions: TaskActions,
     /// 事件产生时间，Unix epoch 毫秒
     pub at: i64,
 }
@@ -361,6 +490,8 @@ impl TaskEvent {
             step: None,
             step_label: None,
             items: Vec::new(),
+            metadata: None,
+            actions: TaskActions::default(),
             at,
         }
     }
@@ -410,6 +541,27 @@ pub struct TaskRow {
     pub created_at: i64,
     /// 最近更新时间，Unix epoch 毫秒。
     pub updated_at: i64,
+    /// 任务使用的方案名。草稿编辑时用于切换方案。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    /// 直接指定的分享链接；草稿编辑时回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
+    /// 决策策略扩展名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_strategy: Option<String>,
+    /// 决策与元数据参数 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_params: Option<String>,
+    /// 是否强制重新下载媒体库里已有的集。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+    /// 展示用媒体元数据。没有查询结果时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<TaskMetadata>,
+    /// 宿主允许的操作；没有任何可执行操作时省略。
+    #[serde(default, skip_serializing_if = "TaskActions::is_empty")]
+    pub actions: TaskActions,
 }
 
 impl TaskRow {
@@ -429,16 +581,72 @@ impl TaskRow {
         self.step.clone_from(&event.step);
         self.step_label.clone_from(&event.step_label);
         self.items.clone_from(&event.items);
+        if event.metadata.is_some() {
+            self.metadata.clone_from(&event.metadata);
+        }
+        if !event.actions.is_empty() {
+            self.actions = event.actions;
+        }
         true
     }
 }
 
-/// 最小任务创建请求。省略集号时由宿主按媒体类型选择点播流程。
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// 创建任务的请求。新建的任务一律是草稿，不会立即入队。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CreateTaskRequest {
-    /// 提交给宿主的片名。
+    /// 用户填写的片名。
     pub title: String,
-    /// 指定集号。没有指定时省略。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 媒体类型；缺省时由宿主按片名推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MediaKind>,
+    /// 指定单集集号。与 `episodes` 二选一。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<u32>,
+    /// 指定多集集号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<u32>,
+    /// 指定决策策略扩展名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_strategy: Option<String>,
+    /// 直接提供的分享链接，跳过搜索。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
+    /// 决策与元数据参数 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_params: Option<String>,
+    /// 强制重新下载并替换媒体库里已有的集。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// 草稿编辑请求：缺省表示保持原值，空字符串表示清空。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct UpdateTaskRequest {
+    /// 片名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 媒体类型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MediaKind>,
+    /// 单集集号；传 `[]` 表示清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<Option<u32>>,
+    /// 多集集号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episodes: Option<Vec<u32>>,
+    /// 方案名；缺省保持创建时的快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// 决策策略扩展名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_strategy: Option<Option<String>>,
+    /// 分享链接；空字符串清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_url: Option<String>,
+    /// 决策与元数据参数 JSON；空字符串清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_params: Option<String>,
+    /// 强制重新下载。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }

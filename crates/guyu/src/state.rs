@@ -13,6 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 
+use guyu_api::{MetadataStatus, TaskActions, TaskMetadata};
 use guyu_core::{
     Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, Profile, PublishedFile,
     RunStatus, ScheduleStatus, TaskRequest, run_status,
@@ -52,6 +53,62 @@ pub struct TaskRecord {
     pub local_files: Vec<DownloadedFile>,
     /// 发布步骤返回的媒体库文件，通知与断点恢复用。
     pub published_files: Vec<PublishedFile>,
+    /// worker 第一次领取这条任务的时间。跨重启保留，用来判断任务是否真的执行过。
+    pub first_claimed_at: Option<i64>,
+    /// 取消来源。只有「取消排队」取消的任务才允许转回草稿。
+    pub cancel_source: Option<CancelSource>,
+    /// 展示用媒体元数据。
+    pub metadata: TaskMetadata,
+    /// 产生当前元数据结果的那次输入版本。
+    pub metadata_version: String,
+}
+
+/// 任务被取消的来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelSource {
+    /// 用户取消了从未被领取的排队任务，可以转回草稿。
+    Unqueued,
+    /// 普通取消（运行中取消或已执行过的任务取消）。
+    Cancelled,
+}
+
+impl CancelSource {
+    /// 写入数据库的字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CancelSource::Unqueued => "unqueued",
+            CancelSource::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "unqueued" => Some(CancelSource::Unqueued),
+            "cancelled" => Some(CancelSource::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+impl TaskRecord {
+    /// 任务是否已经被 worker 领取过。跨重启/重试都保留。
+    pub fn claimed(&self) -> bool {
+        self.first_claimed_at.is_some()
+    }
+
+    /// 宿主允许的操作。界面与客户端都按这里展示按钮，不各自推导状态。
+    pub fn actions(&self) -> TaskActions {
+        let claimed = self.claimed();
+        TaskActions {
+            edit: self.schedule == ScheduleStatus::Draft,
+            start: self.schedule == ScheduleStatus::Draft,
+            copy: true,
+            unqueue: self.schedule == ScheduleStatus::Queued && !claimed,
+            revert_to_draft: self.schedule == ScheduleStatus::Cancelled
+                && !claimed
+                && self.cancel_source == Some(CancelSource::Unqueued),
+        }
+    }
 }
 
 /// 方案一步执行完成后要与位置一起提交的产物。
@@ -87,6 +144,16 @@ pub enum TaskError {
     AlreadyChosen,
     /// 候选 id 不在任务的候选列表里
     CandidateNotFound,
+    /// 任务不是草稿，执行参数已锁定
+    NotDraft,
+    /// 任务从未入队或当前状态不允许取消排队
+    NotQueued,
+    /// 任务已经被 worker 领取，不能再取消排队
+    Claimed,
+    /// 任务不是「取消排队」取消的，不能转回草稿
+    NotRevertible,
+    /// 草稿仍引用了不存在的方案
+    ProfileNotFound(String),
     /// 数据库或序列化故障，细节只进日志
     Storage(anyhow::Error),
 }
@@ -101,6 +168,11 @@ impl fmt::Display for TaskError {
             TaskError::NotDeciding => write!(f, "任务不在决策阶段"),
             TaskError::AlreadyChosen => write!(f, "任务已选定候选"),
             TaskError::CandidateNotFound => write!(f, "候选不在任务的候选列表里"),
+            TaskError::NotDraft => write!(f, "任务不是草稿，执行参数已锁定"),
+            TaskError::NotQueued => write!(f, "任务不在排队中，不能取消排队"),
+            TaskError::Claimed => write!(f, "任务已经被 worker 领取，不能取消排队"),
+            TaskError::NotRevertible => write!(f, "只有取消排队且从未执行的任务能转回草稿"),
+            TaskError::ProfileNotFound(name) => write!(f, "方案 {name} 不存在"),
             TaskError::Storage(error) => write!(f, "状态存储失败:{error:#}"),
         }
     }
@@ -214,7 +286,7 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label";
+const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label, first_claimed_at, cancel_source, metadata_status, metadata_json, metadata_version";
 
 const DEFAULT_PROFILE_BODY: &str =
     "SELECT body FROM profile WHERE is_default = 1 ORDER BY name LIMIT 1";
@@ -232,6 +304,7 @@ fn parse_id(id: &str) -> Option<i64> {
 fn status_condition(status: RunStatus) -> String {
     match status {
         RunStatus::Partial => format!("({SPLIT_ITEMS_SQL})"),
+        RunStatus::Draft => schedule_column(ScheduleStatus::Draft),
         RunStatus::Queued => schedule_column(ScheduleStatus::Queued),
         RunStatus::Running => schedule_column(ScheduleStatus::Running),
         RunStatus::Parked => schedule_column(ScheduleStatus::Parked),
@@ -344,6 +417,14 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
         completed_step: row.get(17)?,
         published_files: serde_json::from_str(&row.get::<_, String>(18)?)
             .context("已发布文件反序列化失败")?,
+        first_claimed_at: row.get(20)?,
+        cancel_source: row
+            .get::<_, Option<String>>(21)?
+            .as_deref()
+            .and_then(CancelSource::parse),
+        metadata: serde_json::from_str(&row.get::<_, String>(23)?)
+            .context("任务元数据反序列化失败")?,
+        metadata_version: row.get(24)?,
     })
 }
 
@@ -515,6 +596,11 @@ impl State {
             ("step_label", "TEXT"),
             ("completed_step", "INTEGER"),
             ("published_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("first_claimed_at", "INTEGER"),
+            ("cancel_source", "TEXT"),
+            ("metadata_status", "TEXT NOT NULL DEFAULT 'idle'"),
+            ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("metadata_version", "TEXT NOT NULL DEFAULT ''"),
         ] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1")?
@@ -795,23 +881,34 @@ impl State {
 
     // ---------- 任务 ----------
 
-    pub fn create_task(&self, req: &TaskRequest) -> Result<String> {
+    /// 保存一条草稿。草稿只落库，不入队、不唤醒 worker。
+    ///
+    /// `profile_name` 为空时使用当前默认方案，并在任务上保存方案快照。
+    pub fn create_task(&self, req: &TaskRequest, profile_name: Option<&str>) -> Result<String> {
         let req_json = serde_json::to_string(req).context("任务序列化失败")?;
         let episodes = normalized_episodes(req);
         let items_json =
             serde_json::to_string(&pending_items(&episodes)).context("分集状态序列化失败")?;
         let now = now_ms();
         let conn = self.conn();
-        let profile_yaml: String = conn
-            .query_row(DEFAULT_PROFILE_BODY, [], |row| row.get(0))
-            .context("创建任务时读取默认方案失败")?;
+        let profile_yaml = match profile_name {
+            Some(name) => conn
+                .query_row("SELECT body FROM profile WHERE name = ?1", [name], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("方案「{name}」不存在"))?,
+            None => conn
+                .query_row(DEFAULT_PROFILE_BODY, [], |row| row.get(0))
+                .context("创建任务时读取默认方案失败")?,
+        };
         conn.execute(
             "INSERT INTO tasks(req_json, stage, schedule, created_at, updated_at, items_json, profile_yaml)
              VALUES(?1, ?2, ?3, ?4, ?4, ?5, ?6)",
             params![
                 req_json,
-                ScheduleStatus::Queued.as_str(),
-                ScheduleStatus::Queued.as_str(),
+                ScheduleStatus::Draft.as_str(),
+                ScheduleStatus::Draft.as_str(),
                 now,
                 items_json,
                 profile_yaml,
@@ -819,6 +916,267 @@ impl State {
         )
         .context("创建任务失败")?;
         Ok(conn.last_insert_rowid().to_string())
+    }
+
+    /// 整体替换草稿的执行参数。只允许草稿，入队后即锁定。
+    ///
+    /// 返回更新后的记录；`profile_name` 为空时保留当前方案快照。
+    pub fn update_draft(
+        &self,
+        id: &str,
+        req: &TaskRequest,
+        profile_name: Option<&str>,
+    ) -> Result<TaskRecord, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let req_json = serde_json::to_string(req).context("任务序列化失败")?;
+        let items_json = serde_json::to_string(&pending_items(normalized_episodes(req)))
+            .context("分集状态序列化失败")?;
+        let mut conn = self.conn();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        if record.schedule != ScheduleStatus::Draft {
+            return Err(TaskError::NotDraft);
+        }
+        match profile_name {
+            Some(name) => {
+                let body: String = transaction
+                    .query_row("SELECT body FROM profile WHERE name = ?1", [name], |row| {
+                        row.get(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| TaskError::ProfileNotFound(name.to_string()))?;
+                transaction.execute(
+                    "UPDATE tasks SET req_json = ?2, items_json = ?3, profile_yaml = ?4,
+                     updated_at = ?5 WHERE id = ?1",
+                    params![id_num, req_json, items_json, body, now_ms()],
+                )?;
+            }
+            None => {
+                transaction.execute(
+                    "UPDATE tasks SET req_json = ?2, items_json = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id_num, req_json, items_json, now_ms()],
+                )?;
+            }
+        }
+        let updated = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    /// 原子入队：草稿 → 排队中。重复调用返回当前排队记录；其他状态拒绝。
+    pub fn start_task(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let mut conn = self.conn();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        match record.schedule {
+            ScheduleStatus::Queued => {
+                transaction.commit()?;
+                return Ok(record);
+            }
+            ScheduleStatus::Draft => {}
+            ScheduleStatus::Running | ScheduleStatus::Parked => {
+                return Err(TaskError::Running);
+            }
+            ScheduleStatus::Done | ScheduleStatus::Failed | ScheduleStatus::Cancelled => {
+                return Err(TaskError::Finished);
+            }
+        }
+        transaction.execute(
+            "UPDATE tasks SET stage = ?2, schedule = ?2, progress = 0, message = NULL,
+             error = NULL, cancel_source = NULL, updated_at = ?3 WHERE id = ?1",
+            params![id_num, ScheduleStatus::Queued.as_str(), now_ms()],
+        )?;
+        let queued = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        transaction.commit()?;
+        Ok(queued)
+    }
+
+    /// 取消排队：只允许从未被领取的排队任务。成功取消后记录来源，允许转回草稿。
+    pub fn unqueue_task(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let mut conn = self.conn();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        if record.schedule == ScheduleStatus::Cancelled
+            && record.cancel_source == Some(CancelSource::Unqueued)
+        {
+            transaction.commit()?;
+            return Ok(record);
+        }
+        if record.schedule == ScheduleStatus::Running {
+            return Err(TaskError::Claimed);
+        }
+        if record.schedule == ScheduleStatus::Queued && record.claimed() {
+            return Err(TaskError::Claimed);
+        }
+        if record.schedule != ScheduleStatus::Queued {
+            return Err(match record.schedule {
+                ScheduleStatus::Draft => TaskError::NotQueued,
+                _ => TaskError::Finished,
+            });
+        }
+        // 单条 UPDATE 在数据库层完成「检查 + 写入」：worker 的领取决赛在
+        // `schedule = 'queued' AND first_claimed_at IS NULL` 上，先到先得。
+        let changed = transaction.execute(
+            "UPDATE tasks SET stage = 'cancelled', schedule = 'cancelled', cancel_source = 'unqueued',
+             progress = 100, message = NULL, error = NULL, updated_at = ?2
+             WHERE id = ?1 AND schedule = 'queued' AND first_claimed_at IS NULL",
+            params![id_num, now_ms()],
+        )?;
+        if changed != 1 {
+            // 输给了 worker：重新读一次，把真实状态交给调用方。
+            let current = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+            return Err(
+                if current.schedule == ScheduleStatus::Running || current.claimed() {
+                    TaskError::Claimed
+                } else {
+                    TaskError::NotQueued
+                },
+            );
+        }
+        let cancelled = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        transaction.commit()?;
+        Ok(cancelled)
+    }
+
+    /// 把「取消排队」取消的任务转回草稿。沿用任务 ID，执行参数重新可编辑。
+    pub fn revert_to_draft(&self, id: &str) -> Result<TaskRecord, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let mut conn = self.conn();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        if record.schedule == ScheduleStatus::Draft {
+            transaction.commit()?;
+            return Ok(record);
+        }
+        if record.schedule != ScheduleStatus::Cancelled
+            || record.claimed()
+            || record.cancel_source != Some(CancelSource::Unqueued)
+        {
+            return Err(TaskError::NotRevertible);
+        }
+        let items_json = serde_json::to_string(&pending_items(normalized_episodes(&record.req)))
+            .context("分集状态序列化失败")?;
+        transaction.execute(
+            "UPDATE tasks SET stage = 'draft', schedule = 'draft', progress = 0, message = NULL,
+             error = NULL, cancel_source = NULL, step = NULL, step_index = NULL, step_label = NULL,
+             completed_step = NULL, items_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id_num, items_json, now_ms()],
+        )?;
+        let draft = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        transaction.commit()?;
+        Ok(draft)
+    }
+
+    /// 复制任意任务的可编辑输入，生成一个新草稿。原任务的状态、日志与产物不受影响。
+    pub fn copy_to_draft(&self, id: &str) -> Result<String, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let mut conn = self.conn();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
+        let mut req = record.req.clone();
+        req.episode = None;
+        req.episodes = record
+            .items
+            .iter()
+            .map(|item| item.episode)
+            .collect::<Vec<_>>();
+        if req.episodes.len() == 1 {
+            req.episode = req.episodes.first().copied();
+        }
+        if req.episodes.is_empty() {
+            req.episode = record.req.episode;
+            req.episodes.clone_from(&record.req.episodes);
+        }
+        let req_json = serde_json::to_string(&req).context("任务序列化失败")?;
+        let items_json = serde_json::to_string(&pending_items(normalized_episodes(&req)))
+            .context("分集状态序列化失败")?;
+        let profile_yaml =
+            serde_yaml::to_string(&record.profile).context("序列化任务方案快照失败")?;
+        let now = now_ms();
+        transaction.execute(
+            "INSERT INTO tasks(req_json, stage, schedule, created_at, updated_at, items_json, profile_yaml)
+             VALUES(?1, 'draft', 'draft', ?2, ?2, ?3, ?4)",
+            params![req_json, now, items_json, profile_yaml],
+        )
+        .context("复制任务失败")?;
+        let new_id = transaction.last_insert_rowid();
+        transaction.commit()?;
+        Ok(new_id.to_string())
+    }
+
+    /// worker 领取排队任务并记下首次领取时间。返回 `false` 表示任务已被取消或不是排队状态。
+    pub fn claim_task(&self, id: &str) -> Result<bool, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let now = now_ms();
+        let changed = self.conn().execute(
+            "UPDATE tasks SET stage = 'running', schedule = 'running',
+             first_claimed_at = COALESCE(first_claimed_at, ?2), updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL AND schedule = 'queued'",
+            params![id_num, now],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// 开始一次元数据查询，并把输入版本写进记录。返回 `false` 表示任务已被删除。
+    pub fn begin_metadata(&self, id: &str, version: &str) -> Result<bool, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let loading = serde_json::to_string(&TaskMetadata {
+            status: MetadataStatus::Loading,
+            ..TaskMetadata::default()
+        })
+        .context("元数据序列化失败")?;
+        let changed = self.conn().execute(
+            "UPDATE tasks SET metadata_version = ?2,
+             metadata_status = 'loading',
+             metadata_json = CASE WHEN metadata_version = ?2 THEN metadata_json ELSE ?3 END,
+             updated_at = ?4
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id_num, version, loading, now_ms()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// 写入一次元数据查询结果。输入版本不匹配（旧请求晚到）或任务已删除时不覆盖。
+    pub fn finish_metadata(
+        &self,
+        id: &str,
+        version: &str,
+        metadata: &TaskMetadata,
+    ) -> Result<bool, TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let encoded = serde_json::to_string(metadata).context("元数据序列化失败")?;
+        let changed = self.conn().execute(
+            "UPDATE tasks SET metadata_status = ?3, metadata_json = ?4, updated_at = ?5
+             WHERE id = ?1 AND deleted_at IS NULL AND metadata_version = ?2",
+            params![id_num, version, metadata.status.as_str(), encoded, now_ms()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// 重启后把中断的查询拉回可重试状态，返回需要重新查询的任务 ID。
+    pub fn reset_interrupted_metadata(&self) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT id FROM tasks WHERE deleted_at IS NULL AND metadata_status = 'loading'",
+        )?;
+        let ids: Vec<String> = statement
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .map(|row| row.map(|id| id.to_string()))
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("读取中断的元数据查询失败")?;
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        conn.execute(
+            "UPDATE tasks SET metadata_status = 'idle',
+             metadata_json = json_set(metadata_json, '$.status', 'idle')
+             WHERE deleted_at IS NULL AND metadata_status = 'loading'",
+            [],
+        )
+        .context("重置中断的元数据查询失败")?;
+        Ok(ids)
     }
 
     /// 记下某一集已经完成或失败。已完成的集不会被后续整任务失败覆盖。
@@ -1194,8 +1552,10 @@ impl State {
         let conn = self.conn();
 
         let changed = conn.execute(
-            "UPDATE tasks SET stage = ?2, schedule = ?3, progress = 100, message = NULL, updated_at = ?4
-             WHERE id = ?1 AND deleted_at IS NULL AND schedule NOT IN ('done', 'failed', 'cancelled')",
+            "UPDATE tasks SET stage = ?2, schedule = ?3, progress = 100, message = NULL,
+             cancel_source = 'cancelled', updated_at = ?4
+             WHERE id = ?1 AND deleted_at IS NULL
+             AND schedule NOT IN ('draft', 'done', 'failed', 'cancelled')",
             params![
                 id_num,
                 ScheduleStatus::Cancelled.as_str(),
@@ -1209,6 +1569,7 @@ impl State {
 
         match Self::schedule_of(&conn, id_num)?.as_deref() {
             Some("cancelled") => Ok(false),
+            Some("draft") => Err(TaskError::NotQueued),
             Some(_) => Err(TaskError::Finished),
             None => Err(TaskError::NotFound),
         }
@@ -1349,50 +1710,6 @@ impl State {
         )
         .context("写回补全集数失败")?;
         Ok(())
-    }
-
-    /// 修改请求里的 title / episode。只允许 queued 与 failed：其余阶段的任务已经把请求
-    /// 交给了扩展，改了也不会生效，还会让展示与实际执行不一致。
-    pub fn edit_task(
-        &self,
-        id: &str,
-        title: Option<&str>,
-        episode: Option<u32>,
-    ) -> Result<TaskRecord, TaskError> {
-        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
-        let conn = self.conn();
-
-        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1 AND deleted_at IS NULL");
-        let mut record = {
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query([id_num])?;
-            match rows.next()? {
-                Some(row) => record_from_row(row)?,
-                None => return Err(TaskError::NotFound),
-            }
-        };
-
-        match record.schedule {
-            ScheduleStatus::Queued | ScheduleStatus::Failed => {}
-            ScheduleStatus::Done | ScheduleStatus::Cancelled => return Err(TaskError::Finished),
-            ScheduleStatus::Running | ScheduleStatus::Parked => return Err(TaskError::Running),
-        }
-
-        if let Some(title) = title {
-            record.req.title = title.to_string();
-        }
-        if let Some(episode) = episode {
-            record.req.episode = Some(episode);
-            record.req.episodes = vec![episode];
-        }
-        let req_json = serde_json::to_string(&record.req).context("任务序列化失败")?;
-        let now = now_ms();
-        conn.execute(
-            "UPDATE tasks SET req_json = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id_num, req_json, now],
-        )?;
-        record.updated_at = now;
-        Ok(record)
     }
 
     /// 软删除。返回 `false` 表示任务本来就不存在（或已删除），调用方照常返回 204。

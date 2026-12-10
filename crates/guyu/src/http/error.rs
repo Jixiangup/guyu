@@ -201,6 +201,26 @@ impl ApiError {
                 "candidate_not_found",
                 format!("候选不在任务 {task_id} 的候选列表里"),
             ),
+            TaskError::NotDraft => Self::conflict(
+                "task_not_draft",
+                format!("任务 {task_id} 不是草稿，执行参数已锁定；需要改参请复制成新草稿"),
+            ),
+            TaskError::NotQueued => Self::conflict(
+                "task_not_queued",
+                format!("任务 {task_id} 不在排队中，不能取消排队"),
+            ),
+            TaskError::Claimed => Self::conflict(
+                "task_claimed",
+                format!("任务 {task_id} 已经被 worker 领取，不能取消排队"),
+            ),
+            TaskError::NotRevertible => Self::conflict(
+                "task_not_revertible",
+                format!("任务 {task_id} 只有取消排队且从未执行过才能转回草稿"),
+            ),
+            TaskError::ProfileNotFound(name) => Self::conflict(
+                "profile_not_found",
+                format!("方案「{name}」不存在，请选择已保存的方案"),
+            ),
             TaskError::Storage(cause) => Self::internal(format!("{cause:#}")),
         }
     }

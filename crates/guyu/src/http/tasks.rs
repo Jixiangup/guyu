@@ -13,15 +13,16 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+use guyu_api::UpdateTaskRequest;
 pub use guyu_api::{Page, TaskRow as TaskView};
 use guyu_core::{
     Candidate, EpisodeItem, ItemStatus, MediaKind, RunStatus, ScheduleStatus, TaskRequest,
-    local_episodes, run_status,
+    run_status,
 };
 
 use crate::{
     config::Config,
-    engine::Engine,
+    engine::{Engine, StartFailure},
     state::{SortField, StoredResponse, TaskListQuery, TaskRecord},
 };
 
@@ -50,7 +51,7 @@ fn episode_items(record: &TaskRecord) -> Vec<EpisodeItem> {
     let status = match record.schedule {
         ScheduleStatus::Done => ItemStatus::Done,
         ScheduleStatus::Failed | ScheduleStatus::Cancelled => ItemStatus::Failed,
-        ScheduleStatus::Queued => ItemStatus::Pending,
+        ScheduleStatus::Draft | ScheduleStatus::Queued => ItemStatus::Pending,
         ScheduleStatus::Running | ScheduleStatus::Parked => ItemStatus::Running,
     };
     let error = match status {
@@ -92,6 +93,14 @@ impl From<&TaskRecord> for TaskView {
             step_label: record.step_label.clone(),
             created_at: record.created_at,
             updated_at: record.updated_at,
+            profile: record.profile.name.clone(),
+            share_url: record.req.share_url.clone(),
+            decision_strategy: record.req.decision_strategy.clone(),
+            decision_params: record.req.decision_params.clone(),
+            force: record.req.force,
+            metadata: (record.metadata.status != guyu_api::MetadataStatus::Idle)
+                .then(|| record.metadata.clone()),
+            actions: record.actions(),
         }
     }
 }
@@ -224,6 +233,8 @@ struct TaskCreate {
     decision_params: Option<String>,
     /// 强制重新下载并替换媒体库里已有的集；缺省 false（已存在直接跳过）
     force: Option<bool>,
+    /// 方案名；缺省使用当前默认方案。
+    profile: Option<String>,
 }
 
 fn validate_title(title: &str) -> Result<String, ApiError> {
@@ -291,25 +302,14 @@ fn normalize_episodes(
     Ok(numbers)
 }
 
-fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, ApiError> {
+fn validate_create(
+    create: TaskCreate,
+    config: &Config,
+) -> Result<(TaskRequest, Option<String>), ApiError> {
     let title = validate_title(&create.title)?;
-    let mut episodes = normalize_episodes(create.episode, create.episodes)?;
+    let episodes = normalize_episodes(create.episode, create.episodes)?;
     let kind = create.kind.unwrap_or_else(|| config.media_kind_for(&title));
     let force = create.force.unwrap_or(false);
-
-    // 已有集跳过：指定集号的剧集/动画任务，媒体库里已经有的集不再重复下载，
-    // 除非 force 强制重新下载替换。一集都不用下时返回 409。补全任务不走这里。
-    if !force && kind != MediaKind::Movie && !episodes.is_empty() {
-        let have = local_episodes(&config.media_root, &title)
-            .map_err(|error| ApiError::internal(format!("读取媒体库失败:{error:#}")))?;
-        episodes.retain(|episode| !have.contains_key(&(*episode as u16)));
-        if episodes.is_empty() {
-            return Err(ApiError::conflict(
-                "episode_exists",
-                "这些集已在媒体库，跳过下载（要替换请带 force）",
-            ));
-        }
-    }
     let episode = if episodes.len() == 1 {
         Some(episodes[0])
     } else {
@@ -347,16 +347,135 @@ fn validate_create(create: TaskCreate, config: &Config) -> Result<TaskRequest, A
         );
     }
 
-    Ok(TaskRequest {
-        title,
-        episode,
-        episodes,
-        kind,
-        decision_strategy: create.decision_strategy,
-        share_url: create.share_url,
-        decision_params: create.decision_params,
-        force,
-    })
+    Ok((
+        TaskRequest {
+            title,
+            episode,
+            episodes,
+            kind,
+            decision_strategy: create.decision_strategy,
+            share_url: create.share_url,
+            decision_params: create.decision_params,
+            force,
+        },
+        create.profile,
+    ))
+}
+
+/// 校验一份完整执行参数。创建、草稿编辑和开始前都走同一份校验。
+fn validate_request(mut req: TaskRequest) -> Result<TaskRequest, ApiError> {
+    req.title = validate_title(&req.title)?;
+    if req.episodes.len() > MAX_BATCH_ITEMS {
+        return Err(ApiError::unprocessable("invalid_field", "episodes 过多")
+            .with_details(field_details("episodes", "超出单次上限")));
+    }
+    for episode in &req.episodes {
+        validate_episode(*episode)?;
+    }
+    req.episodes.sort_unstable();
+    req.episodes.dedup();
+    if req.episodes.len() == 1 {
+        req.episode = req.episodes.first().copied();
+    } else if !req.episodes.is_empty() {
+        req.episode = None;
+    } else if let Some(episode) = req.episode {
+        req.episodes = vec![episode];
+    }
+    if let Some(url) = req
+        .share_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+    {
+        let valid = url::Url::parse(url)
+            .map(|parsed| matches!(parsed.scheme(), "http" | "https"))
+            .unwrap_or(false);
+        if !valid {
+            return Err(ApiError::unprocessable(
+                "invalid_field",
+                "share_url 必须是 http 或 https 链接",
+            )
+            .with_details(field_details("share_url", "不是合法的 http(s) 链接")));
+        }
+    }
+    if req
+        .share_url
+        .as_deref()
+        .is_some_and(|url| url.trim().is_empty())
+    {
+        req.share_url = None;
+    }
+    if let Some(params) = req.decision_params.as_deref() {
+        if params.trim().is_empty() {
+            req.decision_params = None;
+        } else {
+            crate::metadata::explicit_media_id(params).map_err(|error| {
+                ApiError::unprocessable("invalid_field", format!("{error:#}"))
+                    .with_details(field_details("decision_params", "不是合法的参数 JSON"))
+            })?;
+        }
+    }
+    if let Some(strategy) = req.decision_strategy.as_deref() {
+        if strategy.trim().is_empty() {
+            req.decision_strategy = None;
+        } else if strategy.trim() != strategy {
+            req.decision_strategy = Some(strategy.trim().to_string());
+        }
+    }
+    Ok(req)
+}
+
+/// 把草稿编辑补丁合并到现有请求上。缺省字段保持原值，空字符串清空可清空字段。
+fn merge_update(
+    current: &TaskRequest,
+    patch: UpdateTaskRequest,
+) -> Result<(TaskRequest, Option<String>), ApiError> {
+    let mut req = current.clone();
+    if let Some(title) = patch.title {
+        req.title = title;
+    }
+    if let Some(kind) = patch.kind {
+        req.kind = kind;
+    }
+    match patch.episode {
+        Some(None) => {
+            req.episode = None;
+            req.episodes.clear();
+        }
+        Some(Some(episode)) => {
+            req.episode = Some(episode);
+            req.episodes = vec![episode];
+        }
+        None => {}
+    }
+    if let Some(episodes) = patch.episodes {
+        req.episodes = episodes;
+        req.episode = None;
+    }
+    if let Some(strategy) = patch.decision_strategy {
+        req.decision_strategy = strategy.filter(|value| !value.trim().is_empty());
+    }
+    if let Some(share_url) = patch.share_url {
+        req.share_url = (!share_url.trim().is_empty()).then_some(share_url);
+    }
+    if let Some(decision_params) = patch.decision_params {
+        req.decision_params = (!decision_params.trim().is_empty()).then_some(decision_params);
+    }
+    if let Some(force) = patch.force {
+        req.force = force;
+    }
+    Ok((validate_request(req)?, patch.profile))
+}
+
+async fn load_draft_request(app: &AppState, id: &str) -> Result<TaskRecord, ApiError> {
+    let id_owned = id.to_string();
+    let record = app
+        .blocking(move |engine| engine.state.get_task(&id_owned).map_err(ApiError::from))
+        .await?
+        .ok_or_else(|| ApiError::from_task(crate::state::TaskError::NotFound, id))?;
+    if record.schedule != ScheduleStatus::Draft {
+        return Err(ApiError::from_task(crate::state::TaskError::NotDraft, id));
+    }
+    Ok(record)
 }
 
 /// `POST /api/v1/tasks`
@@ -368,16 +487,21 @@ pub async fn create_task(
     let key = idempotency_key(&headers)?;
     idempotent(&app, "POST /api/v1/tasks", key, &body, || async {
         // 读锁在块内释放：RwLockReadGuard 不 Send，不能跨 .await 存活。
-        let request = {
+        let (request, profile) = {
             let config = app
                 .engine
                 .config
                 .read()
                 .map_err(|_| ApiError::internal("读取生效配置失败"))?;
-            validate_create(parse_json(&body)?, &config)?
+            let (request, profile) = validate_create(parse_json(&body)?, &config)?;
+            (validate_request(request)?, profile)
         };
         let record = app
-            .blocking(move |engine| engine.submit_task(request).map_err(ApiError::from))
+            .blocking(move |engine| {
+                engine
+                    .create_draft(request, profile.as_deref())
+                    .map_err(ApiError::from)
+            })
             .await?;
         info!(task_id = %record.id, "任务已创建");
         Reply::json(
@@ -582,6 +706,132 @@ pub async fn cancel_task(
         .await?;
     info!(task_id = %task_id, "任务已取消");
     Ok(Json(TaskView::from(&record)))
+}
+
+/// `PATCH /api/v1/tasks/{task_id}`：编辑草稿的执行参数。入队后返回 409 `task_not_draft`。
+pub async fn update_task(
+    State(app): State<AppState>,
+    ApiPath(task_id): ApiPath<String>,
+    RawBody(body): RawBody,
+) -> Result<Json<TaskView>, ApiError> {
+    let patch: UpdateTaskRequest = parse_json(&body)?;
+    let record = load_draft_request(&app, &task_id).await?;
+    let (request, profile) = merge_update(&record.req, patch)?;
+    let id = task_id.clone();
+    let updated = app
+        .blocking(move |engine| {
+            engine
+                .update_draft(&id, request, profile.as_deref())
+                .map_err(|error| ApiError::from_task(error, &id))
+        })
+        .await?;
+    info!(task_id = %task_id, "草稿已更新");
+    Ok(Json(TaskView::from(&updated)))
+}
+
+/// `POST /api/v1/tasks/{task_id}/start`：显式把草稿入队。重复开始只入队一次。
+pub async fn start_task(
+    State(app): State<AppState>,
+    ApiPath(task_id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let id = task_id.clone();
+    let record = app
+        .blocking(move |engine| {
+            engine.start_task(&id).map_err(|failure| match failure {
+                StartFailure::Rejected(rejected) => match rejected.code {
+                    // 「这些集已在媒体库」是状态冲突，不是字段错误。
+                    "episode_exists" => ApiError::conflict(rejected.code, rejected.message),
+                    _ => ApiError::unprocessable(rejected.code, rejected.message),
+                },
+                StartFailure::Task(error) => ApiError::from_task(error, &id),
+            })
+        })
+        .await?;
+    info!(task_id = %task_id, "任务已开始");
+    Reply::json(
+        StatusCode::ACCEPTED,
+        Some(task_location(&record.id)),
+        &TaskView::from(&record),
+    )
+    .map(IntoResponse::into_response)
+}
+
+/// `POST /api/v1/tasks/{task_id}/unqueue`：取消从未被领取的排队任务。
+pub async fn unqueue_task(
+    State(app): State<AppState>,
+    ApiPath(task_id): ApiPath<String>,
+) -> Result<Json<TaskView>, ApiError> {
+    let id = task_id.clone();
+    let record = app
+        .blocking(move |engine| {
+            engine
+                .unqueue_task(&id)
+                .map_err(|error| ApiError::from_task(error, &id))
+        })
+        .await?;
+    info!(task_id = %task_id, "任务已取消排队");
+    Ok(Json(TaskView::from(&record)))
+}
+
+/// `POST /api/v1/tasks/{task_id}/revert-to-draft`：把取消排队的任务转回草稿。
+pub async fn revert_to_draft(
+    State(app): State<AppState>,
+    ApiPath(task_id): ApiPath<String>,
+) -> Result<Json<TaskView>, ApiError> {
+    let id = task_id.clone();
+    let record = app
+        .blocking(move |engine| {
+            engine
+                .revert_to_draft(&id)
+                .map_err(|error| ApiError::from_task(error, &id))
+        })
+        .await?;
+    info!(task_id = %task_id, "任务已转回草稿");
+    Ok(Json(TaskView::from(&record)))
+}
+
+/// `POST /api/v1/tasks/{task_id}/copy`：复制任务的可编辑输入成新草稿。
+pub async fn copy_task(
+    State(app): State<AppState>,
+    ApiPath(task_id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let id = task_id.clone();
+    let record = app
+        .blocking(move |engine| {
+            engine
+                .copy_to_draft(&id)
+                .map_err(|error| ApiError::from_task(error, &id))
+        })
+        .await?;
+    info!(task_id = %task_id, new_task_id = %record.id, "任务已复制成草稿");
+    Reply::json(
+        StatusCode::CREATED,
+        Some(task_location(&record.id)),
+        &TaskView::from(&record),
+    )
+    .map(IntoResponse::into_response)
+}
+
+/// `POST /api/v1/tasks/{task_id}/metadata/refresh`：重新查询展示元数据。
+pub async fn refresh_metadata(
+    State(app): State<AppState>,
+    ApiPath(task_id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let id = task_id.clone();
+    let record = app
+        .blocking(move |engine| {
+            engine
+                .refresh_metadata(&id)
+                .map_err(|error| ApiError::from_task(error, &id))
+        })
+        .await?;
+    info!(task_id = %task_id, "已重新查询任务元数据");
+    Reply::json(
+        StatusCode::ACCEPTED,
+        Some(task_location(&record.id)),
+        &TaskView::from(&record),
+    )
+    .map(IntoResponse::into_response)
 }
 
 /// `GET /api/v1/tasks/{task_id}/candidates`
@@ -810,8 +1060,11 @@ fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> Bat
             .config
             .read()
             .map_err(|_| ApiError::internal("读取生效配置失败"))?;
-        let request = validate_create(create, &config)?;
-        engine.submit_task(request).map_err(ApiError::from)
+        let (request, profile) = validate_create(create, &config)?;
+        let request = validate_request(request)?;
+        engine
+            .create_draft(request, profile.as_deref())
+            .map_err(ApiError::from)
     });
     match outcome {
         Ok(record) => BatchItemResult::success(index, Some(record.id), StatusCode::CREATED),
@@ -899,31 +1152,39 @@ fn update_one(
     fields: &Map<String, Value>,
 ) -> BatchItemResult {
     let outcome = charge_element(app).and_then(|()| {
-        let title = match fields.get("title") {
-            None => None,
-            Some(Value::String(title)) => Some(validate_title(title)?),
-            Some(_) => {
-                return Err(ApiError::unprocessable(
-                    "invalid_field",
-                    "title 必须是字符串",
-                ));
-            }
+        let patch = UpdateTaskRequest {
+            title: match fields.get("title") {
+                None => None,
+                Some(Value::String(title)) => Some(title.clone()),
+                Some(_) => {
+                    return Err(ApiError::unprocessable(
+                        "invalid_field",
+                        "title 必须是字符串",
+                    ));
+                }
+            },
+            episode: match fields.get("episode") {
+                None => None,
+                Some(value) => {
+                    let number = value
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            ApiError::unprocessable("invalid_field", "episode 必须是非负整数")
+                        })?;
+                    Some(Some(validate_episode(number)?))
+                }
+            },
+            ..UpdateTaskRequest::default()
         };
-        let episode = match fields.get("episode") {
-            None => None,
-            Some(value) => {
-                let number = value
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        ApiError::unprocessable("invalid_field", "episode 必须是非负整数")
-                    })?;
-                Some(validate_episode(number)?)
-            }
-        };
-        engine
+        let record = engine
             .state
-            .edit_task(&id, title.as_deref(), episode)
+            .get_task(&id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::from_task(crate::state::TaskError::NotFound, &id))?;
+        let (request, profile) = merge_update(&record.req, patch)?;
+        engine
+            .update_draft(&id, request, profile.as_deref())
             .map_err(|error| ApiError::from_task(error, &id))
     });
     match outcome {

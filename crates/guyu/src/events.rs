@@ -99,6 +99,9 @@ pub fn event_of(record: &TaskRecord, at: i64) -> TaskEvent {
         step: record.step.clone(),
         step_label: record.step_label.clone(),
         items: record.items.clone(),
+        metadata: (record.metadata.status != guyu_api::MetadataStatus::Idle)
+            .then(|| record.metadata.clone()),
+        actions: record.actions(),
         at,
     }
 }

@@ -1,6 +1,6 @@
 async function startConsole() {
   try {
-    const consoleWasm = await import("./wasm/guyu_console.js");
+    const consoleWasm = await import("./wasm/console.js");
     await consoleWasm.default();
     consoleWasm.start(window.matchMedia("(prefers-color-scheme: dark)").matches);
   } catch (error) {

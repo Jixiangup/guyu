@@ -244,7 +244,7 @@ fn config_table_round_trips() {
 fn task_step_round_trips_onto_the_event() {
     let state = State::open_in_memory().expect("内存状态库");
     let id = state
-        .create_task(&support::task_request("凡人修仙传"))
+        .create_task(&support::task_request("凡人修仙传"), None)
         .expect("创建任务");
     state
         .set_task_step(&id, "transfer-quark")
@@ -261,10 +261,10 @@ fn list_tasks_filters_by_schedule_status() {
 
     let state = State::open_in_memory().expect("内存状态库");
     let queued = state
-        .create_task(&support::task_request("排队"))
+        .create_task(&support::task_request("排队"), None)
         .expect("创建排队任务");
     let failed = state
-        .create_task(&support::task_request("失败"))
+        .create_task(&support::task_request("失败"), None)
         .expect("创建失败任务");
     state
         .update_task(
@@ -292,7 +292,7 @@ fn list_tasks_filters_by_schedule_status() {
     assert_ne!(found[0].id, queued);
 
     let waiting = state
-        .create_task(&support::task_request("等待"))
+        .create_task(&support::task_request("等待"), None)
         .expect("创建等待任务");
     state
         .update_task(
@@ -329,7 +329,7 @@ fn finished_task_marks_every_episode_done() {
     let state = State::open_in_memory().expect("内存状态库");
     let mut request = support::task_request("凡人修仙传");
     request.episodes = vec![1, 2];
-    let id = state.create_task(&request).expect("创建任务");
+    let id = support::create_queued(&state, &request);
     state
         .update_task(
             &id,
@@ -354,7 +354,7 @@ fn one_finished_episode_survives_when_the_task_fails() {
     let state = State::open_in_memory().expect("内存状态库");
     let mut request = support::task_request("凡人修仙传");
     request.episodes = vec![1, 2];
-    let id = state.create_task(&request).expect("创建任务");
+    let id = support::create_queued(&state, &request);
     state
         .set_episode_result(&id, 1, false, None)
         .expect("第 1 集完成");
@@ -383,7 +383,7 @@ fn done_task_keeps_episodes_that_already_failed() {
     let state = State::open_in_memory().expect("内存状态库");
     let mut request = support::task_request("凡人修仙传");
     request.episodes = vec![1, 2];
-    let id = state.create_task(&request).expect("创建任务");
+    let id = support::create_queued(&state, &request);
     state
         .set_episode_result(&id, 2, true, Some("分享内没有第 2 集"))
         .expect("第 2 集失败");

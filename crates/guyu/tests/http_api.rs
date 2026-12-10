@@ -16,6 +16,20 @@ fn new_task(title: &str) -> Value {
     json!({"title": title, "kind": "anime", "episode": 1})
 }
 
+/// 显式开始一条草稿。
+async fn start(app: &axum::Router, id: &str) -> support::Reply {
+    send(
+        app,
+        request(
+            Method::POST,
+            &format!("/api/v1/tasks/{id}/start"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await
+}
+
 // ---------- 健康检查与鉴权 ----------
 
 #[tokio::test]
@@ -126,10 +140,11 @@ async fn create_task_returns_201_with_location() {
     let body = reply.json();
     let id = body["id"].as_str().expect("id 是字符串");
     assert_eq!(reply.header("location"), format!("/api/v1/tasks/{id}"));
-    assert_eq!(body["status"], "queued");
+    assert_eq!(body["status"], "draft");
+    assert_eq!(body["actions"]["edit"], true);
+    assert_eq!(body["actions"]["start"], true);
     assert_eq!(body["episode"], 10);
     assert_eq!(body["episodes"], json!([10]));
-    assert_eq!(body["status"], "queued");
     assert_eq!(body["items"][0]["episode"], 10);
     assert_eq!(body["items"][0]["status"], "pending");
     assert_eq!(body["kind"], "anime");
@@ -632,7 +647,7 @@ async fn retry_partial_requeues_only_failed_episodes() {
     request.episode = None;
     request.episodes = vec![1, 2];
     let state = &h.engine.state;
-    let id = state.create_task(&request).expect("创建多集任务");
+    let id = support::create_queued(state, &request);
     state
         .set_episode_result(&id, 2, true, Some("分享缺集"))
         .expect("记录失败集");
@@ -842,9 +857,10 @@ async fn batch_rejects_whole_request_when_unprocessable() {
 }
 
 #[tokio::test]
-async fn batch_update_edits_only_idle_tasks() {
+async fn batch_update_edits_only_drafts() {
     let h = harness();
-    let queued = seed_task(&h, "旧名", ScheduleStatus::Queued);
+    let draft = seed_task(&h, "旧名", ScheduleStatus::Draft);
+    let queued = seed_task(&h, "排队", ScheduleStatus::Queued);
     let running = seed_task(&h, "跑着", ScheduleStatus::Running);
     let done = seed_task(&h, "完事", ScheduleStatus::Done);
 
@@ -852,7 +868,8 @@ async fn batch_update_edits_only_idle_tasks() {
         &h.app,
         "/api/v1/tasks/batch-update",
         Some(&json!({"items": [
-            {"id": queued, "fields": {"title": "新名", "episode": 5}},
+            {"id": draft, "fields": {"title": "新名", "episode": 5}},
+            {"id": queued, "fields": {"title": "改不了"}},
             {"id": running, "fields": {"title": "改不了"}},
             {"id": done, "fields": {"episode": 1}},
             {"id": "9999", "fields": {"title": "不存在"}},
@@ -868,15 +885,15 @@ async fn batch_update_edits_only_idle_tasks() {
         .iter()
         .map(|r| r["status"].as_u64().unwrap_or(0))
         .collect();
-    assert_eq!(statuses, [200, 409, 409, 404]);
-    assert_eq!(body["results"][1]["error"]["code"], "task_running");
-    assert_eq!(body["results"][2]["error"]["code"], "task_finished");
+    assert_eq!(statuses, [200, 409, 409, 409, 404]);
+    assert_eq!(body["results"][1]["error"]["code"], "task_not_draft");
+    assert_eq!(body["results"][3]["error"]["code"], "task_not_draft");
     assert_eq!(
         body["summary"],
-        json!({"succeeded": 1, "failed": 2, "skipped": 1})
+        json!({"succeeded": 1, "failed": 3, "skipped": 1})
     );
 
-    let edited = get(&h.app, &format!("/api/v1/tasks/{queued}")).await.json();
+    let edited = get(&h.app, &format!("/api/v1/tasks/{draft}")).await.json();
     assert_eq!(edited["title"], "新名");
     assert_eq!(edited["episode"], 5);
 }
@@ -1152,18 +1169,37 @@ async fn events_endpoints_validate_stage_filter() {
 }
 
 #[tokio::test]
-async fn series_task_without_episode_is_rejected_when_no_metadata_plugin() {
+async fn series_task_without_episode_is_rejected_at_start_when_no_metadata_plugin() {
     let h = harness();
 
-    let response = post(
+    // 保存草稿不校验执行环境：草稿先落库，用户还能补集号。
+    let created = post(
         &h.app,
         "/api/v1/tasks",
         Some(&json!({"title": "凡人修仙传", "kind": "anime"})),
     )
     .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let id = created.json()["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
-    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(response.json()["error"]["code"], "episode_required");
+    let started = send(
+        &h.app,
+        request(
+            Method::POST,
+            &format!("/api/v1/tasks/{id}/start"),
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(started.json()["error"]["code"], "episode_required");
+
+    let draft = get(&h.app, &format!("/api/v1/tasks/{id}")).await.json();
+    assert_eq!(draft["status"], "draft");
 }
 
 #[tokio::test]
@@ -1196,17 +1232,22 @@ async fn create_task_skips_existing_episode_unless_force() {
     let config = Config::from_envs(envs).expect("配置应有效");
     let h = harness_from_config(config, BusOptions::default(), None);
 
-    // 已有第 203 集 → 409 episode_exists，不重复下载
+    // 已有第 203 集 → 开始任务时返回 409 episode_exists，草稿保留
     let reply = post(
         &h.app,
         "/api/v1/tasks",
         Some(&json!({"title": "凡人修仙传", "episode": 203})),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert_eq!(reply.error_code(), "episode_exists");
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let id = reply.json()["id"].as_str().unwrap_or_default().to_string();
+    let started = start(&h.app, &id).await;
+    assert_eq!(started.status, StatusCode::CONFLICT);
+    assert_eq!(started.error_code(), "episode_exists");
+    let draft = get(&h.app, &format!("/api/v1/tasks/{id}")).await.json();
+    assert_eq!(draft["status"], "draft");
 
-    // 没有的集照常创建
+    // 没有的集照常开始
     let reply = post(
         &h.app,
         "/api/v1/tasks",
@@ -1214,6 +1255,8 @@ async fn create_task_skips_existing_episode_unless_force() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::CREATED);
+    let id = reply.json()["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(start(&h.app, &id).await.status, StatusCode::ACCEPTED);
 
     // force 跳过检查
     let reply = post(
@@ -1223,6 +1266,8 @@ async fn create_task_skips_existing_episode_unless_force() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::CREATED);
+    let id = reply.json()["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(start(&h.app, &id).await.status, StatusCode::ACCEPTED);
 
     // 电影不受已有集检查影响
     let reply = post(

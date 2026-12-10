@@ -140,7 +140,12 @@ impl HostClient {
         let mut outcome = BatchOutcome::default();
         for (index, item) in parsed.results.into_iter().enumerate() {
             match (item.id, item.error) {
-                (Some(id), _) => outcome.created.push((episodes[index], id)),
+                (Some(id), _) => match self.start_task(&id).await {
+                    Ok(()) => outcome.created.push((episodes[index], id)),
+                    Err(error) => outcome.failures.push(format!(
+                        "任务 {id} 开始失败：{error:#}；草稿已保存，可在控制台任务 {id} 里修正后重新开始"
+                    )),
+                },
                 (None, Some(error)) => outcome.failures.push(format!(
                     "第 {} 项创建失败：{}",
                     index + 1,
@@ -156,6 +161,23 @@ impl HostClient {
             }
         }
         Ok(outcome)
+    }
+
+    /// `POST /api/v1/tasks/{task_id}/start`：显式开始一条草稿。
+    pub async fn start_task(&self, task_id: &str) -> Result<()> {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/tasks/{task_id}/start", self.base))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .with_context(|| format!("连不上宿主（{}）", self.base))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!("宿主返回 {status}：{}", truncate(&body, 200));
+        }
+        Ok(())
     }
 
     /// `GET /api/v1/tasks?limit=100`：最近一页任务，按创建时间倒序。

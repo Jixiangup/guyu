@@ -227,7 +227,7 @@ async fn create_range(context: &Context<AppState>, request: XzRequest) -> anyhow
         Ok(outcome) => {
             state.tracker.set_chat(chat.id);
             let mut lines = vec![format!(
-                "已创建 {} 个任务：{}",
+                "已创建并开始 {} 个任务：{}",
                 outcome.created.len(),
                 describe_request(&request)
             )];

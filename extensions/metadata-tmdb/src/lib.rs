@@ -1,16 +1,15 @@
-//! metadata-tmdb：从 TMDb 查一部剧已经播出到第几集，用来算出「还缺哪几集」。
+//! metadata-tmdb：用 TMDb 补全任务的展示元数据，并查出剧集已播出到第几集。
 //!
-//! 流程：
-//! 1. 按剧名 `GET /3/search/tv` 找到剧（`params` 里给了 `{"tmdb_id": N}` 就直接用，不再搜索）；
-//! 2. `GET /3/tv/{id}` 取 `last_episode_to_air`，它就是「已播出的最新一集」，所以不需要时钟；
-//! 3. `GET /3/tv/{id}/season/1` 取第一季的集列表。宿主的媒体库统一放 `Season 01`，
-//!    分享里的文件名也是累计集号（`S01E203`），与 TMDb 第一季的编号一致。
+//! 剧集和动画查 `/3/search/tv`，电影查 `/3/search/movie`；`params` 里给了
+//! `{"tmdb_id": N}` 就直接按 ID 取详情，不再搜索。剧集还会取第一季的集列表用于自动补全；
+//! 电影的集数字段为空。
 //!
-//! 搜不到明确匹配的剧时返回错误，而不是退而求其次选第一条：选错剧会把别的剧的集号当缺集去补。
+//! 名称没有明确匹配时返回 `no-match`，而不是退而求其次选第一条：选错剧会把别的剧的
+//! 集号当缺集去补。接口或凭据错误才返回失败。
 
 use guyu_extension_api as guyu;
 
-use guyu::abi::types::{MediaKind, SeriesInfo, StepOutput};
+use guyu::abi::types::{LookupStatus, MediaInfo, MediaKind, StepOutput};
 use guyu::abi::{http, kv, log};
 use guyu::{CallContext, StepInput, StepResult};
 use serde_json::Value;
@@ -20,6 +19,8 @@ struct Component;
 
 /// 默认接口地址；`TMDB_BASE_URL` 可改成镜像或代理。
 pub const DEFAULT_BASE: &str = "https://api.themoviedb.org";
+/// 默认海报地址前缀；`TMDB_IMAGE_BASE` 可改成镜像。
+pub const DEFAULT_IMAGE_BASE: &str = "https://image.tmdb.org/t/p/w342";
 const ANIMATION_GENRE_ID: i64 = 16;
 
 /// TMDb 有两种凭据：v3 的 32 位 api_key（放查询参数），v4 的读取令牌（JWT，放请求头）。
@@ -85,6 +86,69 @@ pub fn pick_show(results: &Value, title: &str, anime: bool) -> Option<(u64, Stri
         }
     }
     best.map(|(_, id, name)| (id, name))
+}
+
+/// 从电影搜索结果里选出最像的一部，返回 `(id, 名称)`。规则与 [`pick_show`] 相同，
+/// 只是电影用 `title` / `original_title`，且没有动画分类参与。
+pub fn pick_movie(results: &Value, title: &str) -> Option<(u64, String)> {
+    let wanted = normalize(title);
+    if wanted.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<((u8, usize), u64, String)> = None;
+    for (index, movie) in results.as_array()?.iter().enumerate() {
+        let id = movie.get("id").and_then(Value::as_u64)?;
+        let name = movie
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let original = movie
+            .get("original_title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let names = [normalize(name), normalize(original)];
+        let name_rank = if names.iter().any(|n| *n == wanted) {
+            0
+        } else if names.iter().any(|n| !n.is_empty() && n.contains(&wanted)) {
+            1
+        } else {
+            continue;
+        };
+        let rank = (name_rank, index);
+        if best.as_ref().is_none_or(|(current, _, _)| rank < *current) {
+            best = Some((rank, id, name.to_string()));
+        }
+    }
+    best.map(|(_, id, name)| (id, name))
+}
+
+/// 从详情的 `poster_path` 拼出可展示的海报地址。
+pub fn poster_url(image_base: &str, details: &Value) -> Option<String> {
+    let path = details.get("poster_path").and_then(Value::as_str)?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}/{}",
+        image_base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ))
+}
+
+/// 从 `first_air_date` / `release_date` 取发行年份。
+pub fn release_year(details: &Value, field: &str) -> Option<u32> {
+    let date = details.get(field).and_then(Value::as_str)?;
+    date.get(..4)?.parse::<u32>().ok()
+}
+
+fn text(details: &Value, field: &str) -> Option<String> {
+    details
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// 详情里的 `last_episode_to_air` → `(季, 集)`。
@@ -180,61 +244,182 @@ fn get_json(
     serde_json::from_slice(&response.body).map_err(|_| "TMDb 返回了无法识别的响应".to_string())
 }
 
-fn lookup(title: String, kind: MediaKind, params: String) -> Result<SeriesInfo, String> {
+/// 元数据源名称，展示在任务详情里。
+const SOURCE: &str = "tmdb";
+
+fn parse_override(params: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(params)
+        .ok()
+        .and_then(|value| value.get("tmdb_id")?.as_u64())
+}
+
+fn no_match(kind: MediaKind, title: &str) -> MediaInfo {
+    log::info(&format!(
+        "metadata-tmdb：{title} 没有匹配的{}",
+        kind_label(kind)
+    ));
+    MediaInfo {
+        status: LookupStatus::NoMatch,
+        source: SOURCE.to_string(),
+        media_id: String::new(),
+        title: title.to_string(),
+        year: None,
+        overview: None,
+        poster_url: None,
+        latest_aired: None,
+        aired: Vec::new(),
+    }
+}
+
+fn kind_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Movie => "电影",
+        MediaKind::Tv | MediaKind::Anime => "剧集",
+    }
+}
+
+fn lookup(title: String, kind: MediaKind, params: String) -> Result<MediaInfo, String> {
     let cfg = config();
     let key = env_value(&cfg, "TMDB_API_KEY")
         .ok_or_else(|| "未配置 TMDB_API_KEY（TMDb 的 API Key 或 v4 读取令牌）".to_string())?;
     let base = env_value(&cfg, "TMDB_BASE_URL").unwrap_or_else(|| DEFAULT_BASE.to_string());
+    let image_base =
+        env_value(&cfg, "TMDB_IMAGE_BASE").unwrap_or_else(|| DEFAULT_IMAGE_BASE.to_string());
     let language = env_value(&cfg, "TMDB_LANGUAGE").unwrap_or_else(|| "zh-CN".to_string());
     let credential = credential(&key);
+    let overridden = parse_override(&params);
 
-    let overridden = serde_json::from_str::<Value>(&params)
-        .ok()
-        .and_then(|value| value.get("tmdb_id")?.as_u64());
-    let (id, name) = match overridden {
-        Some(id) => (id, title.clone()),
+    if kind == MediaKind::Movie {
+        lookup_movie(
+            &base,
+            &image_base,
+            &credential,
+            &language,
+            &title,
+            overridden,
+        )
+    } else {
+        lookup_show(
+            &base,
+            &image_base,
+            &credential,
+            &language,
+            &title,
+            kind,
+            overridden,
+        )
+    }
+}
+
+fn lookup_show(
+    base: &str,
+    image_base: &str,
+    credential: &Credential,
+    language: &str,
+    title: &str,
+    kind: MediaKind,
+    overridden: Option<u64>,
+) -> Result<MediaInfo, String> {
+    let id = match overridden {
+        Some(id) => id,
         None => {
             let found = get_json(
-                &base,
-                &credential,
+                base,
+                credential,
                 "/3/search/tv",
-                &[("query", title.as_str()), ("language", language.as_str())],
+                &[("query", title), ("language", language)],
             )?;
             let results = found.get("results").cloned().unwrap_or(Value::Null);
-            pick_show(&results, &title, matches!(kind, MediaKind::Anime)).ok_or_else(|| {
-                    format!(
-                        "TMDb 上没有名称匹配「{title}」的剧；可在任务的 decision_params 里用 {{\"tmdb_id\": 数字}} 指定"
-                    )
-                })?
+            match pick_show(&results, title, matches!(kind, MediaKind::Anime)) {
+                Some((id, _)) => id,
+                None => return Ok(no_match(kind, title)),
+            }
         }
     };
-    log::info(&format!("metadata-tmdb：{title} → TMDb {id}（{name}）"));
+    log::info(&format!("metadata-tmdb：{title} → TMDb 剧集 {id}"));
 
     let details = get_json(
-        &base,
-        &credential,
+        base,
+        credential,
         &format!("/3/tv/{id}"),
-        &[("language", language.as_str())],
+        &[("language", language)],
     )?;
+    let matched_title = text(&details, "name")
+        .or_else(|| text(&details, "original_name"))
+        .unwrap_or_else(|| title.to_string());
     let last = last_episode_to_air(&details);
     let season = get_json(
-        &base,
-        &credential,
+        base,
+        credential,
         &format!("/3/tv/{id}/season/1"),
-        &[("language", language.as_str())],
+        &[("language", language)],
     )?;
     let aired = aired_episodes(&season, last);
-    let Some(latest) = aired.last().copied() else {
-        return Err(format!("TMDb {id}（{name}）的第一季还没有已播出的集"));
-    };
-    log::info(&format!(
-        "metadata-tmdb：TMDb {id} 第一季已播出 {} 集，最新第 {latest} 集",
-        aired.len()
-    ));
-    Ok(SeriesInfo {
-        name,
-        latest_aired: latest,
+    let latest_aired = aired.last().copied();
+    if let Some(latest) = latest_aired {
+        log::info(&format!(
+            "metadata-tmdb：TMDb 剧集 {id} 第一季已播出 {} 集，最新第 {latest} 集",
+            aired.len()
+        ));
+    }
+    Ok(MediaInfo {
+        status: LookupStatus::Matched,
+        source: SOURCE.to_string(),
+        media_id: id.to_string(),
+        title: matched_title,
+        year: release_year(&details, "first_air_date"),
+        overview: text(&details, "overview"),
+        poster_url: poster_url(image_base, &details),
+        latest_aired,
         aired,
+    })
+}
+
+fn lookup_movie(
+    base: &str,
+    image_base: &str,
+    credential: &Credential,
+    language: &str,
+    title: &str,
+    overridden: Option<u64>,
+) -> Result<MediaInfo, String> {
+    let id = match overridden {
+        Some(id) => id,
+        None => {
+            let found = get_json(
+                base,
+                credential,
+                "/3/search/movie",
+                &[("query", title), ("language", language)],
+            )?;
+            let results = found.get("results").cloned().unwrap_or(Value::Null);
+            match pick_movie(&results, title) {
+                Some((id, _)) => id,
+                None => return Ok(no_match(MediaKind::Movie, title)),
+            }
+        }
+    };
+    log::info(&format!("metadata-tmdb：{title} → TMDb 电影 {id}"));
+
+    let details = get_json(
+        base,
+        credential,
+        &format!("/3/movie/{id}"),
+        &[("language", language)],
+    )?;
+    let matched_title = text(&details, "title")
+        .or_else(|| text(&details, "original_title"))
+        .unwrap_or_else(|| title.to_string());
+    Ok(MediaInfo {
+        status: LookupStatus::Matched,
+        source: SOURCE.to_string(),
+        media_id: id.to_string(),
+        title: matched_title,
+        year: release_year(&details, "release_date"),
+        overview: text(&details, "overview"),
+        poster_url: poster_url(image_base, &details),
+        latest_aired: None,
+        aired: Vec::new(),
     })
 }
 
@@ -248,7 +433,7 @@ impl guyu::Extension for Component {
             return Ok(StepResult::Failed("metadata-tmdb 只接受 query".into()));
         };
         match lookup(query.title, query.kind, query.params) {
-            Ok(info) => Ok(StepResult::Done(StepOutput::Series(info))),
+            Ok(info) => Ok(StepResult::Done(StepOutput::Media(info))),
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }

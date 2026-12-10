@@ -9,6 +9,8 @@ mod app;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
 mod extensions;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http_client;
 mod settings;
 mod store;
 #[cfg(target_arch = "wasm32")]

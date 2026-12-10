@@ -168,13 +168,16 @@ pub fn candidate(id: &str) -> Candidate {
     }
 }
 
+/// 新建草稿并直接入队，模拟用户已经点过「开始任务」。
+pub fn create_queued(state: &State, request: &TaskRequest) -> String {
+    let id = state.create_task(request, None).expect("建任务应成功");
+    state.start_task(&id).expect("入队应成功");
+    id
+}
+
 /// 直接建一个任务并推到指定阶段，绕过需要真实扩展的管线。
 pub fn seed_task(harness: &Harness, title: &str, schedule: ScheduleStatus) -> String {
-    let id = harness
-        .engine
-        .state
-        .create_task(&task_request(title))
-        .expect("建任务应成功");
+    let id = create_queued(&harness.engine.state, &task_request(title));
     if schedule != ScheduleStatus::Queued {
         harness
             .engine

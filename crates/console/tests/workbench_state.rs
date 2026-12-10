@@ -1,10 +1,10 @@
 //! 工作台纯状态逻辑：标签历史、批量作用范围、筛选与格式化。
 
-use guyu_api::{CatalogVersion, MediaKind, RunStatus, TaskRow};
-use guyu_console::workbench::state::{
+use console::workbench::state::{
     TabId, TabSet, TaskFilter, accept_catalog_snapshot, can_cancel, can_delete, can_retry,
-    context_targets, filter_tasks, format_bytes, format_host_time,
+    context_targets, filter_tasks, format_bytes, format_host_time, parse_episodes_input,
 };
+use guyu_api::{CatalogVersion, MediaKind, RunStatus, TaskRow};
 
 fn task(id: &str, status: RunStatus) -> TaskRow {
     TaskRow {
@@ -24,6 +24,13 @@ fn task(id: &str, status: RunStatus) -> TaskRow {
         step_label: None,
         created_at: 0,
         updated_at: 0,
+        profile: String::new(),
+        share_url: None,
+        decision_strategy: None,
+        decision_params: None,
+        force: false,
+        metadata: None,
+        actions: guyu_api::TaskActions::default(),
     }
 }
 
@@ -84,16 +91,14 @@ fn tabs_track_history_and_skip_closed_documents() {
 }
 
 #[test]
-fn repeated_documents_reuse_tabs_and_settings_is_singleton() {
+fn repeated_documents_reuse_tabs() {
     let mut tabs = TabSet::new();
     tabs.open(TabId::Store);
     tabs.open(TabId::StoreDetail("one".to_owned()));
     assert!(!tabs.open(TabId::StoreDetail("one".to_owned())));
     tabs.open(TabId::StoreDetail("two".to_owned()));
     assert_eq!(tabs.len(), 3, "不同商店详情各自有标签");
-    tabs.open(TabId::Settings);
-    assert!(!tabs.open(TabId::Settings));
-    assert_eq!(tabs.len(), 4);
+    assert!(!tabs.open(TabId::Store), "商店列表只有一个标签");
 }
 
 #[test]
@@ -101,23 +106,23 @@ fn formats_bytes_and_host_time() {
     assert_eq!(format_bytes(512), "512 B");
     assert_eq!(format_bytes(1536), "1.5 KiB");
     assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MiB");
-    assert_eq!(format_host_time(0).len() >= 19, true);
+    assert!(format_host_time(0).len() >= 19);
     assert_eq!(format_host_time(i64::MAX), "—");
 }
 
 #[test]
 fn close_right_and_close_other_keep_active_consistent() {
     let mut tabs = TabSet::new();
-    tabs.open(TabId::Settings);
+    tabs.open(TabId::Store);
     tabs.open(TabId::Task("a".to_owned()));
     tabs.open(TabId::Task("b".to_owned()));
     tabs.activate(0);
     tabs.close_right(1);
     assert_eq!(tabs.len(), 2);
-    assert_eq!(tabs.active(), Some(&TabId::Settings));
+    assert_eq!(tabs.active(), Some(&TabId::Store));
     tabs.close_other(0);
     assert_eq!(tabs.len(), 1);
-    assert_eq!(tabs.active(), Some(&TabId::Settings));
+    assert_eq!(tabs.active(), Some(&TabId::Store));
 }
 
 #[test]
@@ -156,4 +161,346 @@ fn catalog_snapshots_dedupe_within_an_instance_and_accept_a_new_one() {
             revision: 1,
         }
     ));
+}
+
+/// 控制台用到、但不在组件默认图标集里的图标必须在桌面资源源里可加载。
+#[test]
+fn desktop_assets_cover_console_icons() {
+    let icon_paths = [
+        "icons/activity.svg",
+        "icons/arrow-right-to-line.svg",
+        "icons/columns-2.svg",
+        "icons/film.svg",
+        "icons/plug.svg",
+        "icons/server.svg",
+        "icons/store.svg",
+        "icons/trash.svg",
+        "icons/x.svg",
+    ];
+    for path in icon_paths {
+        assert!(
+            console::workbench::assets::DesktopAssets::has(path),
+            "桌面资源源缺少 {path}"
+        );
+    }
+    // 默认图标集仍然可用。
+    assert!(console::workbench::assets::DesktopAssets::has(
+        "icons/search.svg"
+    ));
+}
+
+#[test]
+fn connection_origin_requires_http_without_extras() {
+    use console::workbench::state::{OriginError, parse_connection_origin};
+
+    assert_eq!(
+        parse_connection_origin("http://127.0.0.1:5266").unwrap(),
+        "http://127.0.0.1:5266"
+    );
+    assert_eq!(
+        parse_connection_origin("  https://example.com/  ").unwrap(),
+        "https://example.com"
+    );
+    assert_eq!(
+        parse_connection_origin("ftp://example.com"),
+        Err(OriginError::Scheme)
+    );
+    assert_eq!(
+        parse_connection_origin("not a url"),
+        Err(OriginError::Malformed)
+    );
+    assert_eq!(
+        parse_connection_origin("http://user:pass@example.com"),
+        Err(OriginError::Credentials)
+    );
+    assert_eq!(
+        parse_connection_origin("http://example.com/api"),
+        Err(OriginError::Path)
+    );
+    assert_eq!(
+        parse_connection_origin("http://example.com/?a=1"),
+        Err(OriginError::Query)
+    );
+    assert_eq!(
+        parse_connection_origin("http://example.com/#x"),
+        Err(OriginError::Fragment)
+    );
+}
+
+#[test]
+fn connection_names_normalize_and_reject_duplicates() {
+    use console::workbench::state::{
+        MAX_CONNECTION_NAME_CHARS, NameProblem, connection_name_len, normalize_connection_name,
+        validate_connection_name,
+    };
+
+    assert_eq!(normalize_connection_name("  本机  "), "本机");
+    // NFKC：全角字母折叠成半角。
+    assert_eq!(normalize_connection_name("ＡＢＣ"), "ABC");
+    assert_eq!(connection_name_len("本机"), 2);
+    assert_eq!(connection_name_len("👨‍👩‍👧"), 1, "字素簇按 1 个可见字符计");
+
+    let existing = ["本机", "Media Server"];
+    assert!(validate_connection_name("", existing.iter().copied()).is_ok());
+    assert_eq!(
+        validate_connection_name("本机", existing.iter().copied()),
+        Err(NameProblem::Duplicate)
+    );
+    assert_eq!(
+        validate_connection_name("  media server ", existing.iter().copied()),
+        Err(NameProblem::Duplicate),
+        "去空白与大小写无关判重"
+    );
+    assert_eq!(
+        validate_connection_name("ＭＥＤＩＡ ＳＥＲＶＥＲ", existing.iter().copied()),
+        Err(NameProblem::Duplicate),
+        "NFKC 后判重"
+    );
+    let too_long: String = "机".repeat(MAX_CONNECTION_NAME_CHARS + 1);
+    assert_eq!(
+        validate_connection_name(&too_long, existing.iter().copied()),
+        Err(NameProblem::TooLong)
+    );
+}
+
+#[test]
+fn auto_and_unique_connection_names_stay_within_limit() {
+    use console::workbench::state::{
+        MAX_CONNECTION_NAME_CHARS, auto_connection_name, connection_name_len,
+        unique_connection_name,
+    };
+
+    assert_eq!(
+        auto_connection_name("http://127.0.0.1:5266", std::iter::empty()),
+        "本机"
+    );
+    assert_eq!(
+        auto_connection_name("http://localhost:5266", std::iter::empty()),
+        "本机"
+    );
+    assert_eq!(
+        auto_connection_name("https://media.example.com", std::iter::empty()),
+        "media.example.com"
+    );
+
+    let existing = ["本机"];
+    assert_eq!(
+        auto_connection_name("http://127.0.0.1:5266", existing.iter().copied()),
+        "本机 2"
+    );
+    let existing = ["本机", "本机 2"];
+    assert_eq!(
+        auto_connection_name("http://127.0.0.1:5266", existing.iter().copied()),
+        "本机 3"
+    );
+
+    let long_host = format!("https://{}.example.com", "a".repeat(40));
+    let generated = auto_connection_name(&long_host, std::iter::empty());
+    assert_eq!(
+        connection_name_len(&generated),
+        8,
+        "超长主机名回落到 8 位随机名"
+    );
+    assert!(
+        generated
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    );
+
+    let base = "长".repeat(MAX_CONNECTION_NAME_CHARS);
+    let unique = unique_connection_name(
+        &base,
+        ["长".repeat(MAX_CONNECTION_NAME_CHARS)]
+            .iter()
+            .map(String::as_str),
+    );
+    assert!(connection_name_len(&unique) <= MAX_CONNECTION_NAME_CHARS);
+    assert!(unique.ends_with(" 2"));
+}
+
+#[test]
+fn bounded_log_keeps_stable_ids_and_evicts_oldest() {
+    use console::workbench::state::BoundedLog;
+
+    let mut log: BoundedLog<u64> = BoundedLog::with_capacity(3);
+    let ids: Vec<u64> = (0..5).map(|_| log.push(|id| id)).collect();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5], "ID 单调递增");
+    assert_eq!(log.len(), 3);
+    assert_eq!(log.get(0).map(|entry| **entry), Some(3), "淘汰最旧的记录");
+    assert_eq!(log.get(2).map(|entry| **entry), Some(5));
+    let revision = log.revision();
+    log.clear();
+    assert!(log.is_empty());
+    assert!(log.revision() > revision, "清空后修订号变化");
+    let next = log.push(|id| id);
+    assert_eq!(next, 6, "清空后 ID 不重用");
+}
+
+#[test]
+fn log_anchor_resolves_by_id_not_index() {
+    use console::workbench::state::{AnchorOutcome, resolve_anchor};
+
+    let ids = [10, 11, 12, 13];
+    assert_eq!(resolve_anchor(&ids, Some(12)), AnchorOutcome::Found(2));
+    assert_eq!(resolve_anchor(&ids, Some(99)), AnchorOutcome::Evicted);
+    assert_eq!(resolve_anchor(&ids, None), AnchorOutcome::Missing);
+    assert_eq!(resolve_anchor(&[], Some(10)), AnchorOutcome::Missing);
+    // 淘汰之后锚点缺失，解析为 Evicted，由视图回到最旧位置。
+    let remaining = [12, 13];
+    assert_eq!(resolve_anchor(&remaining, Some(10)), AnchorOutcome::Evicted);
+}
+
+#[test]
+fn level_filter_and_labels() {
+    use console::workbench::state::{EventLevel, LevelFilter};
+
+    assert!(LevelFilter::All.matches(EventLevel::Debug));
+    assert!(!LevelFilter::Warn.matches(EventLevel::Info));
+    assert!(LevelFilter::Warn.matches(EventLevel::Error));
+    assert!(!LevelFilter::Error.matches(EventLevel::Warn));
+    assert_eq!(LevelFilter::All.label(), "全部");
+    assert_eq!(EventLevel::Error.label(), "错误");
+}
+
+#[test]
+fn log_view_filters_by_level_and_task_after_eviction() {
+    use console::workbench::state::{
+        BoundedLog, EventLevel, LevelFilter, TaskLogEntry, filter_task_log,
+    };
+
+    let mut log: BoundedLog<TaskLogEntry> = BoundedLog::with_capacity(4);
+    for index in 0..6u64 {
+        let level = if index % 2 == 0 {
+            EventLevel::Error
+        } else {
+            EventLevel::Info
+        };
+        log.push(move |id| TaskLogEntry {
+            id,
+            at: index as i64,
+            task_id: Some(if index < 4 { "a" } else { "b" }.to_owned()),
+            level,
+            text: format!("event {index}"),
+        });
+    }
+    // 上限 4：最旧两条已被淘汰，保留 id=3..6。
+    let errors = filter_task_log(&log, LevelFilter::Error, None);
+    assert_eq!(
+        errors.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        vec![3, 5]
+    );
+    let task_b = filter_task_log(&log, LevelFilter::All, Some("b"));
+    assert_eq!(
+        task_b.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        vec![5, 6]
+    );
+    let task_a_errors = filter_task_log(&log, LevelFilter::Error, Some("a"));
+    assert_eq!(
+        task_a_errors
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(filter_task_log(&log, LevelFilter::All, Some("gone")).is_empty());
+}
+
+#[test]
+fn page_responses_are_dropped_for_old_connections_or_epochs() {
+    use console::workbench::state::{cursor_advanced, page_response_applies};
+
+    assert!(page_response_applies(3, 2, 3, 2));
+    assert!(
+        !page_response_applies(3, 2, 4, 2),
+        "切换宿主后旧分页响应必须丢弃"
+    );
+    assert!(
+        !page_response_applies(3, 2, 3, 3),
+        "刷新列表后旧分页响应必须丢弃"
+    );
+
+    assert!(cursor_advanced("a", Some("b")));
+    assert!(!cursor_advanced("a", Some("a")), "游标未推进时停止加载");
+    assert!(
+        cursor_advanced("a", None),
+        "没有下一页是一次正常推进（到末尾）"
+    );
+}
+
+#[test]
+fn setting_page_icons_resolve_in_desktop_assets() {
+    // 设置页用到的图标必须落在资源源里，否则窗口里会显示空白。
+    for path in ["icons/bell.svg", "icons/moon.svg", "icons/server.svg"] {
+        assert!(
+            console::workbench::assets::DesktopAssets::has(path),
+            "桌面资源源缺少 {path}"
+        );
+    }
+}
+
+#[test]
+fn system_notifications_only_follow_real_state_changes() {
+    use console::workbench::state::{notify_status, should_notify_status};
+    use guyu_api::RunStatus;
+
+    // 只有结束与等待选择才值得通知。
+    assert_eq!(notify_status(RunStatus::Done), Some("任务完成"));
+    assert_eq!(notify_status(RunStatus::Failed), Some("任务失败"));
+    assert_eq!(notify_status(RunStatus::Partial), Some("任务失败"));
+    assert_eq!(notify_status(RunStatus::Parked), Some("任务等待选择"));
+    assert_eq!(notify_status(RunStatus::Running), None);
+    assert_eq!(notify_status(RunStatus::Queued), None);
+    assert_eq!(notify_status(RunStatus::Cancelled), None);
+
+    let started = 1_000;
+    assert!(should_notify_status(
+        Some(RunStatus::Running),
+        RunStatus::Failed,
+        started + 5,
+        started
+    ));
+    // 状态没变（重连回放同一快照）不重复通知。
+    assert!(!should_notify_status(
+        Some(RunStatus::Failed),
+        RunStatus::Failed,
+        started + 5,
+        started
+    ));
+    // 连接建立之前的历史事件不通知。
+    assert!(!should_notify_status(
+        Some(RunStatus::Running),
+        RunStatus::Done,
+        started - 1,
+        started
+    ));
+    // 逐秒进度不通知。
+    assert!(!should_notify_status(
+        Some(RunStatus::Running),
+        RunStatus::Running,
+        started + 5,
+        started
+    ));
+}
+
+#[test]
+fn episode_input_accepts_ranges_and_separators() {
+    assert_eq!(parse_episodes_input("203").unwrap(), vec![203]);
+    assert_eq!(parse_episodes_input("1-3,7").unwrap(), vec![1, 2, 3, 7]);
+    assert_eq!(parse_episodes_input("3，2、1").unwrap(), vec![1, 2, 3]);
+    assert_eq!(parse_episodes_input("  ").unwrap(), Vec::<u32>::new());
+    assert!(parse_episodes_input("5-3").is_err());
+    assert!(parse_episodes_input("abc").is_err());
+    assert!(parse_episodes_input("10000").is_err());
+}
+
+#[test]
+fn draft_filter_keeps_drafts_out_of_active_and_queued_counts() {
+    let rows = vec![
+        task("draft", RunStatus::Draft),
+        task("queued", RunStatus::Queued),
+        task("running", RunStatus::Running),
+    ];
+    assert_eq!(filter_tasks(&rows, TaskFilter::Draft, "").len(), 1);
+    assert_eq!(filter_tasks(&rows, TaskFilter::Active, "").len(), 2);
+    assert_eq!(TaskFilter::ALL.len(), 6);
 }

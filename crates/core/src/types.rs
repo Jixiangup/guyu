@@ -88,12 +88,32 @@ pub struct PublishedFile {
     pub size: u64,
 }
 
-/// 剧集元数据：某部剧已播出到第几集
+/// 元数据查询结果的性质。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupStatus {
+    /// 数据源找到了匹配。
+    Matched,
+    /// 数据源确认没有匹配。
+    NoMatch,
+}
+
+/// 媒体元数据（metadata 扩展返回）：展示字段加自动补全需要的已播集数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeriesInfo {
-    pub name: String,
-    pub latest_aired: u32,
-    /// 已播出的全部集号，升序
+pub struct MediaInfo {
+    pub status: LookupStatus,
+    /// 数据源名称，例如 `tmdb`。
+    pub source: String,
+    /// 数据源里的稳定媒体 ID。
+    pub media_id: String,
+    /// 数据源里匹配到的标题。
+    pub title: String,
+    pub year: Option<u32>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    /// 已播出的最新一集（累计集号）；电影为空。
+    pub latest_aired: Option<u32>,
+    /// 已播出的全部集号，升序。
     pub aired: Vec<u32>,
 }
 

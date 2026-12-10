@@ -110,7 +110,7 @@ jobs:
           curl -fsS -H "$auth" http://127.0.0.1:5266/api/v1/extensions | jq -e '.items | any(.name == "search-pansou")'
           "${compose[@]}" --profile console up -d --pull never
           curl -fsS --retry 15 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/ -o /dev/null
-          curl -fsSI http://127.0.0.1:8080/wasm/guyu_console_bg.wasm | awk 'tolower($0) ~ /^content-type: application\/wasm/ {found=1} END {exit !found}'
+          curl -fsSI http://127.0.0.1:8080/wasm/console_bg.wasm | awk 'tolower($0) ~ /^content-type: application\/wasm/ {found=1} END {exit !found}'
           curl -fsS -H "$auth" http://127.0.0.1:8080/api/v1/extensions | jq -e '.items | any(.name == "search-pansou")'
           stream_status=0
           curl -fsSN --max-time 25 -H "$auth" http://127.0.0.1:8080/api/v1/events/stream > "$RUNNER_TEMP/guyu-events" || stream_status=$?

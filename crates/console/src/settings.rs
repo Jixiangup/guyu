@@ -27,6 +27,9 @@ struct Setting {
 
 pub(crate) struct Settings {
     client: Client,
+    /// 嵌入设置窗口时只渲染表单，不重复页面标题与桌面版本分组。
+    #[cfg(not(target_arch = "wasm32"))]
+    panel_mode: bool,
     fields: Vec<Setting>,
     profile: Entity<TextareaState>,
     config: Option<ConfigView>,
@@ -69,6 +72,8 @@ impl Settings {
         let profile = cx.new(|cx| TextareaState::new(window, cx));
         let mut settings = Self {
             client,
+            #[cfg(not(target_arch = "wasm32"))]
+            panel_mode: false,
             fields,
             profile,
             config: None,
@@ -85,10 +90,13 @@ impl Settings {
         settings
     }
 
-    /// 按当前连接重新读取配置与默认方案，供工作台标签刷新使用。
+    /// 嵌入设置窗口时隐藏页面标题，只保留宿主设置表单。
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load(window, cx);
+    pub(crate) fn set_panel_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.panel_mode != enabled {
+            self.panel_mode = enabled;
+            cx.notify();
+        }
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,16 +345,21 @@ impl Render for Settings {
         });
         let theme = WorkbenchTheme::get(cx);
         #[cfg(not(target_arch = "wasm32"))]
-        let desktop = Some(self.update_section(cx));
+        let panel_mode = self.panel_mode;
+        #[cfg(target_arch = "wasm32")]
+        let panel_mode = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let desktop = (!panel_mode).then(|| self.update_section(cx));
         #[cfg(target_arch = "wasm32")]
         let desktop = None::<gpui_kit::Div>;
-        v_flex()
+        let mut content = v_flex()
             .w_full()
             .min_w_0()
             .gap(px(14.))
             .max_w(px(760.))
-            .children(desktop)
-            .child(
+            .children(desktop);
+        if !panel_mode {
+            content = content.child(
                 v_flex()
                     .w_full()
                     .gap(px(6.))
@@ -366,7 +379,9 @@ impl Render for Settings {
                             .text_color(theme.muted)
                             .child("这里的配置会写入当前连接的宿主，凭据只显示留空状态。"),
                     ),
-            )
+            );
+        }
+        content
             .children(
                 self.error
                     .as_ref()

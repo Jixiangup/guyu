@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version = "1.100"
-publish.workspace = true
+# 控制台不发布到 crates.io：WASM 产物只作为站点的静态资源。
+publish = false
 
 [lib]
-name = "guyu_console"
+name = "console"
 path = "src/console.rs"
 crate-type = ["rlib", "cdylib"]
 
@@ -16,16 +17,20 @@ name = "guyu-console"
 path = "src/main.rs"
 
 [dependencies]
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["io"] }
 guyu-api.workspace = true
 guyu-client.workspace = true
 guyu-ui.workspace = true
 serde_json.workspace = true
 time.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
 tracing.workspace = true
 uuid = { version = "1", features = ["v4", "js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+anyhow.workspace = true
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true

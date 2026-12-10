@@ -75,6 +75,9 @@ pub async fn serve(config: Config, engine: Arc<Engine>) -> Result<()> {
             )
         })?;
     info!("HTTP 服务监听 http://{}", config.listen_addr);
+    engine
+        .recover_interrupted_metadata()
+        .context("恢复中断的元数据查询失败")?;
     spawn_worker(engine.clone())?;
 
     let app = router(AppState::new(engine, bus.clone(), global_webhook));

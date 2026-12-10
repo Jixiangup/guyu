@@ -121,7 +121,7 @@ paths:
           required: false
           schema:
             type: string
-            enum: [queued, running, parked, partial, done, failed, cancelled]
+            enum: [draft, queued, running, parked, partial, done, failed, cancelled]
         - name: title
           in: query
           description: 按标题子串匹配；不传或传空字符串表示不过滤。
@@ -157,15 +157,20 @@ paths:
     post:
       tags: [任务]
       operationId: createTask
-      summary: 创建任务
+      summary: 创建任务（草稿）
       description: |
-        任务进入队列后由引擎异步执行，本接口立即返回 201，
-        `Location` 指向可轮询的任务资源。
+        新建任务一律保存为**草稿**，返回 201 与稳定任务 ID，`Location` 指向任务资源。
+        草稿不会入队、不会唤醒 worker；宿主会异步查询真实媒体元数据用于展示。
+        用户确认参数后调用 `POST /api/v1/tasks/{task_id}/start` 才会入队执行。
+
+        草稿保存后可以用 `PATCH /api/v1/tasks/{task_id}` 修改执行参数；执行校验
+        （例如补全任务需要 metadata 扩展、全部指定集已在媒体库）在**开始任务**时进行，
+        失败时草稿保留。
 
         带 `Idempotency-Key` 时，24 小时内同键同请求体返回首次的响应并附 `Idempotent-Replayed: true`；
         同键不同请求体返回 409 `idempotency_key_reused`。只缓存成功响应，失败的请求可以原样重试。
 
-        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；`tv`/`anime` 不传 `episode` 就是补全任务，没有安装 metadata 扩展时返回 422 `episode_required`；
+        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；
         `title` 为空或超过 200 个字符返回 422 `invalid_field`。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -234,6 +239,48 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    patch:
+      tags: [任务]
+      operationId: updateTask
+      summary: 编辑草稿
+      description: |
+        只允许修改草稿的执行参数，入队后执行参数锁定，返回 409 `task_not_draft`。
+        缺省字段保持原值；`share_url`、`decision_params` 传空字符串表示清空。
+        标题、媒体类型或显式媒体 ID 变化后会重新查询展示元数据；只改集号时复用当前结果。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskUpdate'
+      responses:
+        '200':
+          description: 更新后的草稿
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: 任务状态不允许该操作（例如入队后编辑、抢不到取消排队）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -345,6 +392,174 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /api/v1/tasks/{task_id}/start:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [任务]
+      operationId: startTask
+      summary: 开始任务（草稿入队）
+      description: |
+        按当前输入和方案完成执行校验，然后原子地把 `draft` 转成 `queued`，提交后广播排队事件并唤醒 worker。
+        重复点击、并发请求和重放都只会入队一次；已经排队时返回当前任务。
+
+        校验失败返回 422（例如 `episode_required`）或 409（例如 `episode_exists`），草稿保留，
+        可修正后再次开始。开始成功后执行参数锁定，只能通过「取消排队 → 转回草稿」恢复编辑。
+      responses:
+        '202':
+          description: 已入队
+          headers:
+            Location:
+              description: 任务资源地址
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: 任务状态不允许开始。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/unqueue:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [任务]
+      operationId: unqueueTask
+      summary: 取消排队（仅从未被领取）
+      description: |
+        只允许取消还没有被 worker 领取的排队任务。成功后任务仍是 `cancelled`，
+        但记录了「取消排队」来源，用户随后可以调用 `revert-to-draft` 恢复为草稿。
+        worker 抢先领取时返回 409 `task_claimed`。
+      responses:
+        '200':
+          description: 已取消排队
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: 已被领取或不在排队中。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/revert-to-draft:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [任务]
+      operationId: revertTaskToDraft
+      summary: 转回草稿
+      description: |
+        把「取消排队」取消的任务转回 `draft`，沿用原任务 ID 并保留操作历史。
+        其他取消来源（运行中取消、已执行过的任务）返回 409 `task_not_revertible`。
+      responses:
+        '200':
+          description: 已转回草稿
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: 取消来源不是取消排队，或任务已被领取过。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/copy:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [任务]
+      operationId: copyTask
+      summary: 复制为草稿
+      description: |
+        复制任务的可编辑输入（片名、媒体类型、集号、分享链接、方案、决策参数、force）为**新草稿**。
+        新草稿使用新 ID，并按正常流程重新查询元数据；原任务的状态、进度、日志、候选和产物不受影响。
+      responses:
+        '201':
+          $ref: '#/components/responses/TaskCreated'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/tasks/{task_id}/metadata/refresh:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    post:
+      tags: [任务]
+      operationId: refreshTaskMetadata
+      summary: 重新查询展示元数据
+      description: |
+        重新向 metadata 扩展查询该任务的展示元数据。查询异步进行，立即返回 202 与任务当前状态
+        （`metadata.status` 为 `loading`）。查询结果只用于展示，不改变执行参数。
+      responses:
+        '202':
+          description: 已开始查询
+          headers:
+            Location:
+              description: 任务资源地址
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /api/v1/tasks/{task_id}/candidates:
     parameters:
       - $ref: '#/components/parameters/TaskId'
@@ -447,8 +662,9 @@ paths:
     post:
       tags: [组合操作]
       operationId: batchCreateTasks
-      summary: 批量创建任务
+      summary: 批量创建草稿
       description: |
+        批量创建与单条创建一致：每一项都保存为草稿，不会入队。
         上限 100 条。元素不得携带 `id`，`id` 一律由服务端生成。
         每条独立计入限流，100 条就是 100 次调用。
 
@@ -759,7 +975,7 @@ paths:
                 default:
                   value:
                     stored:
-                      QUARK_COOKIE: '<已保存的 Cookie>'
+                      QUARK_STAGE_FID: '<已保存的中转目录 fid>'
                     env_overrides:
                       GUYU_API_KEY: guyu
                     defaults:
@@ -792,7 +1008,7 @@ paths:
               cookie:
                 value:
                   values:
-                    QUARK_COOKIE: '<新 Cookie>'
+                    QUARK_STAGE_FID: '<新的中转目录 fid>'
                     ANIME_TITLES: 凡人修仙传
       responses:
         '200':
@@ -2368,7 +2584,7 @@ components:
           type: integer
           minimum: 0
           maximum: 9999
-          description: 指定一集，范围 0 到 9999，超出返回 422 `episode_out_of_range`。不能和 `episodes` 同时填。`movie` 不需要；`tv`/`anime` 两个都不传表示补全任务：宿主向 metadata 扩展查出已播出的集，对缺的每一集各建一个子任务（单次最多 `GUYU_COMPLETE_LIMIT` 集），没有安装 metadata 扩展时返回 422 `episode_required`。
+          description: 指定一集，范围 0 到 9999，超出返回 422 `episode_out_of_range`。不能和 `episodes` 同时填。`movie` 不需要；`tv`/`anime` 两个都不传表示补全任务：开始时向 metadata 扩展查出已播出的集并补缺集，没有安装 metadata 扩展时开始任务返回 422 `episode_required`。
         episodes:
           type: array
           maxItems: 100
@@ -2398,8 +2614,42 @@ components:
           default: false
           description: |
             强制重新下载并替换媒体库里已有的集。默认 `false`：指定集号的 `tv`/`anime` 任务
-            若该集已在媒体库，返回 409 `episode_exists`，不重复下载。`true` 时跳过该检查，
-            整理阶段会用新文件替换旧文件。`movie` 与补全任务不受此检查影响。
+            若这些集已在媒体库，**开始任务**时返回 409 `episode_exists`，草稿保留。
+            `true` 时跳过该检查，整理阶段会用新文件替换旧文件。`movie` 与补全任务不受此检查影响。
+        profile:
+          type: string
+          description: 保存草稿时使用的方案名；省略时使用当前默认方案。方案快照随任务保存。
+
+    TaskUpdate:
+      type: object
+      additionalProperties: false
+      description: 草稿编辑补丁。缺省字段保持原值；可清空字段传空字符串。
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        kind:
+          allOf:
+            - $ref: '#/components/schemas/MediaKind'
+        episode:
+          type: integer
+          minimum: 0
+          maximum: 9999
+        episodes:
+          type: array
+          maxItems: 100
+          items: { type: integer, minimum: 0, maximum: 9999 }
+        profile:
+          type: string
+          description: 切换方案；宿主按名称读取方案快照，方案不存在返回 409 `profile_not_found`。
+        decision_strategy:
+          type: string
+        share_url:
+          type: string
+          description: 分享链接；空字符串清空。
+        decision_params:
+          type: string
+          description: 决策与元数据参数 JSON；空字符串清空。
+        force:
+          type: boolean
 
     BatchUpdateItem:
       type: object
@@ -2450,9 +2700,10 @@ components:
             媒体类型。省略时由宿主推断：片名在 `ANIME_TITLES`（逗号分隔、整串精确匹配）里就是 `anime`，否则是 `tv`。
         status:
           type: string
-          enum: [queued, running, parked, partial, done, failed, cancelled]
+          enum: [draft, queued, running, parked, partial, done, failed, cancelled]
           description: |
-            调度状态。业务步骤看 `step`，不要再根据 `stage` 判断是搜索还是转存。
+            调度状态。`draft` 是已保存但未入队的草稿；`queued` 是已显式开始、等待 worker。
+            业务步骤看 `step`，不要再根据 `stage` 判断是搜索还是转存。
             分集有成功也有失败时是 `partial`。`parked` 是宿主记下的等待选择，不是从消息文本推断的。
         step:
           type: string
@@ -2489,6 +2740,78 @@ components:
           format: int64
           description: 最近更新时间，Unix epoch 毫秒。
           examples: [1796630760000]
+        profile:
+          type: string
+          description: 任务保存的方案名。
+        share_url:
+          type: string
+          format: uri
+          description: 直接指定的分享链接；草稿编辑时回填。
+        decision_strategy:
+          type: string
+          description: 指定的决策策略扩展名。
+        decision_params:
+          type: string
+          description: 决策与元数据参数 JSON（不透明，由扩展解释）。
+        force:
+          type: boolean
+          description: 是否强制重新下载媒体库里已有的集；默认省略表示 `false`。
+        metadata:
+          $ref: '#/components/schemas/TaskMetadata'
+        actions:
+          $ref: '#/components/schemas/TaskActions'
+
+    TaskMetadata:
+      type: object
+      description: |
+        保存草稿后由宿主异步查询的真实媒体元数据，只用于展示。查询状态可区分
+        `loading`（查询中）、`matched`（已匹配）、`no_match`（无匹配）、
+        `no_extension`（没有可用的 metadata 扩展）与 `failed`（查询失败）。
+        结果绑定任务 ID 和输入版本，旧请求晚到不会覆盖新输入。
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [idle, loading, matched, no_match, no_extension, failed]
+        source:
+          type: string
+          description: 数据源名称，例如 `tmdb`。
+        media_id:
+          type: string
+          description: 数据源里的稳定媒体 ID。
+        matched_title:
+          type: string
+          description: 数据源里匹配到的标题；与用户输入不同时可对照展示。
+        year:
+          type: integer
+          description: 发行年份。
+        overview:
+          type: string
+          description: 简介。
+        poster_url:
+          type: string
+          format: uri
+          description: 海报地址；控制台按固定尺寸渲染，失败时回退媒体类型图标。
+        latest_aired:
+          type: integer
+          description: 已播出的最新一集；电影省略。
+        aired:
+          type: array
+          description: 已播出的全部集号，升序；电影为空。
+          items: { type: integer, minimum: 0 }
+        error:
+          type: string
+          description: "可恢复失败的原因，配合 `status: failed` 展示。"
+
+    TaskActions:
+      type: object
+      description: 宿主允许在任务上执行的操作。界面按这里的判断展示按钮，不自行推导状态。
+      properties:
+        edit: { type: boolean, description: 可以编辑执行参数（仅草稿）。 }
+        start: { type: boolean, description: 可以开始任务（仅草稿）。 }
+        copy: { type: boolean, description: 可以复制成新草稿。 }
+        unqueue: { type: boolean, description: 可以取消排队（仅从未被领取的排队任务）。 }
+        revert_to_draft: { type: boolean, description: 可以转回草稿（仅取消排队的任务）。 }
 
     EpisodeItem:
       type: object
@@ -2539,9 +2862,9 @@ components:
           $ref: '#/components/schemas/TaskId'
         status:
           type: string
-          enum: [queued, running, parked, partial, done, failed, cancelled]
+          enum: [draft, queued, running, parked, partial, done, failed, cancelled]
           description: |
-            调度状态。等待选择时是 `parked`。分集有成功也有失败时是 `partial`。
+            调度状态。等待选择时是 `parked`；草稿是 `draft`。分集有成功也有失败时是 `partial`。
             当前步骤看 `step`，不再返回 `searching`、`downloading` 这类阶段名。
         step:
           type: string
@@ -2572,6 +2895,10 @@ components:
         error:
           type: string
           description: 失败原因，仅在 `status` 为 `failed` 时出现。
+        metadata:
+          $ref: '#/components/schemas/TaskMetadata'
+        actions:
+          $ref: '#/components/schemas/TaskActions'
         at:
           type: integer
           format: int64
@@ -2638,7 +2965,7 @@ components:
           minProperties: 1
           additionalProperties:
             type: string
-          description: 要保存的键值对；键必须在配置目录内（如 `QUARK_COOKIE`），空字符串删除该键。
+          description: 要保存的键值对；键必须在配置目录内（如 `QUARK_STAGE_FID`），空字符串删除该键。
 
     ConfigView:
       type: object
