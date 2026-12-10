@@ -6,7 +6,7 @@ input: candidates
 output: candidates
 capabilities:
   - id: http.fetch
-    hosts: [drive-h.quark.cn]
+    hosts: [drive-pc.quark.cn]
 config:
   - key: PANSOU_BASE_URL
     label: PanSou 地址

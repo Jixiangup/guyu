@@ -248,19 +248,23 @@ pub fn dedup(candidates: Vec<Candidate>) -> Vec<Candidate> {
 
 /// 最多查看内容的夸克分享数，以及凑够多少个命中就停止。每个分享要发几次请求，
 /// 不设上限会拖慢点播；夸克限速时这些上限保证校验阶段有界结束。
-const MAX_INSPECT: usize = 10;
+const MAX_INSPECT: usize = 20;
 const MAX_MATCHES: usize = 3;
 /// 单个分享里最多进入的目录层数与列目录请求数。
 const MAX_DEPTH: usize = 3;
-const MAX_LISTINGS: usize = 8;
+const MAX_LISTINGS: usize = 10;
 /// 一次校验里所有分享合计的列目录次数上限；用完保留未查验的候选，不再继续请求。
-const MAX_TOTAL_LISTINGS: usize = 32;
+const MAX_TOTAL_LISTINGS: usize = 48;
 
 /// 单个夸克响应允许解析的最大字节数；超出当作「暂时无法查看」保留候选，
 /// 而不是硬啃超大 JSON（可能耗尽 wasm 燃料 trap）。
 const MAX_QUARK_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-const QUARK_API: &str = "https://drive-h.quark.cn/1/clouddrive/share/sharepage";
+/// 夸克网盘 Web 接口。旧的 `drive-h.quark.cn` 分享接口已下线，官方 SDK 现在把
+/// 分享详情代理到 `drive-pc.quark.cn`；这两个接口不需要登录态也能查看公开分享。
+const QUARK_BASE: &str = "https://drive-pc.quark.cn";
+const QUARK_SHARE_DETAIL: &str = "/1/clouddrive/share/sharepage/v2/detail";
+const QUARK_SHARE_PAGE: &str = "/1/clouddrive/share/sharepage/detail";
 const QUARK_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// 分享里的一个条目。
@@ -335,9 +339,27 @@ fn quark_json(method: &str, url: String, body: Option<Value>) -> Result<Value, I
         timeout_ms: Some(10_000),
     })
     .map_err(|error| InspectError::Unreachable(http_error(error)))?;
+    if response.body.len() > MAX_QUARK_RESPONSE_BYTES {
+        return Err(InspectError::Unreachable(format!(
+            "响应过大（{} 字节），已跳过",
+            response.body.len()
+        )));
+    }
+    let value: Option<Value> = serde_json::from_slice(&response.body).ok();
+    // 网盘接口把业务错误也放在 4xx/5xx 里，先按业务码判断分享是否真的不可用。
+    if let Some(value) = &value
+        && let Some(code) = value.get("code").and_then(Value::as_i64)
+        && code != 0
+    {
+        let message = value
+            .get("message")
+            .or_else(|| value.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Err(classify_quark_error(code, message));
+    }
     if !(200..300).contains(&response.status) {
-        // 限速/风控/服务端故障是暂时性的：保留候选稍后再试，而不是当无效分享剔除
-        // （否则夸克限速时会把全部候选误杀成「候选校验后无有效资源」）。
+        // 没有业务码的 403/429/5xx 更像限速或风控：保留候选，下次再试。
         if response.status == 429 || response.status == 403 || response.status >= 500 {
             return Err(InspectError::Unreachable(format!(
                 "HTTP {}（可能被限速，保留候选）",
@@ -346,66 +368,87 @@ fn quark_json(method: &str, url: String, body: Option<Value>) -> Result<Value, I
         }
         return Err(InspectError::Invalid(format!("HTTP {}", response.status)));
     }
-    if response.body.len() > MAX_QUARK_RESPONSE_BYTES {
-        return Err(InspectError::Unreachable(format!(
-            "响应过大（{} 字节），已跳过",
-            response.body.len()
-        )));
-    }
-    let value: Value = serde_json::from_slice(&response.body)
-        .map_err(|_| InspectError::Unreachable("响应格式无法识别".to_string()))?;
-    let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
-    if code != 0 {
-        let message = value.get("message").and_then(Value::as_str).unwrap_or("");
-        return Err(InspectError::Invalid(format!("code={code} {message}")));
-    }
-    Ok(value)
+    value.ok_or_else(|| InspectError::Unreachable("响应格式无法识别".to_string()))
 }
 
-fn quark_share_token(pwd_id: &str, passcode: &str) -> Result<String, InspectError> {
+/// 夸克分享的业务错误码：分享已失效、被封禁、不存在都是「不可用」，应剔除候选；
+/// 其余未知错误保留候选，交给下一次校验或决策。
+fn classify_quark_error(code: i64, message: &str) -> InspectError {
+    let reason = format!("code={code} {message}");
+    match code {
+        // 410xx 是分享侧错误：不存在、已取消、被封禁、内容违规、参数错误。
+        41000..=41099 | 14001 => InspectError::Invalid(reason),
+        _ => InspectError::Unreachable(reason),
+    }
+}
+
+/// 读取分享根目录：一次调用同时拿到 stoken 和顶层列表。
+fn quark_share_detail(
+    pwd_id: &str,
+    passcode: &str,
+) -> Result<(String, Vec<ShareItem>), InspectError> {
+    let mut url = Url::parse(&format!("{QUARK_BASE}{QUARK_SHARE_DETAIL}"))
+        .map_err(|_| InspectError::Unreachable("接口地址无效".to_string()))?;
+    url.query_pairs_mut()
+        .append_pair("pr", "ucpro")
+        .append_pair("fr", "third");
     let value = quark_json(
         "POST",
-        format!("{QUARK_API}/token?pr=ucpro&fr=pc"),
-        Some(json!({ "pwd_id": pwd_id, "passcode": passcode })),
+        url.to_string(),
+        Some(json!({
+            "pwd_id": pwd_id,
+            "passcode": passcode,
+            "page": 1,
+            "size": 200,
+            "force": 0,
+        })),
     )?;
-    value
-        .pointer("/data/stoken")
+    let stoken = value
+        .pointer("/data/token_info/stoken")
         .and_then(Value::as_str)
+        .filter(|stoken| !stoken.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| InspectError::Invalid("没有返回分享 token".to_string()))
+        .ok_or_else(|| InspectError::Invalid("没有返回分享 token".to_string()))?;
+    let items = parse_share_items(value.pointer("/data/detail_info/list"));
+    Ok((stoken, items))
+}
+
+fn parse_share_items(list: Option<&Value>) -> Vec<ShareItem> {
+    list.and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| {
+                    Some(ShareItem {
+                        fid: entry.get("fid")?.as_str()?.to_string(),
+                        name: entry.get("file_name")?.as_str()?.to_string(),
+                        dir: entry.get("dir").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn quark_list(pwd_id: &str, stoken: &str, pdir_fid: &str) -> Result<Vec<ShareItem>, InspectError> {
     let mut items = Vec::new();
     for page in 1..=5 {
-        let mut url = Url::parse(&format!("{QUARK_API}/detail"))
+        let mut url = Url::parse(&format!("{QUARK_BASE}{QUARK_SHARE_PAGE}"))
             .map_err(|_| InspectError::Unreachable("接口地址无效".to_string()))?;
         url.query_pairs_mut()
             .append_pair("pr", "ucpro")
-            .append_pair("fr", "pc")
+            .append_pair("fr", "third")
             .append_pair("pwd_id", pwd_id)
             .append_pair("stoken", stoken)
             .append_pair("pdir_fid", pdir_fid)
             .append_pair("force", "0")
             .append_pair("_page", &page.to_string())
             .append_pair("_size", "50")
-            .append_pair("_fetch_banner", "0")
-            .append_pair("_fetch_share", "0")
-            .append_pair("_fetch_total", "0");
+            .append_pair("_fetch_total", "0")
+            .append_pair("_fetch_share", "0");
         let value = quark_json("GET", url.to_string(), None)?;
-        let list = value
-            .pointer("/data/list")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let list = parse_share_items(value.pointer("/data/list"));
         let count = list.len();
-        items.extend(list.iter().filter_map(|entry| {
-            Some(ShareItem {
-                fid: entry.get("fid")?.as_str()?.to_string(),
-                name: entry.get("file_name")?.as_str()?.to_string(),
-                dir: entry.get("dir").and_then(Value::as_bool).unwrap_or(false),
-            })
-        }));
+        items.extend(list);
         if count < 50 {
             break;
         }
@@ -420,16 +463,28 @@ fn find_episode_files(
     episode: u32,
     total_listings: &mut usize,
 ) -> Result<Vec<String>, InspectError> {
-    let stoken = quark_share_token(pwd_id, passcode)?;
-    let mut level = vec!["0".to_string()];
-    let mut listings = 0;
-    let mut seen_any = false;
+    let (stoken, root) = quark_share_detail(pwd_id, passcode)?;
+    let mut seen_any = !root.is_empty();
+    let found = episode_files(&root, episode);
+    if !found.is_empty() {
+        return Ok(found);
+    }
 
-    for _ in 0..MAX_DEPTH {
+    let mut level: Vec<String> = root
+        .into_iter()
+        .filter(|item| item.dir)
+        .map(|item| item.fid)
+        .collect();
+    let mut listings = 1;
+
+    for _ in 1..MAX_DEPTH {
+        if level.is_empty() {
+            break;
+        }
         let mut next = Vec::new();
         for fid in &level {
             if listings >= MAX_LISTINGS {
-                break;
+                return Ok(Vec::new());
             }
             if *total_listings >= MAX_TOTAL_LISTINGS {
                 return Err(InspectError::Unreachable(
@@ -452,9 +507,6 @@ fn find_episode_files(
             );
         }
         level = next;
-        if level.is_empty() {
-            break;
-        }
     }
     if seen_any {
         Ok(Vec::new())
@@ -466,7 +518,8 @@ fn find_episode_files(
 /// 本地过滤：指定集号时剔除**明显不含**目标集的候选——
 /// - 非夸克分享：当前转存链路（transfer-quark）只支持夸克，留着也走不下去；
 /// - 能识别出集号（files 或 title）但都不等于目标集的候选，例如只含第 200 集的分享。
-/// 识别不出任何集号的保留（全集包/未知命名），交给后面的真实内容查看与决策扩展。
+///   识别不出任何集号的保留（全集包/未知命名），交给后面的真实内容查看与决策扩展。
+///
 /// 纯函数不写日志（原生单测里没有宿主 log 实现），剔除统计由调用方记录。
 pub fn local_episode_filter(candidates: Vec<Candidate>, target: u32) -> Vec<Candidate> {
     candidates
@@ -481,25 +534,72 @@ pub fn local_episode_filter(candidates: Vec<Candidate>, target: u32) -> Vec<Cand
         .collect()
 }
 
+/// 一次内容查看的统计，用来解释「为什么一个候选都没留下」。
+#[derive(Default)]
+struct InspectSummary {
+    inspected: usize,
+    matched: usize,
+    no_episode: usize,
+    invalid: Vec<String>,
+    unreachable: usize,
+    unexamined: usize,
+}
+
+impl InspectSummary {
+    fn failure_message(&self, episode: u32) -> String {
+        let mut message = format!("候选校验后无有效资源：查看了 {} 个夸克分享", self.inspected);
+        let mut details = Vec::new();
+        if !self.invalid.is_empty() {
+            let sample = self.invalid.iter().take(3).cloned().collect::<Vec<_>>();
+            details.push(format!(
+                "{} 个分享已失效或被取消（{}）",
+                self.invalid.len(),
+                sample.join("；")
+            ));
+        }
+        if self.no_episode > 0 {
+            details.push(format!("{} 个分享不含第 {episode} 集", self.no_episode));
+        }
+        if self.unreachable > 0 {
+            details.push(format!("{} 个暂时无法查看", self.unreachable));
+        }
+        if !details.is_empty() {
+            message.push('，');
+            message.push_str(&details.join("，"));
+        }
+        if self.unexamined > 0 {
+            message.push_str(&format!(
+                "；另有 {} 个候选超出单次校验预算未检查",
+                self.unexamined
+            ));
+        }
+        message
+    }
+}
+
 /// 只保留确实含有目标集文件的夸克候选，并把命中的文件名写进 `files`。
 /// 不是夸克链接、或暂时查不了（网络问题）的候选原样保留，不替用户做判断。
-fn inspect_candidates(candidates: Vec<Candidate>, episode: u32) -> Vec<Candidate> {
+fn inspect_candidates(
+    candidates: Vec<Candidate>,
+    episode: u32,
+) -> (Vec<Candidate>, InspectSummary) {
     let mut kept = Vec::new();
-    let (mut inspected, mut matched) = (0, 0);
+    let mut summary = InspectSummary::default();
     let mut total_listings = 0usize;
 
-    for mut candidate in candidates {
-        if matched >= MAX_MATCHES {
+    for (index, mut candidate) in candidates.into_iter().enumerate() {
+        if summary.matched >= MAX_MATCHES {
             break;
         }
         let Some((pwd_id, passcode)) = parse_quark_share(&candidate.share_url) else {
             kept.push(candidate);
             continue;
         };
-        if inspected >= MAX_INSPECT {
+        if summary.inspected >= MAX_INSPECT {
+            summary.unexamined = index;
             break;
         }
-        inspected += 1;
+        summary.inspected += 1;
 
         match find_episode_files(&pwd_id, &passcode, episode, &mut total_listings) {
             Ok(files) if !files.is_empty() => {
@@ -508,23 +608,29 @@ fn inspect_candidates(candidates: Vec<Candidate>, episode: u32) -> Vec<Candidate
                     files.join("、")
                 ));
                 candidate.files = files;
-                matched += 1;
+                summary.matched += 1;
                 kept.push(candidate);
             }
-            Ok(_) => log::info(&format!("分享 {pwd_id} 不含第 {episode} 集，已剔除")),
+            Ok(_) => {
+                summary.no_episode += 1;
+                log::info(&format!("分享 {pwd_id} 不含第 {episode} 集，已剔除"));
+            }
             Err(InspectError::Invalid(reason)) => {
+                summary.invalid.push(reason.clone());
                 log::info(&format!("分享 {pwd_id} 不可用（{reason}），已剔除"));
             }
             Err(InspectError::Unreachable(reason)) => {
+                summary.unreachable += 1;
                 log::warn(&format!("分享 {pwd_id} 暂时无法查看（{reason}），保留候选"));
                 kept.push(candidate);
             }
         }
     }
     log::info(&format!(
-        "查看了 {inspected} 个夸克分享，{matched} 个含第 {episode} 集"
+        "查看了 {} 个夸克分享，{} 个含第 {episode} 集",
+        summary.inspected, summary.matched
     ));
-    kept
+    (kept, summary)
 }
 
 fn validate(q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>, String> {
@@ -575,7 +681,11 @@ fn validate(q: SearchQuery, candidates: Vec<Candidate>) -> Result<Vec<Candidate>
                 "本地过滤剔除 {dropped} 个不含第 {target} 集的候选"
             ));
         }
-        candidates = inspect_candidates(candidates, target);
+        let (kept, summary) = inspect_candidates(candidates, target);
+        if kept.is_empty() {
+            return Err(summary.failure_message(target));
+        }
+        candidates = kept;
     }
 
     // c) 排序：episode 匹配优先 → 全集/集数更多 → 大小降序
