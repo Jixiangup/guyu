@@ -10,7 +10,7 @@ use gpui_kit::{
     Subscription, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar,
-        button::{Button, ButtonVariants as _},
+        button::Button,
         h_flex,
         setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
         v_flex,
@@ -365,27 +365,13 @@ impl SettingsWindow {
     }
 
     fn render_title(&self, theme: WorkbenchTheme) -> impl IntoElement {
-        h_flex()
-            .h_full()
-            .w_full()
-            .gap(px(8.))
-            .pl(px(8.))
-            .child(
-                div()
-                    .text_size(FONT_BODY)
-                    .font_semibold()
-                    .text_color(theme.fg)
-                    .child("设置"),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("settings-close")
-                    .ghost()
-                    .small()
-                    .icon(gpui_kit::assets::IconName::X)
-                    .tooltip("关闭设置")
-                    .on_click(|_, window: &mut Window, _| window.remove_window()),
-            )
+        h_flex().h_full().w_full().gap(px(8.)).pl(px(8.)).child(
+            div()
+                .text_size(FONT_BODY)
+                .font_semibold()
+                .text_color(theme.fg)
+                .child("设置"),
+        )
     }
 }
 
