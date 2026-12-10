@@ -1,0 +1,12 @@
+package guyu:abi;
+
+/// 扩展内的命名互斥锁。宿主按扩展隔离锁空间，调用结束时自动释放该调用持有的全部锁，
+/// 因此扩展 trap 也不会把锁永久留在持有状态。
+interface lock {
+  /// 获取命名锁；已被其他调用持有时阻塞等待。
+  ///
+  /// 同一次调用重复获取同名锁是空操作，不会自锁。
+  acquire: func(name: string) -> result<_, string>;
+  /// 显式释放；当前调用未持有该锁时什么也不做。
+  release: func(name: string) -> result<_, string>;
+}

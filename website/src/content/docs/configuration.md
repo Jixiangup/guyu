@@ -21,8 +21,7 @@ updated: 2026.12.09
 | `STAGING_DIR` | 宿主 | `staging` | 下载暂存目录，扩展按批准的暂存能力访问 |
 | `PANSOU_BASE_URL` | `search-pansou`、`validator-pansou` | 空 | PanSou 实例地址 |
 | `PANSOU_USER` / `PANSOU_PASSWORD` | 同上 | 空 | 登录换 JWT 用 |
-| `QUARK_COOKIE` | `transfer-quark` | 空 | 夸克网盘网页 Cookie |
-| `QUARK_STAGE_FID` | `transfer-quark` | 空 | 中转目录 fid；留空时自动在根目录下建 `guyu-staging` |
+| `QUARK_STAGE_FID` | `transfer-quark` | 空 | 中转目录 fid；留空时自动在根目录下建 `guyu-staging`。夸克授权在扩展页面完成，不使用配置或环境变量 |
 | `OPENLIST_URL` | `downloader-openlist`、`publisher-openlist` | 空 | OpenList 地址，如 `http://192.0.2.10:5244` |
 | `OPENLIST_TOKEN` | `downloader-openlist`、`publisher-openlist` | 空 | OpenList 的 API 令牌（网页「设置 → 其它」里）；未开启认证的实例留空即可 |
 | `OPENLIST_ROOT` | `downloader-openlist` | 空（示例 `/quark-tv`） | OpenList 里夸克网盘挂载点的路径（左侧挂载名）。转存的文件在夸克网盘根下的 `guyu-staging` 里，宿主用它拼「挂载点 + 云内路径」去列目录和下载 |
@@ -115,6 +114,7 @@ curl --fail-with-body -sS -X PUT "$EXTENSION_URL/grants" \
 ```
 
 新安装的扩展初始没有批准。保存 URL 或更改其主机后，使用前须显式批准对应主机。对 `validator-pansou` 等其他扩展重复配置和批准时，按各自的声明检查并保留仍需使用的主机。
+`transfer-quark` 需要批准 `kv.self`，以及 `http.fetch` 的 `open-api-drive.quark.cn` 和 `drive-pc.quark.cn`；`validator-pansou` 查看分享内容改用 `drive-pc.quark.cn` 后也要重新批准这个主机。旧版本只批准过 `drive-h.quark.cn` 的安装，升级后要按新声明重新批准这两个主机。新版不再声明 `QUARK_COOKIE`；如果扩展目录更新时宿主以「配置项已不存在」拒绝，先清掉旧版保存的 `QUARK_COOKIE`（或重装该扩展），再重新授权。
 
 ## 凭据从哪来
 
@@ -123,10 +123,9 @@ curl --fail-with-body -sS -X PUT "$EXTENSION_URL/grants" \
 | 凭据 | 拿法 |
 | --- | --- |
 | `PANSOU_USER` / `PANSOU_PASSWORD` | 你自己的 PanSou 部署，服务端 `.env` 里的认证配置 |
-| `QUARK_COOKIE` | 浏览器登录夸克网页版，F12 网络面板里取 Cookie |
 | `OPENLIST_TOKEN` | 你的 OpenList「设置 → 其他」页复制 |
 | `JELLYFIN_API_KEY` | Jellyfin 控制台「API 密钥」新建 |
 | `GUYU_API_KEY` | 用 `openssl rand -hex 16` 生成，配置给宿主和接入方 |
 | `GUYU_WEBHOOK_SECRET` | 自己生成，并填进接收端用于验签 |
 
-Cookie 和 token 都会过期或被踢下线。转存开始失败时，第一件事是重新登录拿 Cookie，而不是怀疑代码。
+夸克授权不复制 Cookie：在扩展页面点「开始授权」，浏览器确认后点「完成授权」。access token 过期时扩展会自己用 refresh token 轮换；只有 refresh token 也失效时，才需要在扩展页面重新授权。其他 token 过期或被踢下线时，先更新对应凭据，而不是怀疑代码。

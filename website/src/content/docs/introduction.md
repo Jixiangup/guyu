@@ -47,7 +47,7 @@ updated: 2026.12.07
 | `search` | `search-pansou` | 调 PanSou 搜资源 |
 | `validator` | `validator-pansou` | 链接有效性 + 规则过滤 + 排序 |
 | `decider` | `decider-user-choice` / `decider-auto` / `decider-ai` | 点选（候选推给接入方，由它调 confirm 接口）/ 追更自动 / LLM 决策 |
-| `transfer` | `transfer-quark` | 夸克 Cookie 转存（分享 → 中转目录） |
+| `transfer` | `transfer-quark` | 夸克授权转存（分享 → 中转目录） |
 | `downloader` | `downloader-openlist` | OpenList 下载 + 大小核对 |
 | `metadata` | `metadata-tmdb` | 从 TMDb 查已播出到第几集，用于补全缺集 |
 | `publisher` | `publisher-openlist` | 把成品经 OpenList 送到媒体库所在的机器 |

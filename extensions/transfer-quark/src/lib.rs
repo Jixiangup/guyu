@@ -1,21 +1,31 @@
-//! transfer-quark：夸克网盘 Cookie 转存扩展（HTTP API，无进程依赖）。
+//! transfer-quark：夸克网盘授权转存扩展（纯 HTTP，无 Node / CLI / 本机进程依赖）。
 //!
-//! 流程：解析分享链接 → sharepage/token 拿 stoken → 列出分享文件（分页）
-//! → 选择目标文件/目录（按集号匹配）→ 解析/创建中转目录（staging/分类/剧名）
-//! → sharepage/save 转存 → 轮询 task 状态 → 返回网盘内路径。
+//! 授权分两步完成：`开始授权` 取授权页 URL 并把待完成会话存进扩展自己的 KV，
+//! 用户在浏览器确认后 `完成授权` 再用 page code 换一次性授权码，最后换出整套凭据。
+//! 之后的转存直接使用 access token 调 `/open/v1`，收到 access token 过期错误时用
+//! refresh token 轮换并重试；轮换由宿主命名锁串行化。
 //!
-//! 凭证：kv env/QUARK_COOKIE（Chrome 登录 pan.quark.cn 后 F12 复制完整 Cookie）。
-//! 接口域名 drive-h.quark.cn 已在 manifest http_allowlist 内。
+//! 凭据只存在扩展 KV（`quark.credentials`），不会出现在配置、动作结果或日志里。
+//! 协议按官方 Skill 1.0.26 的请求/响应核对，接口域名是 `open-api-drive.quark.cn`。
+
+pub mod credentials;
+pub mod host;
+pub mod quark;
 
 use guyu_extension_api as guyu;
 
-use guyu::abi::types::{Candidate, CloudFile, StepOutput};
-use guyu::abi::{http, kv, log};
+use guyu::abi::types::{CloudFile, StepOutput};
 use guyu::{CallContext, StepInput, StepResult};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const API: &str = "https://drive-h.quark.cn";
+use crate::credentials::{
+    AuthStatus, Credentials, auth_status, finish_auth, load_credentials, refresh_credentials,
+    start_auth,
+};
+use crate::host::{Clock, KeyValue, LockHost, Transport, WasmHost, log_info, log_warn};
+use crate::quark::{
+    DirEntry, ErrorKind, QuarkClient, QuarkError, ShareDetail, ShareFile, TaskState,
+};
 
 /// 分享条目
 #[derive(Clone, Debug)]
@@ -25,31 +35,6 @@ pub struct ShareEntry {
     pub size: u64,
     pub dir: bool,
     pub token: String,
-}
-
-impl ShareEntry {
-    fn from_value(v: &Value) -> Option<Self> {
-        let fid = v.get("fid")?.as_str()?.to_string();
-        let name = v
-            .get("file_name")
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-        let dir = v.get("dir").and_then(|d| d.as_bool()).unwrap_or(false);
-        let token = v
-            .get("share_fid_token")
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .to_string();
-        Some(Self {
-            fid,
-            name,
-            size,
-            dir,
-            token,
-        })
-    }
 }
 
 struct Component;
@@ -72,30 +57,32 @@ pub fn episode_number(name: &str) -> Option<u32> {
     if let Some(pos) = stem.find("s01e") {
         let rest = &stem[pos + 4..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            if n > 0 {
-                return Some(n);
-            }
+        if let Ok(n) = digits.parse::<u32>()
+            && n > 0
+        {
+            return Some(n);
         }
     }
     // EP201
     if let Some(pos) = stem.find("ep") {
         let rest = &stem[pos + 2..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            if n > 0 && n != 1080 && n != 2160 {
-                return Some(n);
-            }
+        if let Ok(n) = digits.parse::<u32>()
+            && n > 0
+            && n != 1080
+            && n != 2160
+        {
+            return Some(n);
         }
     }
     // 第201集/话
     if let Some(pos) = stem.find('第') {
         let rest = &stem[pos + '第'.len_utf8()..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            if n > 0 {
-                return Some(n);
-            }
+        if let Ok(n) = digits.parse::<u32>()
+            && n > 0
+        {
+            return Some(n);
         }
     }
     // 201.mkv(裸数字开头)
@@ -144,182 +131,6 @@ pub fn parse_share(url: &str) -> Result<(String, String), String> {
     Ok((id.to_string(), pwd))
 }
 
-fn encode_query(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
-}
-
-/// 夸克网页端接口必带 `pr=ucpro&fr=pc`，缺了会被当成未知客户端。
-fn with_client_params(url: &str) -> String {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}pr=ucpro&fr=pc")
-}
-
-/// 发 JSON 请求（带夸克 Cookie）
-fn http_json(method: &str, url: &str, cookie: &str, body: Option<Value>) -> Result<Value, String> {
-    let url = &with_client_params(url);
-    let mut headers = vec![
-        ("Content-Type".to_string(), "application/json".to_string()),
-        ("Referer".to_string(), "https://pan.quark.cn/".to_string()),
-        ("Origin".to_string(), "https://pan.quark.cn".to_string()),
-        ("User-Agent".to_string(), UA.to_string()),
-    ];
-    if !cookie.is_empty() {
-        headers.push(("Cookie".to_string(), cookie.to_string()));
-    }
-    let req = http::HttpRequest {
-        method: method.to_string(),
-        url: url.to_string(),
-        headers,
-        body: body.map(|b| serde_json::to_vec(&b).unwrap_or_default()),
-        timeout_ms: Some(30_000),
-    };
-    let resp = http::fetch(&req).map_err(|e| format!("HTTP 请求失败:{e:?}"))?;
-    if resp.status != 200 {
-        // 401/403 基本都是登录态失效：分享接口本身匿名可用，带过期 Cookie 才会被风控拒绝。
-        let hint = if resp.status == 401 || resp.status == 403 {
-            "（Cookie 可能已过期，请重新登录 pan.quark.cn 更新 QUARK_COOKIE）"
-        } else {
-            ""
-        };
-        return Err(format!("夸克接口 HTTP {}{hint}:{}", resp.status, url));
-    }
-    let v: Value =
-        serde_json::from_slice(&resp.body).map_err(|e| format!("夸克响应解析失败:{e}"))?;
-    // 业务状态:status 或 code 为 0/200 表示成功
-    let status_ok = v
-        .get("status")
-        .and_then(|s| s.as_i64())
-        .map(|s| s == 0 || s == 200)
-        .unwrap_or(true);
-    let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-    if !status_ok || code == -1408 || code == 401 {
-        return Err(format!(
-            "夸克接口拒绝(code={code}):{}(Cookie 可能已过期)",
-            v.get("message")
-                .or(v.get("msg"))
-                .and_then(|m| m.as_str())
-                .unwrap_or("")
-        ));
-    }
-    if v.get("status").and_then(|s| s.as_i64()) == Some(500) || code != 0 && code != 200 {
-        // 有的接口成功时 code 为 0、status 为 200;share/detail 常返回 status 200 + data
-        if code != 0 && v.get("data").is_none() {
-            return Err(format!("夸克接口错误(code={code})"));
-        }
-    }
-    Ok(v)
-}
-
-fn get_data<'a>(v: &'a Value) -> &'a Value {
-    v.get("data").unwrap_or(v)
-}
-
-/// 拿分享 token
-fn share_token(cookie: &str, pwd_id: &str, passcode: &str) -> Result<String, String> {
-    let v = http_json(
-        "POST",
-        &format!("{API}/1/clouddrive/share/sharepage/token"),
-        cookie,
-        Some(json!({ "pwd_id": pwd_id, "passcode": passcode })),
-    )?;
-    get_data(&v)
-        .get("stoken")
-        .and_then(|s| s.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "夸克未返回分享 token(分享可能已失效)".to_string())
-}
-
-/// 列出分享文件(分页)
-fn list_share(
-    cookie: &str,
-    pwd_id: &str,
-    stoken: &str,
-    pdir_fid: &str,
-) -> Result<Vec<ShareEntry>, String> {
-    let mut out = Vec::new();
-    let stoken_query = encode_query(stoken);
-    for page in 1..=10u32 {
-        let url = format!(
-            "{API}/1/clouddrive/share/sharepage/detail?pwd_id={pwd_id}&stoken={stoken_query}&pdir_fid={pdir_fid}&force=0&_page={page}&_size=50&_fetch_banner=0&_fetch_share=0&_fetch_total=0&sort=file_type:asc,updated_at:desc"
-        );
-        let v = http_json("GET", &url, cookie, None)?;
-        let data = get_data(&v);
-        let list = data
-            .get("list")
-            .or_else(|| data.get("files"))
-            .and_then(|l| l.as_array());
-        let Some(list) = list else { break };
-        if list.is_empty() {
-            break;
-        }
-        for item in list {
-            if let Some(e) = ShareEntry::from_value(item) {
-                out.push(e);
-            }
-        }
-        if list.len() < 50 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// 网盘目录:列出子项
-fn list_dir(cookie: &str, pdir_fid: &str) -> Result<Vec<(String, String, bool)>, String> {
-    let url = format!(
-        "{API}/1/clouddrive/file/sort?pdir_fid={pdir_fid}&_page=1&_size=200&_fetch_total=false&_sort=file_type:asc,updated_at:desc"
-    );
-    let v = http_json("GET", &url, cookie, None)?;
-    let data = get_data(&v);
-    let mut out = Vec::new();
-    if let Some(list) = data.get("list").and_then(|l| l.as_array()) {
-        for item in list {
-            let fid = item
-                .get("fid")
-                .and_then(|f| f.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let name = item
-                .get("file_name")
-                .and_then(|n| n.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let dir = item.get("dir").and_then(|d| d.as_bool()).unwrap_or(false);
-            if !fid.is_empty() {
-                out.push((fid, name, dir));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// 查找或创建目录,返回 (fid, 目录名)
-fn resolve_dir(cookie: &str, parent_fid: &str, name: &str) -> Result<(String, String), String> {
-    for (fid, existing, dir) in list_dir(cookie, parent_fid)? {
-        if dir && existing == name {
-            return Ok((fid, name.to_string()));
-        }
-    }
-    let v = http_json(
-        "POST",
-        &format!("{API}/1/clouddrive/file"),
-        cookie,
-        Some(json!({
-            "pdir_fid": parent_fid,
-            "file_name": name,
-            "dir_path": "",
-            "dir_init_lock": false
-        })),
-    )?;
-    let fid = get_data(&v)
-        .get("fid")
-        .and_then(|f| f.as_str())
-        .filter(|f| !f.is_empty() && *f != "0")
-        .map(str::to_string)
-        .ok_or_else(|| format!("夸克创建目录 {name} 失败"))?;
-    Ok((fid, name.to_string()))
-}
-
 pub fn category_name(kind: &str) -> &'static str {
     match kind {
         "movie" => "电影",
@@ -333,24 +144,30 @@ pub fn category_name(kind: &str) -> &'static str {
 /// 指定了集号时只会返回对应的文件，找不到就返回空：宁可失败，也不整夹转存，
 /// 否则一个不含目标集的分享会把几十 GB 的无关内容存进用户网盘。
 pub fn select(share: &[ShareEntry], episode: Option<u32>, wanted: &[String]) -> Vec<ShareEntry> {
+    if !wanted.is_empty() {
+        let matched: Vec<ShareEntry> = share
+            .iter()
+            .filter(|entry| !entry.dir && wanted.iter().any(|wanted| wanted == &entry.name))
+            .cloned()
+            .collect();
+        if !matched.is_empty() || episode.is_none() {
+            return matched;
+        }
+    }
+
     let Some(ep) = episode else {
         return share.to_vec();
     };
 
-    if !wanted.is_empty() {
-        for f in share.iter().filter(|e| !e.dir) {
-            if wanted.iter().any(|w| w == &f.name) {
-                return vec![f.clone()];
-            }
-        }
-    }
-
     let mut best: Option<&ShareEntry> = None;
-    for f in share.iter().filter(|e| !e.dir && is_video(&e.name)) {
-        if episode_number(&f.name) == Some(ep) {
+    for file in share
+        .iter()
+        .filter(|entry| !entry.dir && is_video(&entry.name))
+    {
+        if episode_number(&file.name) == Some(ep) {
             best = match best {
-                Some(b) if f.size <= b.size => Some(b),
-                _ => Some(f),
+                Some(current) if file.size <= current.size => Some(current),
+                _ => Some(file),
             };
         }
     }
@@ -374,19 +191,183 @@ pub fn select_episodes(share: &[ShareEntry], episodes: &[u32]) -> Vec<ShareEntry
     picked
 }
 
+/// 一次转存需要的全部输入。
+pub struct TransferRequest {
+    pub share_url: String,
+    pub title: String,
+    pub files: Vec<String>,
+    pub episodes: Vec<u32>,
+    pub kind: String,
+    pub dest: String,
+}
+
+impl ShareEntry {
+    fn from_share_file(file: ShareFile) -> Self {
+        Self {
+            fid: file.fid,
+            name: file.name,
+            size: file.size,
+            dir: file.dir,
+            token: file.token,
+        }
+    }
+}
+
+/// 一次转存里的授权会话。access token 过期时只轮换一次并重试当前请求。
+struct Session<'a, T: Transport, C: Clock, K: KeyValue, L: LockHost> {
+    client: QuarkClient<'a, T, C>,
+    store: &'a K,
+    lock: &'a L,
+    credentials: Credentials,
+}
+
+impl<'a, T: Transport, C: Clock, K: KeyValue, L: LockHost> Session<'a, T, C, K, L> {
+    fn open(transport: &'a T, clock: &'a C, store: &'a K, lock: &'a L) -> Result<Self, QuarkError> {
+        let credentials = load_credentials(store)?.ok_or_else(|| {
+            QuarkError::unauthorized("读取凭据", "尚未完成夸克授权，请先在扩展页面完成授权")
+        })?;
+        Ok(Self {
+            client: QuarkClient::new(transport, clock),
+            store,
+            lock,
+            credentials,
+        })
+    }
+
+    fn call<R, F>(&mut self, mut request: F) -> Result<R, QuarkError>
+    where
+        F: FnMut(&QuarkClient<'a, T, C>, &str, &str) -> Result<R, QuarkError>,
+    {
+        match request(
+            &self.client,
+            &self.credentials.access_token,
+            &self.credentials.device_id,
+        ) {
+            Err(error) if error.kind == ErrorKind::AccessTokenExpired => {
+                self.credentials =
+                    refresh_credentials(&self.client, self.store, self.lock, &self.credentials)?;
+                match request(
+                    &self.client,
+                    &self.credentials.access_token,
+                    &self.credentials.device_id,
+                ) {
+                    Err(retry) if retry.kind == ErrorKind::AccessTokenExpired => {
+                        Err(QuarkError::unauthorized(
+                            retry.stage,
+                            "access token 刷新后仍被拒绝，请重新授权",
+                        ))
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn share_detail(
+        &mut self,
+        pwd_id: &str,
+        passcode: &str,
+        page: usize,
+    ) -> Result<ShareDetail, QuarkError> {
+        let pwd_id = pwd_id.to_string();
+        let passcode = passcode.to_string();
+        self.call(move |client, access_token, device_id| {
+            client.share_detail(access_token, device_id, &pwd_id, &passcode, page)
+        })
+    }
+
+    fn share_page(
+        &mut self,
+        pwd_id: &str,
+        stoken: &str,
+        pdir_fid: &str,
+        page: usize,
+    ) -> Result<Vec<ShareFile>, QuarkError> {
+        let pwd_id = pwd_id.to_string();
+        let stoken = stoken.to_string();
+        let pdir_fid = pdir_fid.to_string();
+        self.call(move |client, access_token, device_id| {
+            client.share_page(access_token, device_id, &pwd_id, &stoken, &pdir_fid, page)
+        })
+    }
+
+    fn list_dir(&mut self, parent_fid: &str) -> Result<Vec<DirEntry>, QuarkError> {
+        let parent_fid = parent_fid.to_string();
+        self.call(move |client, access_token, device_id| {
+            client.list_dir(access_token, device_id, &parent_fid)
+        })
+    }
+
+    fn create_dir(&mut self, parent_fid: &str, name: &str) -> Result<String, QuarkError> {
+        let parent_fid = parent_fid.to_string();
+        let name = name.to_string();
+        self.call(move |client, access_token, device_id| {
+            client.create_dir(access_token, device_id, &parent_fid, &name)
+        })
+    }
+
+    fn dir_path(&mut self, fid: &str) -> Result<String, QuarkError> {
+        let fid = fid.to_string();
+        self.call(move |client, access_token, device_id| {
+            client.directory_path(access_token, device_id, &fid)
+        })
+    }
+
+    fn save_as(
+        &mut self,
+        pwd_id: &str,
+        stoken: &str,
+        to_pdir_fid: &str,
+        files: &[ShareEntry],
+    ) -> Result<String, QuarkError> {
+        let pwd_id = pwd_id.to_string();
+        let stoken = stoken.to_string();
+        let to_pdir_fid = to_pdir_fid.to_string();
+        let files: Vec<ShareFile> = files.iter().map(share_file).collect();
+        self.call(move |client, access_token, device_id| {
+            client.save_as(
+                access_token,
+                device_id,
+                &pwd_id,
+                &stoken,
+                &to_pdir_fid,
+                &files,
+            )
+        })
+    }
+
+    fn query_task(&mut self, task_id: &str) -> Result<(TaskState, Option<Value>), QuarkError> {
+        let task_id = task_id.to_string();
+        self.call(move |client, access_token, device_id| {
+            client.query_task(access_token, device_id, &task_id)
+        })
+    }
+}
+
+fn share_file(entry: &ShareEntry) -> ShareFile {
+    ShareFile {
+        fid: entry.fid.clone(),
+        name: entry.name.clone(),
+        size: entry.size,
+        dir: entry.dir,
+        token: entry.token.clone(),
+    }
+}
+
 /// 目录嵌套的最大层数与最多发出的列目录请求数，防止巨大的分享拖垮一次转存。
 const MAX_DIR_DEPTH: usize = 3;
 const MAX_DIR_LISTINGS: usize = 20;
 
 /// 顶层没有目标集时，逐层进入子目录查找，返回命中的文件。
-fn find_in_directories(
-    cookie: &str,
+fn find_in_directories<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    session: &mut Session<'_, T, C, K, L>,
     pwd_id: &str,
     stoken: &str,
     top: &[ShareEntry],
     episode: u32,
-) -> Result<Vec<ShareEntry>, String> {
-    let mut level: Vec<ShareEntry> = top.iter().filter(|e| e.dir).cloned().collect();
+) -> Result<Vec<ShareEntry>, QuarkError> {
+    let mut level: Vec<ShareEntry> = top.iter().filter(|entry| entry.dir).cloned().collect();
     let mut listings = 0;
 
     for _ in 0..MAX_DIR_DEPTH {
@@ -397,70 +378,97 @@ fn find_in_directories(
             }
             listings += 1;
 
-            let entries = list_share(cookie, pwd_id, stoken, &dir.fid)?;
+            let entries = list_share_dir(session, pwd_id, stoken, &dir.fid)?;
             let found = select(&entries, Some(episode), &[]);
             if !found.is_empty() {
                 return Ok(found);
             }
-            next.extend(entries.into_iter().filter(|e| e.dir));
+            next.extend(entries.into_iter().filter(|entry| entry.dir));
         }
         level = next;
     }
     Ok(Vec::new())
 }
 
-/// 转存
-fn save(
-    cookie: &str,
+fn list_share_dir<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    session: &mut Session<'_, T, C, K, L>,
     pwd_id: &str,
     stoken: &str,
-    entries: &[ShareEntry],
-    to_pdir_fid: &str,
-) -> Result<String, String> {
-    let fid_list: Vec<String> = entries.iter().map(|e| e.fid.clone()).collect();
-    let token_list: Vec<String> = entries.iter().map(|e| e.token.clone()).collect();
-    let v = http_json(
-        "POST",
-        &format!("{API}/1/clouddrive/share/sharepage/save"),
-        cookie,
-        Some(json!({
-            "fid_list": fid_list,
-            "fid_token_list": token_list,
-            "to_pdir_fid": to_pdir_fid,
-            "pwd_id": pwd_id,
-            "stoken": stoken,
-            "pdir_fid": "0",
-            "scene": "link"
-        })),
-    )?;
-    get_data(&v)
-        .get("task_id")
-        .and_then(|t| t.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "夸克转存未返回 task_id".to_string())
+    pdir_fid: &str,
+) -> Result<Vec<ShareEntry>, QuarkError> {
+    let mut entries = Vec::new();
+    for page in 1..=10 {
+        let files = session.share_page(pwd_id, stoken, pdir_fid, page)?;
+        let count = files.len();
+        entries.extend(files.into_iter().map(ShareEntry::from_share_file));
+        if count < 50 {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+/// 查找或创建目录，返回 fid。
+fn resolve_dir<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    session: &mut Session<'_, T, C, K, L>,
+    parent_fid: &str,
+    name: &str,
+) -> Result<(String, String), QuarkError> {
+    for entry in session.list_dir(parent_fid)? {
+        if entry.dir && entry.name == name {
+            return Ok((entry.fid, name.to_string()));
+        }
+    }
+    let fid = session.create_dir(parent_fid, name)?;
+    Ok((fid, name.to_string()))
+}
+
+/// 已经在中转目录里的文件名。重复保存会在网盘里堆出「xxx(1).mp4」。
+fn existing_names<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    session: &mut Session<'_, T, C, K, L>,
+    parent_fid: &str,
+) -> Result<Vec<String>, QuarkError> {
+    Ok(session
+        .list_dir(parent_fid)?
+        .into_iter()
+        .filter(|entry| !entry.dir)
+        .map(|entry| entry.name)
+        .collect())
 }
 
 /// 转存任务的最大查询次数。扩展里没有 sleep，每次查询自身的网络耗时就是间隔，
 /// 任务通常在几秒内结束，所以给足次数而不是只查 3 次。
 const MAX_TASK_POLLS: usize = 40;
 
-/// 轮询转存任务直到完成或失败。
-fn wait_task(cookie: &str, task_id: &str) -> Result<(), String> {
-    for attempt in 0..MAX_TASK_POLLS {
-        let url = format!("{API}/1/clouddrive/task?task_id={task_id}&retry_index={attempt}");
-        let v = http_json("GET", &url, cookie, None)?;
-        let status = get_data(&v)
-            .get("status")
-            .and_then(|s| s.as_i64())
-            .unwrap_or(-1);
-        match status {
-            2 => return Ok(()),
-            3 => return Err(format!("夸克转存任务失败(task_id={task_id})")),
-            _ if attempt + 1 == MAX_TASK_POLLS => return Err("夸克转存任务超时未完成".to_string()),
-            _ => {}
+/// 轮询转存任务直到完成或失败。单次临时网络错误不立刻放弃。
+fn wait_task<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    session: &mut Session<'_, T, C, K, L>,
+    task_id: &str,
+) -> Result<(), QuarkError> {
+    let mut consecutive_failures = 0;
+    for _ in 0..MAX_TASK_POLLS {
+        match session.query_task(task_id) {
+            Ok((TaskState::Done, _)) => return Ok(()),
+            Ok((TaskState::Failed, _)) => {
+                return Err(QuarkError::failed(
+                    "等待转存任务",
+                    format!("夸克转存任务失败(task_id={task_id})"),
+                ));
+            }
+            Ok((TaskState::Running, _)) => consecutive_failures = 0,
+            Err(error) if error.is_temporary() => {
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
-    Err("夸克转存任务未确认".to_string())
+    Err(QuarkError::failed(
+        "等待转存任务",
+        "夸克转存任务超时未完成，请稍后在网盘中确认",
+    ))
 }
 
 fn requested_episodes(params: &Value) -> Vec<u32> {
@@ -482,109 +490,131 @@ fn requested_episodes(params: &Value) -> Vec<u32> {
         .collect()
 }
 
-fn transfer(c: Candidate, dest: String, params: String) -> Result<Vec<String>, String> {
-    let cookie = kv::get("env/QUARK_COOKIE")
-        .filter(|v| !v.is_empty())
-        .ok_or("未配置 QUARK_COOKIE(夸克登录 Cookie)")?;
-    let params_v: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
-    let episodes = requested_episodes(&params_v);
-    let title = params_v
-        .get("title")
-        .and_then(|t| t.as_str())
-        .unwrap_or(&c.title)
-        .to_string();
-    let kind = params_v
-        .get("kind")
-        .and_then(|k| k.as_str())
-        .unwrap_or("tv")
-        .to_string();
-
-    log::info(&format!(
-        "transfer-quark:转存 {} 集数:{:?} → {}",
-        title, episodes, c.share_url
+/// 用一组宿主能力执行转存，返回网盘内路径。测试通过它注入模拟 HTTP。
+pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    transport: &T,
+    clock: &C,
+    store: &K,
+    lock: &L,
+    request: TransferRequest,
+) -> Result<Vec<String>, QuarkError> {
+    log_info(&format!(
+        "transfer-quark:转存 {} 集数:{:?}",
+        request.title, request.episodes
     ));
 
-    let (pwd_id, passcode) = parse_share(&c.share_url)?;
-    let stoken = share_token(&cookie, &pwd_id, &passcode)?;
-    let share = list_share(&cookie, &pwd_id, &stoken, "0")?;
-    if share.is_empty() {
-        return Err("夸克分享内没有文件(分享可能已失效或被取消)".into());
-    }
-    log::info(&format!("transfer-quark:分享内 {} 个条目", share.len()));
+    let (pwd_id, passcode) = parse_share(&request.share_url)
+        .map_err(|message| QuarkError::failed("解析分享链接", message))?;
+    let mut session = Session::open(transport, clock, store, lock)?;
 
-    let mut selection = if episodes.is_empty() {
-        select(&share, None, &c.files)
-    } else if episodes.len() == 1 {
-        select(&share, Some(episodes[0]), &c.files)
+    let mut first = session.share_detail(&pwd_id, &passcode, 1)?;
+    let stoken = first.stoken.clone();
+    let mut share: Vec<ShareEntry> = first
+        .files
+        .drain(..)
+        .map(ShareEntry::from_share_file)
+        .collect();
+    for page in 2..=10 {
+        if !share.len().is_multiple_of(200) {
+            break;
+        }
+        let next = session.share_detail(&pwd_id, &passcode, page)?;
+        let count = next.files.len();
+        share.extend(next.files.into_iter().map(ShareEntry::from_share_file));
+        if count < 200 {
+            break;
+        }
+    }
+    if share.is_empty() {
+        return Err(QuarkError::failed(
+            "读取分享详情",
+            "夸克分享内没有文件（分享可能已失效或被取消）",
+        ));
+    }
+    log_info(&format!("transfer-quark:分享内 {} 个条目", share.len()));
+
+    let mut selection = if request.episodes.is_empty() {
+        select(&share, None, &request.files)
+    } else if request.episodes.len() == 1 {
+        select(&share, Some(request.episodes[0]), &request.files)
     } else {
-        select_episodes(&share, &episodes)
+        select_episodes(&share, &request.episodes)
     };
     if selection.is_empty() {
-        for episode in &episodes {
+        for episode in &request.episodes {
             selection.extend(find_in_directories(
-                &cookie, &pwd_id, &stoken, &share, *episode,
+                &mut session,
+                &pwd_id,
+                &stoken,
+                &share,
+                *episode,
             )?);
         }
     }
     if selection.is_empty() {
-        return Err(if episodes.is_empty() {
-            "没有可转存的文件".to_string()
+        return Err(if request.episodes.is_empty() {
+            QuarkError::failed("选择文件", "没有可转存的文件")
         } else {
-            format!("分享内没有第 {episodes:?} 集，已放弃转存")
+            QuarkError::failed(
+                "选择文件",
+                format!("分享内没有第 {:?} 集，已放弃转存", request.episodes),
+            )
         });
     }
-    let missing: Vec<u32> = episodes
+    let missing: Vec<u32> = request
+        .episodes
         .iter()
         .copied()
         .filter(|episode| {
-            !selection
-                .iter()
-                .any(|file| episode_number(&file.name) == Some(*episode))
+            !selection.iter().any(|file| {
+                episode_number(&file.name) == Some(*episode) || request.files.contains(&file.name)
+            })
         })
         .collect();
-    if !missing.is_empty() && missing.len() == episodes.len() {
-        return Err(format!("分享内没有第 {missing:?} 集，已放弃转存"));
+    if !missing.is_empty() && missing.len() == request.episodes.len() {
+        return Err(QuarkError::failed(
+            "选择文件",
+            format!("分享内没有第 {missing:?} 集，已放弃转存"),
+        ));
     }
     if !missing.is_empty() {
-        log::warn(&format!(
+        log_warn(&format!(
             "transfer-quark:分享里缺第 {missing:?} 集，其余集继续转存"
         ));
     }
 
-    // 中转目录:staging 根(用 dest fid 或查找/创建 guyu-staging)→ 分类 → 剧名
-    let (stage_fid, stage_name) = if !dest.is_empty() {
-        (dest.clone(), "staging".to_string())
+    // 中转目录：staging 根（用 dest fid 或查找/创建 guyu-staging）→ 分类 → 剧名。
+    // dest 是一个 fid，返回给下载端的路径必须用它在网盘里的真实名字和层级，
+    // 不能假定它叫 "staging"，否则 OpenList 会按不存在的路径去列目录。
+    let (stage_fid, stage_path) = if request.dest.is_empty() {
+        resolve_dir(&mut session, "0", "guyu-staging")?
     } else {
-        resolve_dir(&cookie, "0", "guyu-staging")?
+        (request.dest.clone(), session.dir_path(&request.dest)?)
     };
-    let (category_fid, category) = resolve_dir(&cookie, &stage_fid, category_name(&kind))?;
-    let (title_fid, _) = resolve_dir(&cookie, &category_fid, &title)?;
+    let (category_fid, category) =
+        resolve_dir(&mut session, &stage_fid, category_name(&request.kind))?;
+    let (title_fid, _) = resolve_dir(&mut session, &category_fid, &request.title)?;
 
-    // 目标文件已经在中转目录里就不再保存：重复保存会在网盘里堆出「xxx(1).mp4」，白占空间。
-    let existing: Vec<String> = list_dir(&cookie, &title_fid)?
-        .into_iter()
-        .filter(|(_, _, dir)| !dir)
-        .map(|(_, name, _)| name)
-        .collect();
+    let existing = existing_names(&mut session, &title_fid)?;
     let pending: Vec<ShareEntry> = selection
         .iter()
-        .filter(|e| e.dir || !existing.contains(&e.name))
+        .filter(|entry| entry.dir || !existing.contains(&entry.name))
         .cloned()
         .collect();
     let task_id = if pending.is_empty() {
-        log::info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
+        log_info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
         String::new()
     } else {
-        let task_id = save(&cookie, &pwd_id, &stoken, &pending, &title_fid)?;
-        wait_task(&cookie, &task_id)?;
+        let task_id = session.save_as(&pwd_id, &stoken, &title_fid, &pending)?;
+        wait_task(&mut session, &task_id)?;
         task_id
     };
 
     let paths: Vec<String> = selection
         .iter()
-        .map(|e| format!("/{stage_name}/{category}/{title}/{}", e.name))
+        .map(|entry| format!("/{stage_path}/{category}/{}/{}", request.title, entry.name))
         .collect();
-    log::info(&format!(
+    log_info(&format!(
         "transfer-quark:转存完成 {} 个条目，目录 {title_fid}，任务 {task_id}",
         paths.len()
     ));
@@ -600,14 +630,40 @@ impl guyu::Extension for Component {
         let StepInput::Choice(chosen) = input else {
             return Ok(StepResult::Failed("transfer-quark 只接受 choice".into()));
         };
-        let config: serde_json::Value =
-            serde_json::from_str(&ctx.config_json).unwrap_or(serde_json::Value::Null);
+        let config: Value = serde_json::from_str(&ctx.config_json).unwrap_or(Value::Null);
         let dest = config
             .get("QUARK_STAGE_FID")
-            .and_then(|value| value.as_str())
+            .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        match transfer(chosen.candidate, dest, chosen.query.params) {
+        let params: Value = serde_json::from_str(&chosen.query.params).unwrap_or(Value::Null);
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&chosen.candidate.title)
+            .to_string();
+        let kind = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("tv")
+            .to_string();
+        let mut episodes = requested_episodes(&params);
+        if episodes.is_empty() {
+            episodes = ctx.episodes.clone();
+        }
+        if episodes.is_empty() {
+            episodes.extend(chosen.query.episode);
+        }
+
+        let request = TransferRequest {
+            share_url: chosen.candidate.share_url,
+            title,
+            files: chosen.candidate.files,
+            episodes,
+            kind,
+            dest,
+        };
+        match transfer_with(&WasmHost, &WasmHost, &WasmHost, &WasmHost, request) {
             Ok(paths) => {
                 let files = paths
                     .into_iter()
@@ -619,7 +675,43 @@ impl guyu::Extension for Component {
                     .collect();
                 Ok(StepResult::Done(StepOutput::RemoteFiles(files)))
             }
-            Err(message) => Ok(StepResult::Failed(message)),
+            Err(error) => {
+                let mut message = error.to_string();
+                if error.is_temporary() {
+                    message.push_str("（临时网络错误，凭据仍然保留，稍后重试即可）");
+                }
+                log_warn(&format!("transfer-quark:转存失败:{message}"));
+                Ok(StepResult::Failed(message))
+            }
+        }
+    }
+
+    fn act(&mut self, name: String, _ctx: CallContext) -> Result<String, String> {
+        let client = QuarkClient::new(&WasmHost, &WasmHost);
+        match name.as_str() {
+            "auth-start" => {
+                let url = start_auth(&client, &WasmHost, &WasmHost)
+                    .map_err(|error| error.to_string())?;
+                Ok(format!(
+                    "请在浏览器打开以下地址完成授权：\n{url}\n\n在浏览器确认后，回到扩展页面点击「完成授权」。"
+                ))
+            }
+            "auth-finish" => {
+                finish_auth(&client, &WasmHost, &WasmHost)
+                    .map_err(|error| error.to_string())?;
+                Ok("授权完成，夸克凭据已保存在扩展内。".to_string())
+            }
+            "auth-status" => match auth_status(&WasmHost).map_err(|error| error.to_string())? {
+                AuthStatus::Authorized => Ok("已授权，可以直接开始转存。".to_string()),
+                AuthStatus::Pending => Ok(
+                    "等待浏览器确认。确认后请点击「完成授权」；如果授权页已关闭，请重新点击「开始授权」。"
+                        .to_string(),
+                ),
+                AuthStatus::NotAuthorized => {
+                    Ok("未授权。请点击「开始授权」，在浏览器中确认后点击「完成授权」。".to_string())
+                }
+            },
+            other => Err(format!("transfer-quark 不支持操作 {other}")),
         }
     }
 }

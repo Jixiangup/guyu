@@ -27,7 +27,7 @@ CLI 显示任务状态、进度和宿主给出的消息。细节见宿主日志�
 | 搜索 | PanSou 能不能登、搜不搜得到；`curl` 一下 `/api/health` |
 | 校验 | 候选链接本身是否失效；PanSou 的 `/api/check/links` 返回 `state` |
 | 决策 | 选的是哪个 decider；`--strategy auto` 是否真的传进去了 |
-| 转存 | 夸克 Cookie 过期没、中转目录还在不在 |
+| 转存 | 扩展授权状态、中转目录还在不在 |
 | 下载 | OpenList Token、挂载路径 `OPENLIST_ROOT`、文件大小是否一致 |
 | 整理 | 文件名能不能识别出集号、磁盘空间、目标是否已存在 |
 | 发布 | `PUBLISH_OPENLIST_ROOT` 是否对应 OpenList 里可写的 Local 存储、OpenList 令牌权限、目标机器磁盘空间 |
@@ -94,7 +94,7 @@ curl --fail-with-body -sS http://127.0.0.1:5266/api/v1/extensions \
 
 ### 转存一直失败
 
-九成是 `QUARK_COOKIE` 过期。重新登录夸克网页版取 Cookie，更新 `transfer-quark` 的配置后重试失败集。Cookie 是短命的凭据，不要指望它长期有效。
+九成是授权失效。打开扩展页面点「查看授权状态」：显示已授权时先重试失败集，扩展会自动轮换 access token；提示未授权时点「开始授权」→「完成授权」。不要复制 Cookie，也不要把 token 写进配置。
 
 ### 下载的文件大小对不上
 

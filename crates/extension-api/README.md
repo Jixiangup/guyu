@@ -6,7 +6,7 @@ Guyu 官方扩展的 Rust SDK（guest 端）。它把 `wit-bindgen` 生成的 WA
 ## 与宿主的分工
 
 - 本 crate 运行在扩展（wasm32）一侧，负责实现 `guyu:abi` 的 `run` / `act` 导出，并重导出
-  `abi`（`http`、`kv`、`log`、`filesystem`、`types` 等宿主能力）。
+  `abi`（`http`、`kv`、`log`、`lock`、`clock`、`filesystem`、`types` 等宿主能力）。
 - 宿主侧的绑定在 `guyu-wasm-abi` crate：它用 `wasmtime::component::bindgen!` 从
   同一份 WIT（`crates/extension-api/wit/`）生成加载代码。两端共享这份 WIT，
   ABI 版本为 `guyu:abi@0.1.0`。
@@ -60,6 +60,10 @@ guyu::register_extension!(MyExtension);
 
 `act` 有默认实现（返回“不支持操作”），扩展没有独立操作时不需要写。宿主每次调用都会
 新建扩展实例，所以 `new()` 里不要读取宿主能力（`kv` 等），在 `run` / `act` 内读取即可。
+
+`lock` 提供扩展内的命名互斥锁：`acquire(name)` 在已被其他调用持有时阻塞，`release(name)`
+显式释放；调用结束（包括 trap）时宿主自动释放该调用持有的锁。它可以用来串行化 token
+轮换这类先读后写的跨调用操作。`clock.now-ms()` 返回 Unix 毫秒时间，供签名请求使用。
 
 ## 构建并验证组件
 

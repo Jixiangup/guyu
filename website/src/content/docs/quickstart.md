@@ -81,9 +81,10 @@ cargo run -p guyu
 | 变量 | 用途 |
 | --- | --- |
 | `PANSOU_BASE_URL` / `PANSOU_USER` / `PANSOU_PASSWORD` | 搜索、校验 |
-| `QUARK_COOKIE` | 夸克转存 |
 | `OPENLIST_URL` / `OPENLIST_TOKEN` / `OPENLIST_ROOT` | 下载 |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` / `JELLYFIN_MEDIA_ROOT` | 入库验证 |
+
+夸克不需要在这里填 Cookie：安装 `transfer-quark` 后，在扩展页面点「开始授权」，浏览器确认后点「完成授权」。凭据保存在扩展私有 KV，access token 过期会自动轮换。
 
 保存配置后，确认每个扩展的声明主机，分别批准 `http.fetch`、需要的暂存操作和 `kv.self`。官方扩展之间也各自批准，例如同样使用 PanSou 的搜索与校验。接口及示例见[配置参考](/docs/configuration/#配置并批准扩展)。
 

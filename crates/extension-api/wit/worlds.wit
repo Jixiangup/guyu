@@ -5,6 +5,8 @@ world extension {
   import kv;
   import http;
   import log;
+  import lock;
+  import clock;
   import filesystem;
   use types.{step-input, step-result, call-context};
   export run: func(input: step-input, ctx: call-context) -> result<step-result, string>;

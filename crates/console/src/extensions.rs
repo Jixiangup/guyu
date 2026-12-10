@@ -4,8 +4,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Task, Window,
+    AnyElement, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
     component::{
         ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
@@ -83,6 +83,8 @@ enum Operation {
 struct OperationFeedback {
     message: Option<String>,
     error: Option<String>,
+    /// 动作结果里可以直接打开的 URL（如「开始授权」返回的授权页）。
+    url: Option<String>,
 }
 
 struct ExtensionDetail {
@@ -853,7 +855,13 @@ impl Extensions {
                             detail.action_feedback.message = Some(format!("{label}已完成"));
                         }
                         Ok(result) => {
+                            detail.action_feedback.url = first_url(&result);
                             detail.action_feedback.message = Some(format!("{label}结果\n{result}"));
+                            if let Some(url) = detail.action_feedback.url.clone() {
+                                // 授权页这类结果必须能点到：直接交给系统浏览器，
+                                // 界面上同时保留「复制链接」，避免自动打开失败时无路可走。
+                                cx.open_url(&url);
+                            }
                         }
                         Err(_) if catalog_changed => {
                             detail.action_feedback.error = Some(format!(
@@ -1180,7 +1188,11 @@ impl Extensions {
                     ),
                 )
             })
-            .child(detail.config_feedback.render("extension-config-feedback"))
+            .child(
+                detail
+                    .config_feedback
+                    .render("extension-config-feedback", cx),
+            )
     }
 
     fn render_field(
@@ -1324,7 +1336,7 @@ impl Extensions {
                                 ),
                         ),
                     )
-                    .child(detail.grant_feedback.render("extension-grant-feedback"))
+                    .child(detail.grant_feedback.render("extension-grant-feedback", cx))
                     .into_any_element(),
             })
     }
@@ -1413,7 +1425,7 @@ impl Extensions {
                         view.run_action(id.clone(), label.clone(), window, cx)
                     }))
             })))
-            .child(detail.action_feedback.render("extension-action-feedback"))
+            .child(detail.action_feedback.render("extension-action-feedback", cx))
     }
 }
 
@@ -1469,7 +1481,10 @@ impl Render for Extensions {
                             )
                         }))
                     })
-                    .child(self.reload_feedback.render("extensions-reload-feedback"))
+                    .child(
+                        self.reload_feedback
+                            .render("extensions-reload-feedback", cx),
+                    )
                     .children(
                         self.list_error
                             .clone()
@@ -1723,7 +1738,7 @@ impl SettingControl {
 }
 
 impl OperationFeedback {
-    fn render(&self, id: &'static str) -> impl IntoElement {
+    fn render(&self, id: &'static str, cx: &Context<Extensions>) -> impl IntoElement {
         v_flex()
             .gap_1()
             .children(
@@ -1734,7 +1749,42 @@ impl OperationFeedback {
             .children(self.message.clone().map(|message| {
                 Feedback::success(SharedString::from(format!("{id}-message")), message)
             }))
+            .when_some(self.url.clone(), |content, url| {
+                content.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-open")))
+                                .xsmall()
+                                .outline()
+                                .label("在浏览器打开")
+                                .on_click(cx.listener({
+                                    let url = url.clone();
+                                    move |_, _, _, cx| cx.open_url(&url)
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-copy")))
+                                .xsmall()
+                                .outline()
+                                .label("复制链接")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                })),
+                        ),
+                )
+            })
     }
+}
+
+/// 从动作结果里取出第一个 http(s) URL，供「在浏览器打开」和「复制链接」使用。
+fn first_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|part| part.starts_with("https://") || part.starts_with("http://"))
+        .map(|url| {
+            url.trim_end_matches([',', '。', '，', ')', '）', ']'])
+                .to_string()
+        })
 }
 
 impl GrantDraft {

@@ -7,11 +7,18 @@ output: remote-files
 produces: openlist
 capabilities:
   - id: http.fetch
-    hosts: [pan.quark.cn, drive.quark.cn, drive-h.quark.cn]
+    hosts: [open-api-drive.quark.cn, drive-pc.quark.cn]
+  - id: kv.self
+console:
+  page: true
+actions:
+  - id: auth-start
+    label: 开始授权
+  - id: auth-finish
+    label: 完成授权
+  - id: auth-status
+    label: 查看授权状态
 config:
-  - key: QUARK_COOKIE
-    label: 夸克 Cookie
-    type: secret
   - key: QUARK_STAGE_FID
     label: 夸克中转目录 ID
     type: string

@@ -63,7 +63,7 @@ flowchart TD
   S --> V[validator-pansou<br/>剔除失效链接]
   V --> D[decider<br/>选定一个候选]
   D --> T[transfer-quark<br/>保存到夸克网盘]
-  T -->|夸克 Cookie| Q[(夸克网盘<br/>guyu-staging/…)]
+  T -->|access token| Q[(夸克网盘<br/>guyu-staging/…)]
   Q --> L[downloader-openlist<br/>经 OpenList 下载]
   L -->|STAGING_DIR| G[整理<br/>宿主]
   G -->|MEDIA_ROOT| M[(宿主本机的媒体库目录)]
@@ -81,9 +81,9 @@ flowchart TD
 | --- | --- | --- | --- |
 | 补全元数据 | `metadata-tmdb` | `TMDB_API_KEY`（可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`、`GUYU_COMPLETE_LIMIT`） | 只有不带集号的 tv/anime 任务用到；详见 [流程逐步详解](/docs/steps) |
 | 搜索 | `search-pansou` | `PANSOU_BASE_URL`、`PANSOU_USER`、`PANSOU_PASSWORD` | PanSou 开启认证时必填账号密码 |
-| 校验 | `validator-pansou` | 同上 | 先用 PanSou 检测链接，再（指定了集号时）查看分享内容，只留下确实含该集的候选。查看分享不需要夸克 Cookie |
+| 校验 | `validator-pansou` | 同上 | 先用 PanSou 检测链接，再（指定了集号时）查看分享内容，只留下确实含该集的候选。查看分享不需要账号授权 |
 | 决策 | `decider-auto` 等 | 无（`decider-ai` 需要 `AI_*`） | `--strategy auto` 选第一个候选 |
-| 转存 | `transfer-quark` | `QUARK_COOKIE` | 与 OpenList 里 Quark 存储用同一个账号 |
+| 转存 | `transfer-quark` | 无（扩展页面完成夸克授权） | 与 OpenList 里 Quark 存储用同一个账号；凭据保存在扩展私有 KV 并自动轮换 |
 | 下载 | `downloader-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`OPENLIST_ROOT` | `OPENLIST_ROOT` 必须等于 OpenList 里 Quark 存储的挂载路径 |
 | 整理 | 宿主 | `MEDIA_ROOT`、`STAGING_DIR` | 目录会自动创建 |
 | 发布 | `publisher-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PUBLISH_OPENLIST_ROOT`（可选） | 不填 `PUBLISH_OPENLIST_ROOT` 就跳过，适用于宿主与 Jellyfin 在同一台机器 |
@@ -146,16 +146,15 @@ OpenList 容器以非 root 用户（uid 1001）运行，所以媒体目录的属
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `component imports instance media-bot:abi/kv` | `EXTENSIONS_DIR` 指向了旧版本编译的 `.wasm` | 设为 `dist/extensions`，并执行 `./scripts/build-extensions.sh` |
-| `.env 解析失败` 并回显一整行 Cookie | `.env` 里值含空格或分号但没加引号 | 写成 `QUARK_COOKIE='整串 Cookie'`。报错会回显这一行，注意别把日志外传 |
 | `未配置 PANSOU_BASE_URL` | 没有 `.env`，或变量为空 | 填写后重试；同名环境变量优先于 `.env` |
 | PanSou 登录返回 `用户名或密码错误` | 账号不对 | 账号密码以服务端 `PANSOU_AUTH_USERS` 为准 |
 | 搜索得到 0 个候选 | 服务器连不上 Telegram，只查频道源会为空 | 扩展已用 `src=all`；若仍为 0，先 `curl` PanSou 确认有结果 |
 | `不是夸克分享链接` | 候选是其他网盘 | 扩展已只保留夸克候选；`--link` 时需自己给夸克链接 |
-| `夸克接口 HTTP 404` | 接口路径或缺少 `pr=ucpro&fr=pc` 参数 | 使用本仓库当前的 `transfer-quark` |
+| `夸克接口 HTTP 404` | 接口路径与开放平台不符 | 使用本仓库当前的 `transfer-quark`，并确认 `open-api-drive.quark.cn` 已在扩展里批准 |
 | `分享内没有第 N 集，已放弃转存` | 选中的分享里没有目标集 | 换一个分享，或用 `--link` 指定 |
 | `OpenList 拒绝写入 …` | `PUBLISH_OPENLIST_ROOT` 对应的存储不可写（常见是目录属主不是容器用户），或路径不是 Local 存储 | 在 OpenList 里确认该存储可写、挂载路径一致，并检查目录属主 |
 | `OpenList 挂载目录下未找到文件` | 目录缓存未刷新、`OPENLIST_ROOT` 与挂载路径不一致 | 确认挂载路径，再重试；扩展会逐层刷新并重试 |
-| `夸克接口拒绝（Cookie 可能已过期）` | Cookie 失效 | 同时更新 `.env` 和 OpenList 存储里的 Cookie |
+| `授权已失效，请重新授权` | refresh token 失效或被解绑 | 在扩展页面重新点「开始授权」→「完成授权」；OpenList 里 Quark 存储的授权是另一套，需要时单独更新 |
 | `媒体库未索引到目标文件` | Jellyfin 看不到成品：没配置发布，或发布目标不是 Jellyfin 的媒体根；或 Jellyfin 里没有对应媒体库 | 配好 `PUBLISH_OPENLIST_ROOT`，或让 `MEDIA_ROOT` 就是 Jellyfin 的媒体根；确认 Jellyfin 里有 `tv/` 对应的库 |
 | Jellyfin 播放时报「无法找到有效的媒体源」 | 条目的媒体流为空：文件在 Jellyfin 探测时还没写完整，探测结果被缓存了 | 对该条目做一次完整刷新：`POST /Items/{id}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true`，或在 Jellyfin 界面里「刷新元数据 → 替换所有元数据」。之后 `MediaSources` 里应有 `Video`、`Audio` 流 |
 | Jellyfin 里没有简介、海报，`ProviderIds` 为空 | Jellyfin 所在主机访问不了 TMDb（`api.themoviedb.org` 超时），日志里是 `TmdbClientManager.EnsureClientConfigAsync` 的 HttpClient 异常。每次扫描还会因此拖到一两分钟 | 给 Jellyfin 容器配 `HTTP_PROXY` / `HTTPS_PROXY`（compose 的 `environment`，`NO_PROXY` 写 `localhost,127.0.0.1,::1`），重建容器后对条目做一次完整刷新，并把媒体库的元数据语言设为 `zh`、国家设为 `CN`。已在真实环境验证：TMDb 的简介、海报、集标题都能取到。也可以由 guyu 在整理阶段生成 NFO，**未实现** |

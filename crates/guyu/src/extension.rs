@@ -1,9 +1,10 @@
 //! WASM 运行时：组件加载、宿主能力（kv/http/log/filesystem）实现、按 kind 调用扩展。
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -48,6 +49,34 @@ const MAX_EXTENSION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// 由引擎在调用下载扩展前注入，宿主流式下载时周期上报；同线程同步调用，不能阻塞。
 pub type DownloadProgressFn = Box<dyn Fn(u64, u64, f64) + Send + Sync>;
 
+/// 一个扩展实例内的命名锁表。锁按扩展隔离，调用结束时由 [`HostState`] 自动释放。
+#[derive(Default)]
+struct ExtensionLocks {
+    held: Mutex<HashSet<String>>,
+    released: Condvar,
+}
+
+impl ExtensionLocks {
+    fn acquire(&self, name: &str) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(name) {
+            held = self
+                .released
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        held.insert(name.to_string());
+    }
+
+    fn release(&self, name: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+        self.released.notify_all();
+    }
+}
+
 /// 扩展调用时可见的宿主状态（实现各 world 的 Host trait）
 pub struct HostState {
     pub extension_name: Arc<str>,
@@ -57,6 +86,16 @@ pub struct HostState {
     config_values: serde_json::Map<String, serde_json::Value>,
     staging_root: std::path::PathBuf,
     download_progress: Option<DownloadProgressFn>,
+    locks: Arc<ExtensionLocks>,
+    held_locks: Vec<String>,
+}
+
+impl Drop for HostState {
+    fn drop(&mut self) {
+        for name in self.held_locks.drain(..) {
+            self.locks.release(&name);
+        }
+    }
 }
 
 impl HostState {
@@ -305,6 +344,38 @@ macro_rules! impl_host_traits {
                     }
                     Err(e) => Err(HttpError::Transport(e.to_string())),
                 }
+            }
+        }
+
+        impl abi::$m::guyu::abi::lock::Host for HostState {
+            fn acquire(&mut self, name: String) -> Result<(), String> {
+                if name.trim().is_empty() {
+                    return Err("锁名不能为空".to_string());
+                }
+                if self.held_locks.iter().any(|held| held == &name) {
+                    return Ok(());
+                }
+                self.locks.acquire(&name);
+                self.held_locks.push(name);
+                Ok(())
+            }
+
+            fn release(&mut self, name: String) -> Result<(), String> {
+                let Some(index) = self.held_locks.iter().position(|held| held == &name) else {
+                    return Ok(());
+                };
+                self.held_locks.remove(index);
+                self.locks.release(&name);
+                Ok(())
+            }
+        }
+
+        impl abi::$m::guyu::abi::clock::Host for HostState {
+            fn now_ms(&mut self) -> u64 {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as u64)
+                    .unwrap_or_default()
             }
         }
 
@@ -609,6 +680,7 @@ pub struct LoadedExtension {
     state: Arc<State>,
     config: Arc<RwLock<Config>>,
     http: Arc<reqwest::blocking::Client>,
+    locks: Arc<ExtensionLocks>,
 }
 
 fn build_engine() -> Result<WasmEngine> {
@@ -692,6 +764,7 @@ impl LoadedExtension {
             state,
             config,
             http,
+            locks: Arc::new(ExtensionLocks::default()),
         };
         let config = extension
             .config
@@ -722,6 +795,8 @@ impl LoadedExtension {
                 config_values,
                 staging_root: config.staging_dir.clone(),
                 download_progress,
+                locks: self.locks.clone(),
+                held_locks: Vec::new(),
             },
         );
         store
