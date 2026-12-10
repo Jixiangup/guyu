@@ -569,3 +569,111 @@ fn interrupted_metadata_queries_are_recovered_on_restart() {
     };
     assert!(state.finish_metadata(&id, "v2", &metadata).expect("写入"));
 }
+
+#[test]
+fn attempts_persist_across_retry_and_round_increments() {
+    use guyu_api::CandidateAttempt;
+
+    let state = State::open_in_memory().expect("状态库");
+    let request = guyu_core::TaskRequest {
+        title: "换源".into(),
+        episode: Some(163),
+        episodes: vec![163, 164],
+        kind: guyu_core::MediaKind::Tv,
+        decision_strategy: None,
+        share_url: None,
+        decision_params: None,
+        force: false,
+    };
+    let id = state.create_task(&request, None).expect("草稿");
+    state.start_task(&id).expect("入队");
+    state.claim_task(&id).expect("领取");
+
+    let first = CandidateAttempt {
+        candidate_id: "c1".into(),
+        episodes: vec![163, 164],
+        reason: "分享已失效或被取消（code=41012）".into(),
+        at: 10,
+        round: 0,
+    };
+    state.record_attempt(&id, &first).expect("记录尝试");
+    state
+        .mark_failed(&id, "转存失败：候选池已遍历完")
+        .expect("标记失败");
+
+    let record = state.get_task(&id).expect("读").expect("存在");
+    assert_eq!(record.attempts.len(), 1);
+    assert_eq!(record.attempted_this_round(), vec!["c1".to_string()]);
+
+    // 重试后进入新一轮：历史记录保留，本轮尝试集合清空。
+    let retried = state.retry_task(&id).expect("重试");
+    assert_eq!(retried.attempt_round, 1);
+    assert_eq!(retried.attempts.len(), 1, "上一轮失败记录要保留");
+    assert!(retried.attempted_this_round().is_empty());
+    assert_eq!(retried.chosen, None);
+
+    // 只把失败分集放回待处理，重试只处理剩余集。
+    assert_eq!(
+        crate_device_remaining(&retried),
+        vec![163, 164],
+        "失败分集重新待处理"
+    );
+}
+
+/// 测试里复用引擎的「仍需执行分集」口径：把 request 换成任务保存的集号。
+fn crate_device_remaining(record: &guyu_host::state::TaskRecord) -> Vec<u32> {
+    let request = record.req.clone();
+    guyu_host::engine::remaining_episodes(record, &request)
+}
+
+#[test]
+fn user_choice_source_is_recorded_and_cleared_when_reverting_to_candidates() {
+    use guyu_host::state::ChoiceSource;
+
+    let state = State::open_in_memory().expect("状态库");
+    let request = guyu_core::TaskRequest {
+        title: "人工选择".into(),
+        episode: Some(1),
+        episodes: vec![1],
+        kind: guyu_core::MediaKind::Tv,
+        decision_strategy: None,
+        share_url: None,
+        decision_params: None,
+        force: false,
+    };
+    let id = state.create_task(&request, None).expect("草稿");
+    state.start_task(&id).expect("入队");
+    let candidates = vec![guyu_core::Candidate {
+        id: "c1".into(),
+        title: "候选".into(),
+        share_url: "https://pan.quark.cn/s/abc".into(),
+        source: "pansou".into(),
+        size: None,
+        files: vec![],
+        meta: "{}".into(),
+    }];
+    state
+        .update_task(
+            &id,
+            guyu_core::ScheduleStatus::Running,
+            10,
+            Some("等待用户选择候选"),
+            Some(&candidates),
+            None,
+            None,
+        )
+        .expect("写入候选");
+    state.mark_parked(&id, "等待用户选择候选").expect("挂起");
+    state
+        .choose_candidate(&id, "c1", "已选择候选:c1")
+        .expect("人工选择");
+
+    let record = state.get_task(&id).expect("读").expect("存在");
+    assert_eq!(record.chosen_source, Some(ChoiceSource::User));
+
+    // 人工候选失败后清掉选择，回到候选选择。
+    state.clear_chosen(&id).expect("清选择");
+    let record = state.get_task(&id).expect("读").expect("存在");
+    assert_eq!(record.chosen, None);
+    assert_eq!(record.chosen_source, None);
+}

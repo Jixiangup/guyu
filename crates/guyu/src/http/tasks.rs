@@ -91,6 +91,7 @@ impl From<&TaskRecord> for TaskView {
             error: record.error.clone(),
             step: record.step.clone(),
             step_label: record.step_label.clone(),
+            attempts: record.attempts.clone(),
             created_at: record.created_at,
             updated_at: record.updated_at,
             profile: record.profile.name.clone(),

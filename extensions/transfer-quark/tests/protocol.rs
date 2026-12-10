@@ -1023,3 +1023,74 @@ fn concurrent_transfers_rotate_only_once() {
     assert_eq!(credentials.access_token, "new-access");
     assert_eq!(credentials.refresh_token, "new-refresh");
 }
+
+#[test]
+fn unknown_saveas_result_is_verified_before_retrying() {
+    let list_calls = std::sync::Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let calls = std::sync::Arc::clone(&list_calls);
+    let saveas_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let saveas_counter = std::sync::Arc::clone(&saveas_calls);
+    let transport = MockTransport::new(move |request| match url_path(&request.url).as_str() {
+        "/1/clouddrive/share/sharepage/v2/detail" => respond(share_detail(
+            json!([{
+                "fid": "fid-3",
+                "file_name": "剧.S01E03.mkv",
+                "size": 10,
+                "dir": false,
+                "share_fid_token": "token-3"
+            }]),
+            "stoken-1",
+        )),
+        "/open/v1/file/list" => {
+            let parent = body_json(request)["parent_fid"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut counts = calls.lock().expect("目录调用记录");
+            let seen = counts.entry(parent.clone()).or_default();
+            *seen += 1;
+            // 第一次列剧名目录时文件还没出现；核对阶段第二次列到了目标文件。
+            let files = if parent == "fid-剧" && *seen >= 2 {
+                json!([{ "fid": "fid-3", "file_name": "剧.S01E03.mkv", "dir": false }])
+            } else {
+                json!([])
+            };
+            respond(json!({ "status": 0, "data": { "file_list": files, "last_page": true } }))
+        }
+        "/open/v1/dir" => {
+            let name = body_json(request)["dir_path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            respond(json!({ "status": 0, "data": { "fid": format!("fid-{name}") } }))
+        }
+        "/open/v1/share/saveas" => {
+            saveas_counter.fetch_add(1, Ordering::SeqCst);
+            Err(HttpError::Transport("connection reset".to_string()))
+        }
+        other => panic!("未预期的请求 {other}"),
+    });
+    let store = MemoryKv::default();
+    seed_credentials(&store, "access-1", "refresh-1");
+    let lock = MemoryLock::default();
+
+    let paths = transfer_with(
+        &transport,
+        &FixedClock,
+        &store,
+        &lock,
+        TransferRequest {
+            share_url: "https://pan.quark.cn/s/share123".to_string(),
+            title: "剧".to_string(),
+            files: Vec::new(),
+            episodes: vec![3],
+            kind: "tv".to_string(),
+            dest: String::new(),
+        },
+    )
+    .expect("提交结果未知但远端已出现文件时按成功处理");
+
+    assert_eq!(paths, vec!["/guyu-staging/电视剧/剧/剧.S01E03.mkv"]);
+    assert_eq!(saveas_calls.load(Ordering::SeqCst), 1, "不能重复提交转存");
+    assert_eq!(transport.path_calls("/open/v1/task/query"), 0);
+}

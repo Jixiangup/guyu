@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 
-use guyu_api::{MetadataStatus, TaskActions, TaskMetadata};
+use guyu_api::{CandidateAttempt, MetadataStatus, TaskActions, TaskMetadata};
 use guyu_core::{
     Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, Profile, PublishedFile,
     RunStatus, ScheduleStatus, TaskRequest, run_status,
@@ -61,6 +61,39 @@ pub struct TaskRecord {
     pub metadata: TaskMetadata,
     /// 产生当前元数据结果的那次输入版本。
     pub metadata_version: String,
+    /// 候选尝试与换源记录，按时间升序。
+    pub attempts: Vec<CandidateAttempt>,
+    /// `chosen` 的来源：自动决策还是人工确认。
+    pub chosen_source: Option<ChoiceSource>,
+    /// 当前执行轮次；重试时递增，用来区分本轮尝试与历史记录。
+    pub attempt_round: u32,
+}
+
+/// 候选选择的来源。人工选择的候选失败时回到选择，自动选择的按换源处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceSource {
+    /// 决策扩展自动选定。
+    Auto,
+    /// 用户通过确认接口选定。
+    User,
+}
+
+impl ChoiceSource {
+    /// 写入数据库的字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChoiceSource::Auto => "auto",
+            ChoiceSource::User => "user",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(ChoiceSource::Auto),
+            "user" => Some(ChoiceSource::User),
+            _ => None,
+        }
+    }
 }
 
 /// 任务被取消的来源。
@@ -94,6 +127,15 @@ impl TaskRecord {
     /// 任务是否已经被 worker 领取过。跨重启/重试都保留。
     pub fn claimed(&self) -> bool {
         self.first_claimed_at.is_some()
+    }
+
+    /// 本轮执行里已经尝试过的候选 ID。
+    pub fn attempted_this_round(&self) -> Vec<String> {
+        self.attempts
+            .iter()
+            .filter(|attempt| attempt.is_round(self.attempt_round))
+            .map(|attempt| attempt.candidate_id.clone())
+            .collect()
     }
 
     /// 宿主允许的操作。界面与客户端都按这里展示按钮，不各自推导状态。
@@ -286,7 +328,7 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label, first_claimed_at, cancel_source, metadata_status, metadata_json, metadata_version";
+const TASK_COLUMNS: &str = "id, req_json, stage, progress, message, candidates_json, chosen, error, created_at, updated_at, step, items_json, schedule, files_json, local_json, profile_yaml, step_index, completed_step, published_json, step_label, first_claimed_at, cancel_source, metadata_status, metadata_json, metadata_version, attempts_json, chosen_source, attempt_round";
 
 const DEFAULT_PROFILE_BODY: &str =
     "SELECT body FROM profile WHERE is_default = 1 ORDER BY name LIMIT 1";
@@ -425,6 +467,13 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
         metadata: serde_json::from_str(&row.get::<_, String>(23)?)
             .context("任务元数据反序列化失败")?,
         metadata_version: row.get(24)?,
+        attempts: serde_json::from_str(&row.get::<_, String>(25)?)
+            .context("候选尝试记录反序列化失败")?,
+        chosen_source: row
+            .get::<_, Option<String>>(26)?
+            .as_deref()
+            .and_then(ChoiceSource::parse),
+        attempt_round: row.get::<_, i64>(27)?.clamp(0, i64::from(u32::MAX)) as u32,
     })
 }
 
@@ -601,6 +650,9 @@ impl State {
             ("metadata_status", "TEXT NOT NULL DEFAULT 'idle'"),
             ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("metadata_version", "TEXT NOT NULL DEFAULT ''"),
+            ("attempts_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("chosen_source", "TEXT"),
+            ("attempt_round", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists = conn
                 .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1")?
@@ -1331,8 +1383,14 @@ impl State {
                 serde_json::to_string(&files).context("已发布文件序列化失败")?,
             ),
         };
+        let source = format!("{column} = ?4");
+        let source = if column == "chosen" {
+            format!("{source}, chosen_source = 'auto'")
+        } else {
+            source
+        };
         let sql = format!(
-            "UPDATE tasks SET completed_step = ?2, updated_at = ?3, {column} = ?4
+            "UPDATE tasks SET completed_step = ?2, updated_at = ?3, {source}
              WHERE id = ?1 AND deleted_at IS NULL AND step_index = ?2
                AND schedule NOT IN ('done', 'failed', 'cancelled')"
         );
@@ -1609,14 +1667,54 @@ impl State {
         let now = now_ms();
         transaction.execute(
             "UPDATE tasks SET stage = ?2, schedule = ?2, progress = 0, message = NULL,
-             candidates_json = '[]', chosen = NULL, error = NULL, step = NULL, step_index = NULL, step_label = NULL,
+             candidates_json = '[]', chosen = NULL, chosen_source = NULL, error = NULL,
+             step = NULL, step_index = NULL, step_label = NULL,
              completed_step = NULL, files_json = '[]', local_json = '[]', published_json = '[]',
-             items_json = ?3, updated_at = ?4 WHERE id = ?1",
+             items_json = ?3, attempt_round = attempt_round + 1, updated_at = ?4 WHERE id = ?1",
             params![id_num, ScheduleStatus::Queued.as_str(), items_json, now],
         )?;
         let queued = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
         transaction.commit()?;
         Ok(queued)
+    }
+
+    /// 追加一条候选尝试记录。只追加不覆盖，历史轮次的记录继续保留。
+    pub fn record_attempt(&self, id: &str, attempt: &CandidateAttempt) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
+        let raw: String = conn
+            .query_row(
+                "SELECT attempts_json FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                [id_num],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(TaskError::NotFound)?;
+        let mut attempts: Vec<CandidateAttempt> =
+            serde_json::from_str(&raw).context("候选尝试记录反序列化失败")?;
+        attempts.push(attempt.clone());
+        let encoded = serde_json::to_string(&attempts).context("候选尝试记录序列化失败")?;
+        conn.execute(
+            "UPDATE tasks SET attempts_json = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id_num, encoded, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 清掉已选候选，用于人工候选失败后回到选择。
+    pub fn clear_chosen(&self, id: &str) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let changed = self.conn().execute(
+            "UPDATE tasks SET chosen = NULL, chosen_source = NULL, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id_num, now_ms()],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(TaskError::NotFound)
+        }
     }
 
     /// 选定候选，先到先得：检查与写入在同一把锁内完成。
@@ -1658,7 +1756,8 @@ impl State {
         }
 
         conn.execute(
-            "UPDATE tasks SET chosen = ?2, message = ?3, schedule = ?4, updated_at = ?5
+            "UPDATE tasks SET chosen = ?2, chosen_source = 'user', message = ?3,
+             schedule = ?4, updated_at = ?5
              WHERE id = ?1 AND chosen IS NULL AND schedule = ?6",
             params![
                 id_num,

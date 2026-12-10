@@ -605,9 +605,30 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
         log_info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
         String::new()
     } else {
-        let task_id = session.save_as(&pwd_id, &stoken, &title_fid, &pending)?;
-        wait_task(&mut session, &task_id)?;
-        task_id
+        match session.save_as(&pwd_id, &stoken, &title_fid, &pending) {
+            Ok(task_id) => {
+                wait_task(&mut session, &task_id)?;
+                task_id
+            }
+            // 提交结果未知（超时/连接中断）时不能直接重试：先看远端目录里目标文件
+            // 是否已经出现。已出现说明请求其实生效了，按成功处理，避免重复转存。
+            Err(error) if error.is_temporary() => {
+                log_warn(&format!(
+                    "transfer-quark:转存提交结果未知（{error}），先核对远端目录"
+                ));
+                let existing = existing_names(&mut session, &title_fid)?;
+                let landed = pending
+                    .iter()
+                    .all(|entry| entry.dir || existing.contains(&entry.name));
+                if landed {
+                    log_info("transfer-quark:远端已出现目标文件，按转存成功处理");
+                    String::new()
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     };
 
     let paths: Vec<String> = selection

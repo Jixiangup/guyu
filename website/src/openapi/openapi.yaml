@@ -2756,10 +2756,38 @@ components:
         force:
           type: boolean
           description: 是否强制重新下载媒体库里已有的集；默认省略表示 `false`。
+        attempts:
+          type: array
+          description: 之前的候选尝试与换源记录，按时间升序；成功完成的候选只留在 `chosen`。
+          items:
+            $ref: '#/components/schemas/CandidateAttempt'
         metadata:
           $ref: '#/components/schemas/TaskMetadata'
         actions:
           $ref: '#/components/schemas/TaskActions'
+
+    CandidateAttempt:
+      type: object
+      required: [candidate_id, reason, at, round]
+      description: 一次候选尝试记录。诊断信息使用脱敏候选 ID 与错误码，不含完整分享链接、提取码或凭据。
+      properties:
+        candidate_id:
+          type: string
+          description: 被尝试的候选 ID。
+        episodes:
+          type: array
+          description: 这次尝试覆盖的目标集号；电影为空。
+          items: { type: integer, minimum: 0 }
+        reason:
+          type: string
+          description: 换源原因（失败阶段 + 脱敏错误码）。
+        at:
+          type: integer
+          format: int64
+          description: 记录时间，Unix epoch 毫秒。
+        round:
+          type: integer
+          description: 第几轮执行；重试会递增。
 
     TaskMetadata:
       type: object
@@ -2895,6 +2923,11 @@ components:
         error:
           type: string
           description: 失败原因，仅在 `status` 为 `failed` 时出现。
+        attempts:
+          type: array
+          description: 候选尝试与换源记录；有变化时随事件推送。
+          items:
+            $ref: '#/components/schemas/CandidateAttempt'
         metadata:
           $ref: '#/components/schemas/TaskMetadata'
         actions:

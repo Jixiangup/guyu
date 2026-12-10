@@ -325,6 +325,33 @@ impl TaskActions {
     }
 }
 
+/// 一次候选尝试的记录：哪个候选、目标集号、为什么没用成、属于第几轮执行。
+///
+/// 只记录失败与换源，正常完成的候选直接留在 `chosen`。诊断用脱敏后的候选 ID，
+/// 不含完整分享链接、提取码或凭据。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateAttempt {
+    /// 被尝试的候选 ID。
+    pub candidate_id: String,
+    /// 这次尝试覆盖的目标集号；电影为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<u32>,
+    /// 换源原因（脱敏错误码与阶段）。
+    pub reason: String,
+    /// 记录时间，Unix epoch 毫秒。
+    pub at: i64,
+    /// 第几轮执行（重试会递增），用于区分本轮尝试与历史记录。
+    #[serde(default)]
+    pub round: u32,
+}
+
+impl CandidateAttempt {
+    /// 这条记录是否属于指定执行轮次。
+    pub fn is_round(&self, round: u32) -> bool {
+        self.round == round
+    }
+}
+
 /// 候选资源
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
@@ -466,6 +493,9 @@ pub struct TaskEvent {
     /// 与任务接口相同的分集状态与失败原因。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<EpisodeItem>,
+    /// 候选尝试与换源记录；有变化时随事件推送。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<CandidateAttempt>,
     /// 展示用媒体元数据；变化时即时推送给控制台。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<TaskMetadata>,
@@ -490,6 +520,7 @@ impl TaskEvent {
             step: None,
             step_label: None,
             items: Vec::new(),
+            attempts: Vec::new(),
             metadata: None,
             actions: TaskActions::default(),
             at,
@@ -556,6 +587,9 @@ pub struct TaskRow {
     /// 是否强制重新下载媒体库里已有的集。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force: bool,
+    /// 之前的候选尝试与换源记录，按时间升序。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<CandidateAttempt>,
     /// 展示用媒体元数据。没有查询结果时省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<TaskMetadata>,
@@ -581,6 +615,9 @@ impl TaskRow {
         self.step.clone_from(&event.step);
         self.step_label.clone_from(&event.step_label);
         self.items.clone_from(&event.items);
+        if !event.attempts.is_empty() {
+            self.attempts.clone_from(&event.attempts);
+        }
         if event.metadata.is_some() {
             self.metadata.clone_from(&event.metadata);
         }

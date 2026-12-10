@@ -24,6 +24,7 @@ fn task(id: &str, status: RunStatus) -> TaskRow {
         step_label: None,
         created_at: 0,
         updated_at: 0,
+        attempts: Vec::new(),
         profile: String::new(),
         share_url: None,
         decision_strategy: None,

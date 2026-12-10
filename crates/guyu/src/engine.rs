@@ -700,17 +700,11 @@ impl Engine {
                 TaskStepOutput::Choice(chosen)
             }
             (Choice, RemoteFiles) => {
-                let candidate = record
-                    .candidates
-                    .iter()
-                    .find(|candidate| Some(&candidate.id) == record.chosen.as_ref())
-                    .context("缺少已选候选，不能转存；请重试任务")?;
-                let files = self.transfer_files(group, request, candidate, &episodes)?;
-                let files =
-                    self.scope_files(id, request, files, "分享内没有目标集", |file| {
-                        file_episode(&file.name).or_else(|| file_episode(&file.id))
-                    })?;
-                TaskStepOutput::RemoteFiles(files)
+                let narrow = attempt_request(record)?;
+                match self.transfer_with_fallback(id, &narrow, group, progress)? {
+                    TransferOutcome::Done(files) => TaskStepOutput::RemoteFiles(files),
+                    TransferOutcome::AwaitUser => return Ok(None),
+                }
             }
             (RemoteFiles, LocalFiles) => {
                 if record.files.is_empty() {
@@ -854,6 +848,132 @@ impl Engine {
             }
         }
         Ok(files)
+    }
+
+    /// 按候选池转存：自动选中失败时换下一个已验证候选，人工选中失败时回到选择。
+    ///
+    /// 只处理仍未完成的分集；每次尝试的原因、目标集号和轮次都落库，
+    /// 重试任务时仍能在活动里看到上一轮为什么切换。
+    fn transfer_with_fallback(
+        &self,
+        id: &str,
+        request: &TaskRequest,
+        group: &[Arc<LoadedExtension>],
+        progress: u8,
+    ) -> Result<TransferOutcome> {
+        let mut files: Vec<CloudFile> = Vec::new();
+        let mut last_reason: Option<String> = None;
+        let mut tried = 0usize;
+
+        for _ in 0..MAX_TRANSFER_CANDIDATES {
+            let record = self.reload(id)?;
+            let remaining = remaining_episodes(&record, request);
+            let Some(candidate) = pick_candidate(&record, &remaining) else {
+                break;
+            };
+            let attempt_episodes = attempt_episodes_for(&candidate, &remaining);
+            if !remaining.is_empty() && attempt_episodes.is_empty() {
+                last_reason = Some("候选里没有目标集的文件".to_string());
+                self.note_switch(
+                    id,
+                    &record,
+                    &candidate,
+                    &remaining,
+                    "候选里没有目标集的文件",
+                )?;
+                continue;
+            }
+            tried += 1;
+            match self.transfer_files(group, request, &candidate, &attempt_episodes) {
+                Ok(transferred) => {
+                    for file in transferred {
+                        if !files.iter().any(|existing| existing.id == file.id) {
+                            files.push(file);
+                        }
+                    }
+                    // 这一轮确认成功的集立即落成分集结果，重试时不会再处理。
+                    for episode in &attempt_episodes {
+                        self.state.set_episode_result(id, *episode, false, None)?;
+                    }
+                }
+                Err(error) => {
+                    let reason = summarize_transfer_error(&error);
+                    warn!(task_id = %id, candidate = %candidate.id, %reason, "候选转存失败，尝试下一个");
+                    last_reason = Some(reason.clone());
+                    self.note_switch(id, &record, &candidate, &attempt_episodes, &reason)?;
+                }
+            }
+        }
+
+        let record = self.reload(id)?;
+        let remaining = remaining_episodes(&record, request);
+        if remaining.is_empty() {
+            return Ok(TransferOutcome::Done(files));
+        }
+        let reason =
+            last_reason.unwrap_or_else(|| "候选池已遍历完，没有候选能覆盖剩余集".to_string());
+        for episode in &remaining {
+            self.state
+                .set_episode_result(id, *episode, true, Some(&reason))?;
+        }
+        if record.chosen_source == Some(crate::state::ChoiceSource::User) {
+            // 人工选中的候选失败：清掉选择，带着失败原因回到候选选择。
+            self.state.clear_chosen(id)?;
+            self.update(
+                id,
+                ScheduleStatus::Running,
+                progress,
+                Some(&format!("所选候选失败：{reason}；请重新选择候选")),
+                None,
+                None,
+                None,
+            )?;
+            self.state.mark_parked(id, "所选候选失败，请重新选择候选")?;
+            self.emit(id);
+            return Ok(TransferOutcome::AwaitUser);
+        }
+        bail!(
+            "转存失败：{reason}（已尝试 {tried} 个候选，剩余第 {:?} 集）",
+            remaining
+        )
+    }
+
+    /// 记一次换源：落库尝试记录、更新任务消息并广播，界面据此展示切换原因。
+    fn note_switch(
+        &self,
+        id: &str,
+        record: &TaskRecord,
+        candidate: &Candidate,
+        episodes: &[u32],
+        reason: &str,
+    ) -> Result<()> {
+        let attempt = guyu_api::CandidateAttempt {
+            candidate_id: candidate.id.clone(),
+            episodes: episodes.to_vec(),
+            reason: reason.to_string(),
+            at: now_ms(),
+            round: record.attempt_round,
+        };
+        self.state.record_attempt(id, &attempt)?;
+        self.state.clear_chosen(id)?;
+        let targets = if episodes.is_empty() {
+            "整条分享".to_string()
+        } else {
+            format!("第 {episodes:?} 集")
+        };
+        self.update(
+            id,
+            ScheduleStatus::Running,
+            record.progress,
+            Some(&format!(
+                "候选 {} 在{targets}失败：{reason}；换用其他候选",
+                candidate.id
+            )),
+            None,
+            None,
+            None,
+        )?;
+        Ok(())
     }
 
     fn download_files(
@@ -1343,6 +1463,137 @@ fn step_candidates(record: &TaskRecord, request: &TaskRequest) -> Result<Vec<Can
         return Ok(vec![candidate]);
     }
     bail!("缺少候选资源；请重试任务或提供分享链接")
+}
+
+/// 一次转存允许尝试的候选数量上限，避免候选池很大时反复失败。
+const MAX_TRANSFER_CANDIDATES: usize = 4;
+
+/// 转存阶段的结果。
+enum TransferOutcome {
+    /// 已拿到覆盖剩余目标的云端文件。
+    Done(Vec<CloudFile>),
+    /// 人工候选失败，任务已回到候选选择。
+    AwaitUser,
+}
+
+/// 仍需执行的分集：还没完成的那些，按集号升序。电影与没有分集的任务返回空。
+pub fn remaining_episodes(record: &TaskRecord, request: &TaskRequest) -> Vec<u32> {
+    if record.items.is_empty() {
+        return task_episodes(request);
+    }
+    let mut episodes: Vec<u32> = record
+        .items
+        .iter()
+        .filter(|item| item.status != ItemStatus::Done)
+        .map(|item| item.episode)
+        .collect();
+    episodes.sort_unstable();
+    episodes.dedup();
+    episodes
+}
+
+/// 候选能从 `files` 里确认覆盖的分集；识别不出集号时返回空。
+fn candidate_file_episodes(candidate: &Candidate) -> Vec<u32> {
+    let mut episodes: Vec<u32> = candidate
+        .files
+        .iter()
+        .filter_map(|file| file_episode(file))
+        .collect();
+    episodes.sort_unstable();
+    episodes.dedup();
+    episodes
+}
+
+/// 这次尝试要覆盖的集号：候选能确认的目标集；候选没有可识别集号时按剩余目标整体尝试。
+pub fn attempt_episodes_for(candidate: &Candidate, remaining: &[u32]) -> Vec<u32> {
+    if remaining.is_empty() {
+        return Vec::new();
+    }
+    let covered = candidate_file_episodes(candidate);
+    if covered.is_empty() {
+        return remaining.to_vec();
+    }
+    remaining
+        .iter()
+        .copied()
+        .filter(|episode| covered.contains(episode))
+        .collect()
+}
+
+/// 候选的覆盖档位：校验阶段写入 `meta.coverage`，没有时按待验证处理。
+fn coverage_rank(candidate: &Candidate) -> u8 {
+    let meta = serde_json::from_str::<serde_json::Value>(&candidate.meta).unwrap_or_default();
+    match meta.get("coverage").and_then(serde_json::Value::as_str) {
+        Some("complete") => 0,
+        Some("partial") => 1,
+        Some("missing") => 4,
+        Some("invalid") => 5,
+        _ => 2,
+    }
+}
+
+fn covered_count(candidate: &Candidate) -> usize {
+    let meta = serde_json::from_str::<serde_json::Value>(&candidate.meta).unwrap_or_default();
+    meta.get("covered_episodes")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .unwrap_or_else(|| candidate_file_episodes(candidate).len())
+}
+
+/// 挑下一个候选：优先已选且本轮没试过的，其次优先从未失败的、覆盖档位更好的。
+pub fn pick_candidate(record: &TaskRecord, remaining: &[u32]) -> Option<Candidate> {
+    let attempted_round: HashSet<&str> = record
+        .attempts
+        .iter()
+        .filter(|attempt| attempt.is_round(record.attempt_round))
+        .map(|attempt| attempt.candidate_id.as_str())
+        .collect();
+    let attempted_ever: HashSet<&str> = record
+        .attempts
+        .iter()
+        .map(|attempt| attempt.candidate_id.as_str())
+        .collect();
+    let covers = |candidate: &Candidate| {
+        if remaining.is_empty() {
+            return true;
+        }
+        let covered = candidate_file_episodes(candidate);
+        covered.is_empty() || covered.iter().any(|episode| remaining.contains(episode))
+    };
+    let mut pool: Vec<&Candidate> = record
+        .candidates
+        .iter()
+        .filter(|candidate| !attempted_round.contains(candidate.id.as_str()))
+        .filter(|candidate| covers(candidate))
+        .collect();
+
+    if let Some(chosen) = record.chosen.as_deref()
+        && !attempted_round.contains(chosen)
+        && let Some(candidate) = pool.iter().find(|candidate| candidate.id == chosen)
+    {
+        return Some((*candidate).clone());
+    }
+
+    pool.sort_by_key(|candidate| {
+        (
+            attempted_ever.contains(candidate.id.as_str()),
+            coverage_rank(candidate),
+            std::cmp::Reverse(covered_count(candidate)),
+            std::cmp::Reverse(candidate.size.unwrap_or(0)),
+        )
+    });
+    pool.first().map(|candidate| (*candidate).clone())
+}
+
+/// 换源原因：只保留阶段与简短原因，去掉换行，避免把长响应或链接写进任务活动。
+fn summarize_transfer_error(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}").replace(['\n', '\r'], " ");
+    let text = text.trim();
+    if text.chars().count() <= 160 {
+        text.to_string()
+    } else {
+        text.chars().take(160).collect::<String>() + "…"
+    }
 }
 
 fn attempt_request(record: &TaskRecord) -> Result<TaskRequest> {
