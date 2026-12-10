@@ -9,7 +9,7 @@ use serde_json::json;
 use support::{TOKEN, get, harness, post, request, send};
 
 fn draft_body(title: &str) -> serde_json::Value {
-    json!({"title": title, "kind": "tv", "episode": 1})
+    json!({"title": title, "kind": "tv", "episodes": [1]})
 }
 
 async fn create(app: &axum::Router, title: &str) -> String {
@@ -86,7 +86,6 @@ async fn drafts_survive_restart_and_stay_unexecuted() {
             .create_task(
                 &guyu_core::TaskRequest {
                     title: "重启草稿".into(),
-                    episode: Some(3),
                     episodes: vec![3],
                     kind: guyu_core::MediaKind::Tv,
                     decision_strategy: None,
@@ -104,6 +103,7 @@ async fn drafts_survive_restart_and_stay_unexecuted() {
     let state = State::open(directory.path()).expect("重新打开状态库");
     let record = state.get_task(&id).expect("读任务").expect("草稿仍在");
     assert_eq!(record.schedule, guyu_core::ScheduleStatus::Draft);
+    assert_eq!(record.req.episodes, vec![3], "重启后仍保留目标集号");
     assert!(!record.claimed(), "草稿没有被 worker 领取过");
     // 重启恢复列表只含有排队/运行/等待选择，草稿不会被执行。
     assert!(
@@ -120,6 +120,67 @@ async fn drafts_survive_restart_and_stay_unexecuted() {
             .iter()
             .all(|task| task.schedule == guyu_core::ScheduleStatus::Draft)
     );
+}
+
+#[test]
+fn legacy_episode_only_records_fail_loudly_instead_of_becoming_completion_tasks() {
+    let directory = tempfile::tempdir().expect("临时目录");
+    let state = State::open(directory.path()).expect("打开状态库");
+    let id = state
+        .create_task(
+            &guyu_core::TaskRequest {
+                title: "旧记录".into(),
+                episodes: vec![3],
+                kind: guyu_core::MediaKind::Tv,
+                decision_strategy: None,
+                share_url: None,
+                decision_params: None,
+                force: false,
+            },
+            None,
+        )
+        .expect("创建任务");
+    drop(state);
+
+    // 模拟旧版本只把集号写在 episode 字段的 req_json。
+    let connection =
+        rusqlite::Connection::open(directory.path().join("guyu.db")).expect("打开状态库");
+    connection
+        .execute(
+            "UPDATE tasks SET req_json = ?2 WHERE id = ?1",
+            rusqlite::params![
+                id.parse::<i64>().expect("任务 ID 是整数"),
+                r#"{"title":"旧记录","episode":3,"kind":"tv","decision_strategy":null,"share_url":null,"decision_params":null,"force":false}"#,
+            ],
+        )
+        .expect("写入旧格式");
+    drop(connection);
+
+    let state = State::open(directory.path()).expect("重新打开状态库");
+    let error = state.get_task(&id).expect_err("旧格式不能静默当成补全任务");
+    let message = format!("{error:#}");
+    assert!(message.contains("episode"), "{message}");
+    assert!(message.contains("迁移"), "{message}");
+
+    // 获得授权并按新格式迁移后，原有单集集号必须保留，不能被当成补全任务。
+    let connection =
+        rusqlite::Connection::open(directory.path().join("guyu.db")).expect("打开状态库");
+    connection
+        .execute(
+            "UPDATE tasks SET req_json = ?2 WHERE id = ?1",
+            rusqlite::params![
+                id.parse::<i64>().expect("任务 ID 是整数"),
+                r#"{"title":"旧记录","episodes":[3],"kind":"tv","decision_strategy":null,"share_url":null,"decision_params":null,"force":false}"#,
+            ],
+        )
+        .expect("写入迁移后的格式");
+    drop(connection);
+
+    let state = State::open(directory.path()).expect("重新打开状态库");
+    let record = state.get_task(&id).expect("读任务").expect("任务仍在");
+    assert_eq!(record.req.episodes, vec![3]);
+    assert_eq!(record.items.len(), 1);
+    assert_eq!(record.items[0].episode, 3);
 }
 
 #[tokio::test]
@@ -206,7 +267,7 @@ async fn unqueue_then_revert_then_edit_then_start_again() {
             Method::PATCH,
             &format!("/api/v1/tasks/{id}"),
             Some(TOKEN),
-            Some(&json!({"episode": 9})),
+            Some(&json!({"episodes": [9]})),
         ),
     )
     .await;
@@ -350,7 +411,6 @@ fn cancel_source_round_trips_through_state() {
     let state = State::open_in_memory().expect("状态库");
     let request = guyu_core::TaskRequest {
         title: "来源".into(),
-        episode: Some(1),
         episodes: vec![1],
         kind: guyu_core::MediaKind::Tv,
         decision_strategy: None,
@@ -471,7 +531,6 @@ fn metadata_input_version_depends_on_title_kind_and_explicit_id() {
 
     let base = guyu_core::TaskRequest {
         title: "示例".into(),
-        episode: Some(1),
         episodes: vec![1],
         kind: guyu_core::MediaKind::Tv,
         decision_strategy: None,
@@ -482,7 +541,6 @@ fn metadata_input_version_depends_on_title_kind_and_explicit_id() {
     let version = input_version(&base);
 
     let mut same_input = base.clone();
-    same_input.episode = Some(9);
     same_input.episodes = vec![9, 10];
     same_input.force = true;
     same_input.share_url = Some("https://pan.quark.cn/s/x".into());
@@ -508,7 +566,6 @@ fn first_claim_fact_survives_a_restart() {
         let state = State::open(directory.path()).expect("打开状态库");
         let request = guyu_core::TaskRequest {
             title: "跨重启领取".into(),
-            episode: Some(1),
             episodes: vec![1],
             kind: guyu_core::MediaKind::Tv,
             decision_strategy: None,
@@ -542,7 +599,6 @@ fn interrupted_metadata_queries_are_recovered_on_restart() {
         let state = State::open(directory.path()).expect("打开状态库");
         let request = guyu_core::TaskRequest {
             title: "查询中断".into(),
-            episode: Some(1),
             episodes: vec![1],
             kind: guyu_core::MediaKind::Tv,
             decision_strategy: None,
@@ -577,7 +633,6 @@ fn attempts_persist_across_retry_and_round_increments() {
     let state = State::open_in_memory().expect("状态库");
     let request = guyu_core::TaskRequest {
         title: "换源".into(),
-        episode: Some(163),
         episodes: vec![163, 164],
         kind: guyu_core::MediaKind::Tv,
         decision_strategy: None,
@@ -633,7 +688,6 @@ fn user_choice_source_is_recorded_and_cleared_when_reverting_to_candidates() {
     let state = State::open_in_memory().expect("状态库");
     let request = guyu_core::TaskRequest {
         title: "人工选择".into(),
-        episode: Some(1),
         episodes: vec![1],
         kind: guyu_core::MediaKind::Tv,
         decision_strategy: None,

@@ -16,7 +16,7 @@ use std::{collections::HashMap, net::SocketAddr, thread::sleep, time::Duration};
 use anyhow::{Context, anyhow, bail};
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
-use guyu_core::{EpisodeSet, MediaKind, RunStatus};
+use guyu_core::{EpisodeSet, MediaKind, RunStatus, format_episode_ranges};
 use guyu_host::{Config, State};
 use serde::Deserialize;
 
@@ -291,7 +291,7 @@ fn reload_extensions(url: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// server 返回的任务视图，只取 CLI 用得到的字段；集号用创建时的区间信息，不读这里。
+/// server 返回的任务视图，只取 CLI 用得到的字段；目标集号从 `episodes` 读取。
 #[derive(Debug, Clone, Deserialize)]
 struct TaskView {
     id: String,
@@ -307,6 +307,8 @@ struct TaskView {
     message: Option<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    episodes: Vec<u32>,
 }
 
 /// `GET /api/v1/tasks` 的游标分页结构，其余字段用不到。
@@ -377,11 +379,7 @@ fn on_demand(
     let build_item = |episodes: Option<&[u32]>| -> anyhow::Result<serde_json::Value> {
         let mut item = serde_json::json!({ "title": title });
         if let Some(episodes) = episodes {
-            if episodes.len() == 1 {
-                item["episode"] = episodes[0].into();
-            } else {
-                item["episodes"] = serde_json::json!(episodes);
-            }
+            item["episodes"] = serde_json::json!(episodes);
         }
         if let Some(kind) = kind {
             item["kind"] = serde_json::to_value(kind).context("序列化 kind 失败")?;
@@ -410,19 +408,11 @@ fn on_demand(
             .with_context(|| format!("连不上 server（{base}）：先用 `cargo run` 启动它"))?,
     )?;
 
-    // 任务 id 按提交顺序递增，集号升序，两者一一对应。
+    // 任务 id 按提交顺序递增，与返回结果一一对应。
     let mut created_ids = Vec::new();
     for (index, result) in created.results.iter().enumerate() {
-        let episode = episodes.as_ref().and_then(|set| {
-            let numbers = set.episodes();
-            if numbers.len() == 1 {
-                numbers.first().copied()
-            } else {
-                None
-            }
-        });
         match (&result.id, &result.error) {
-            (Some(id), _) => created_ids.push((episode, id.clone())),
+            (Some(id), _) => created_ids.push(id.clone()),
             (None, Some(error)) => {
                 eprintln!("第 {} 项创建失败：{}", index + 1, describe_error(error));
             }
@@ -437,9 +427,9 @@ fn on_demand(
 
     // 新契约：创建只产生草稿。显式开始后才入队；开始失败时草稿保留，把 ID 告诉用户。
     let mut started = Vec::new();
-    for (episode, id) in created_ids {
+    for id in created_ids {
         match start_task(&base, &client, &api_key, &id) {
-            Ok(view) => started.push((episode, view)),
+            Ok(view) => started.push(view),
             Err(error) => eprintln!(
                 "任务 {id} 开始失败：{error}；草稿已保存，可在控制台任务 {id} 里修正后重新开始"
             ),
@@ -451,10 +441,10 @@ fn on_demand(
 
     let by_id = fetch_page(&base, &client, &api_key)?;
     let mut tasks = Vec::new();
-    for (episode, view) in started {
+    for view in started {
         match by_id.get(&view.id) {
-            Some(fresh) => tasks.push((episode, fresh.clone())),
-            None => tasks.push((episode, view)),
+            Some(fresh) => tasks.push(fresh.clone()),
+            None => tasks.push(view),
         }
     }
     println!("已开始 {} 个任务：{title}", tasks.len());
@@ -469,23 +459,23 @@ fn track(
     base: &str,
     client: &reqwest::blocking::Client,
     api_key: &str,
-    mut tasks: Vec<(Option<u32>, TaskView)>,
+    mut tasks: Vec<TaskView>,
 ) -> anyhow::Result<()> {
-    for (episode, task) in &tasks {
-        print_line(episode, task);
+    for task in &tasks {
+        print_line(task);
     }
 
     let mut done = 0usize;
     let mut cancelled = 0usize;
     let mut deciding = 0usize;
-    let mut failed: Vec<(Option<u32>, TaskView)> = Vec::new();
+    let mut failed: Vec<TaskView> = Vec::new();
 
     while !tasks.is_empty() {
         sleep(POLL_INTERVAL);
         let by_id = fetch_page(base, client, api_key)?;
 
         let mut remaining = Vec::new();
-        for (episode, mut task) in tasks.drain(..) {
+        for mut task in tasks.drain(..) {
             let Some(fresh) = by_id.get(&task.id) else {
                 eprintln!("任务 {} 不在任务列表里（可能已被删除）", task.id);
                 continue;
@@ -496,7 +486,7 @@ fn track(
                 || fresh.progress != task.progress
                 || fresh.message != task.message
             {
-                print_line(&episode, fresh);
+                print_line(fresh);
             }
             task = fresh.clone();
 
@@ -512,21 +502,22 @@ fn track(
                     deciding += 1;
                 }
                 RunStatus::Done => done += 1,
-                RunStatus::Partial | RunStatus::Failed => failed.push((episode, task)),
+                RunStatus::Partial | RunStatus::Failed => failed.push(task),
                 RunStatus::Cancelled => cancelled += 1,
-                RunStatus::Queued | RunStatus::Running => remaining.push((episode, task)),
+                RunStatus::Queued | RunStatus::Running => remaining.push(task),
             }
         }
         tasks = remaining;
     }
 
-    for (episode, task) in &failed {
+    for task in &failed {
+        let label = episode_label(&task.episodes);
         eprintln!(
             "任务 {}《{}》{}{}失败：{}",
             task.id,
             task.title,
-            episode_label(*episode),
-            if episode.is_some() { " " } else { "" },
+            label,
+            if label.is_empty() { "" } else { " " },
             task.error.clone().unwrap_or_else(|| "未知原因".into())
         );
     }
@@ -578,13 +569,14 @@ fn fetch_page(
         .collect())
 }
 
-fn print_line(episode: &Option<u32>, task: &TaskView) {
+fn print_line(task: &TaskView) {
+    let label = episode_label(&task.episodes);
     println!(
         "  任务 {}《{}》{}{} {} {}%{}",
         task.id,
         task.title,
-        episode_label(*episode),
-        if episode.is_some() { " " } else { "" },
+        label,
+        if label.is_empty() { "" } else { " " },
         fresh_label(task),
         task.progress,
         task.message
@@ -607,10 +599,12 @@ fn fresh_label(task: &TaskView) -> &str {
     task.status.as_str()
 }
 
-fn episode_label(episode: Option<u32>) -> String {
-    episode
-        .map(|episode| format!("E{episode}"))
-        .unwrap_or_default()
+fn episode_label(episodes: &[u32]) -> String {
+    if episodes.is_empty() {
+        String::new()
+    } else {
+        format!("E{}", format_episode_ranges(episodes))
+    }
 }
 
 /// 批量创建里单条失败的原因，直接展示给用户。

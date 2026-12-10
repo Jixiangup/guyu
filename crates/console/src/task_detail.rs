@@ -214,13 +214,7 @@ impl TaskDetail {
         let Some(row) = self.row.as_ref() else {
             return;
         };
-        let episodes = if !row.episodes.is_empty() {
-            format_episodes(&row.episodes)
-        } else if let Some(episode) = row.episode {
-            episode.to_string()
-        } else {
-            String::new()
-        };
+        let episodes = format_episodes(&row.episodes);
         let editor = DraftEditor {
             title: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -279,7 +273,6 @@ impl TaskDetail {
         let patch = UpdateTaskRequest {
             title: Some(title),
             kind: Some(kind),
-            episode: Some(episodes.first().copied()).filter(|_| episodes.len() == 1),
             episodes: Some(episodes.clone()),
             profile: (!profile.is_empty()).then_some(profile),
             decision_strategy: None,
@@ -881,10 +874,7 @@ impl TaskDetail {
     fn render_meta(&self, row: &TaskRow, theme: WorkbenchTheme) -> impl IntoElement {
         let mut parts: Vec<AnyElement> = Vec::new();
         parts.push(div().child(media_kind_label(row.kind)).into_any_element());
-        if let Some(episode) = row.episode {
-            parts.push(meta_sep(theme).into_any_element());
-            parts.push(div().child(format!("第 {episode} 集")).into_any_element());
-        } else if !row.episodes.is_empty() {
+        if !row.episodes.is_empty() {
             parts.push(meta_sep(theme).into_any_element());
             parts.push(
                 div()

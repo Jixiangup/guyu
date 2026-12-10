@@ -170,8 +170,8 @@ paths:
         带 `Idempotency-Key` 时，24 小时内同键同请求体返回首次的响应并附 `Idempotent-Replayed: true`；
         同键不同请求体返回 409 `idempotency_key_reused`。只缓存成功响应，失败的请求可以原样重试。
 
-        请求体出现未知字段返回 400 `invalid_field`；`episode` 超出 0 到 9999 返回 422 `episode_out_of_range`；
-        `title` 为空或超过 200 个字符返回 422 `invalid_field`。
+        请求体出现未知字段返回 400 `invalid_field`；`episodes` 里的集号超出 0 到 9999 返回 422
+        `episode_out_of_range`；`title` 为空或超过 200 个字符返回 422 `invalid_field`。
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -185,7 +185,7 @@ paths:
                 value:
                   title: 凡人修仙传
                   kind: anime
-                  episode: 203
+                  episodes: [203]
       responses:
         '201':
           $ref: '#/components/responses/TaskCreated'
@@ -693,7 +693,7 @@ paths:
                 value:
                   items:
                     - title: 凡人修仙传
-                      episode: 10
+                      episodes: [10]
                       kind: anime
                     - title: 三体
                       kind: tv
@@ -724,7 +724,7 @@ paths:
       summary: 批量修改任务
       description: |
         上限 100 条，元素必须带 `id`（缺失返回 400 `missing_field`）。每个元素可以给不同的 `fields`。
-        `fields` 只允许 `title` 与 `episode`，其它字段返回 422 `field_not_batchable`；
+        `fields` 只允许 `title` 与 `episodes`，其它字段返回 422 `field_not_batchable`；
         同一请求内 `id` 重复返回 422 `duplicate_id`。这几类错误让整个请求失败，不返回 `results`。
 
         只允许修改处于 `queued` 或 `failed` 的任务。其余还没结束的任务
@@ -755,7 +755,7 @@ paths:
                         title: 凡人修仙传
                     - id: '43'
                       fields:
-                        episode: 11
+                        episodes: [11]
       responses:
         '200':
           $ref: '#/components/responses/BatchUpdateResult'
@@ -2222,7 +2222,7 @@ components:
               value:
                 id: '42'
                 title: 凡人修仙传
-                episode: 203
+                episodes: [203]
                 kind: anime
                 status: queued
                 progress: 0
@@ -2403,7 +2403,7 @@ components:
               value:
                 error:
                   code: episode_out_of_range
-                  message: episode 必须在 0 到 9999 之间
+                  message: episodes 里的集号必须在 0 到 9999 之间
 
     TooManyRequests:
       description: |
@@ -2580,15 +2580,15 @@ components:
           maxLength: 200
           description: 剧名或片名，非空，最多 200 个字符。
           examples: ['凡人修仙传']
-        episode:
-          type: integer
-          minimum: 0
-          maximum: 9999
-          description: 指定一集，范围 0 到 9999，超出返回 422 `episode_out_of_range`。不能和 `episodes` 同时填。`movie` 不需要；`tv`/`anime` 两个都不传表示补全任务：开始时向 metadata 扩展查出已播出的集并补缺集，没有安装 metadata 扩展时开始任务返回 422 `episode_required`。
         episodes:
           type: array
           maxItems: 100
-          description: 一次任务里的多集。搜索和转存只跑一遍。不能和 `episode` 同时填，也不能是空数组。
+          description: |
+            任务目标集号集合，唯一的集号输入字段：单集填 `[100]`，多集填 `[100, 101]`。
+            搜索和转存只跑一遍。省略或传 `[]` 都表示没有指定集号：`tv`/`anime` 走补全任务，
+            开始时向 metadata 扩展查出已播出的集并补缺集；没有安装 metadata 扩展时开始任务返回
+            422 `episode_required`。`movie` 不需要集号。集号范围 0 到 9999，超出返回 422
+            `episode_out_of_range`；宿主统一排序去重。
           items:
             type: integer
             minimum: 0
@@ -2629,13 +2629,12 @@ components:
         kind:
           allOf:
             - $ref: '#/components/schemas/MediaKind'
-        episode:
-          type: integer
-          minimum: 0
-          maximum: 9999
         episodes:
           type: array
           maxItems: 100
+          description: |
+            任务目标集号集合。省略表示保持原值；传 `[]` 表示清空。集号范围 0 到 9999，
+            超出返回 422 `episode_out_of_range`，宿主统一排序去重。
           items: { type: integer, minimum: 0, maximum: 9999 }
         profile:
           type: string
@@ -2661,7 +2660,7 @@ components:
         fields:
           type: object
           description: |
-            要写入的字段集合，只允许 `title` 与 `episode`，其它字段返回
+            要写入的字段集合，只允许 `title` 与 `episodes`，其它字段返回
             `field_not_batchable`。状态机字段（`stage`）不能在这里改，
             必须走 `/retry` 或 `/cancel` 命令。
           additionalProperties: false
@@ -2670,10 +2669,11 @@ components:
               type: string
               minLength: 1
               maxLength: 200
-            episode:
-              type: integer
-              minimum: 0
-              maximum: 9999
+            episodes:
+              type: array
+              maxItems: 100
+              description: 新的目标集号集合；`[]` 表示清空。
+              items: { type: integer, minimum: 0, maximum: 9999 }
 
     Task:
       type: object
@@ -2683,11 +2683,9 @@ components:
           $ref: '#/components/schemas/TaskId'
         title:
           type: string
-        episode:
-          type: integer
-          minimum: 0
         episodes:
           type: array
+          description: 任务目标集号集合；未指定集号时省略。
           items: { type: integer, minimum: 0, maximum: 9999 }
         items:
           type: array
@@ -3544,10 +3542,10 @@ components:
         invalid_websocket_handshake: WebSocket 握手请求不合法，例如缺少 Upgrade 头或协议版本不受支持（400 / 426）
         idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
         episode_out_of_range: 集数超出 0 到 9999（422）
-        episode_required: tv/anime 没有指定 episode，且没有安装 metadata 扩展，无法补全（422）
+        episode_required: tv/anime 没有指定 episodes，且没有安装 metadata 扩展，无法补全（422）
         duplicate_id: 同一批量请求内出现重复的 id（422）
         id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）
-        field_not_batchable: fields 里出现不在批量白名单（title、episode）内的字段（422）
+        field_not_batchable: fields 里出现不在批量白名单（title、episodes）内的字段（422）
         batch_too_large: 批量请求的元素数量超过上限 100（422）
         too_many_requests: 触发限流，配合 Retry-After（429）
         internal_error: 服务端自身故障，未预期异常（500）

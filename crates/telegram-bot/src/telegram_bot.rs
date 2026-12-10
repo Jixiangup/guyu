@@ -253,14 +253,8 @@ fn build_items(request: &XzRequest) -> Vec<CreateTask> {
         .as_ref()
         .map(|set| set.episodes().to_vec())
         .unwrap_or_default();
-    let episode = if episodes.len() == 1 {
-        Some(episodes[0])
-    } else {
-        None
-    };
     vec![CreateTask {
         title: request.title.clone(),
-        episode,
         episodes,
         kind: request.kind,
         decision_strategy: strategy,

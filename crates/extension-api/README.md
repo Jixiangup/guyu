@@ -12,6 +12,9 @@ Guyu 官方扩展的 Rust SDK（guest 端）。它把 `wit-bindgen` 生成的 WA
   ABI 版本为 `guyu:abi@0.1.0`。
 - `bindings` 模块是 `#[doc(hidden)]` 的内部细节，扩展作者不要依赖它；请只使用
   本 crate 的公开导出。
+- `task-request` 用 `episodes: list<u32>` 表示任务目标集号集合；不再提供单集
+  `episode` 字段。扩展接收完整目标集时使用 `CallContext.episodes`，单集搜索查询仍用
+  `SearchQuery.episode`。
 
 ## 最小扩展
 

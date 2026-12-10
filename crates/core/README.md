@@ -8,7 +8,7 @@
 
 ## ABI
 
-WIT 包仍是 `guyu:abi@0.1.0`，项目未发布，本次删除 `pipeline` 接口、`frontend-extension` world 与 `task-event` / `message-event` / `action` 类型时没有升版本号。旧的本地扩展目录里若残留 `kind: frontend` 的 manifest，宿主加载时会因 manifest 解析失败而中止，删除该扩展目录即可，`cargo run -p guyu-cli -- doctor` 可以验证。
+WIT 包仍是 `guyu:abi@0.1.0`，项目未发布，破坏性变更不升版本号：已删除 `pipeline` 接口、`frontend-extension` world 与 `task-event` / `message-event` / `action` 类型，并把 `task-request` 的单集字段 `episode` 改为目标集号集合 `episodes`（单集 `[100]`，多集 `[100, 101]`，空列表表示未指定）。旧扩展需要按新 WIT 重新构建后再安装；宿主加载旧组件时会得到 ABI 不兼容错误。旧的本地扩展目录里若残留 `kind: frontend` 的 manifest，加载会因 manifest 解析失败而中止，删除该扩展目录即可，`cargo run -p guyu-cli -- doctor` 可以验证。
 
 `kernel` 是正在替换进来的调度契约：方案、产物、配置声明、能力批准，以及一个任务里多集的对外 JSON。项目未发布，这些类型会直接换掉现在的八阶段流水线，不另留旧接口，也不升 ABI 字符串。宿主引擎还没有改成调用它。
 

@@ -120,7 +120,7 @@ curl -s http://127.0.0.1:5266/healthz          # 健康检查，不需要 Key
 curl -s -X POST http://127.0.0.1:5266/api/v1/tasks \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"title":"凡人修仙传","episode":203}'
+  -d '{"title":"凡人修仙传","episodes":[203]}'
 
 # 查询任务（把 42 换成上一步返回的 id）
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" http://127.0.0.1:5266/api/v1/tasks/42

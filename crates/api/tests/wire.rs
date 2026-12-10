@@ -180,3 +180,56 @@ fn transfer_info_and_attempts_round_trip_with_omission_rules() -> serde_json::Re
     assert_eq!(serde_json::to_value(&row)?, task);
     Ok(())
 }
+
+#[test]
+fn task_inputs_send_only_the_episodes_target_set() -> serde_json::Result<()> {
+    let create = guyu_api::CreateTaskRequest {
+        title: "凡人修仙传".into(),
+        episodes: vec![100],
+        ..guyu_api::CreateTaskRequest::default()
+    };
+    let value = serde_json::to_value(&create)?;
+    assert_eq!(value, json!({"title": "凡人修仙传", "episodes": [100]}));
+    assert!(value.get("episode").is_none());
+
+    let unspecified = guyu_api::CreateTaskRequest {
+        title: "补全".into(),
+        ..guyu_api::CreateTaskRequest::default()
+    };
+    let value = serde_json::to_value(&unspecified)?;
+    assert_eq!(value, json!({"title": "补全"}));
+
+    let omitted = guyu_api::UpdateTaskRequest {
+        title: Some("改名".into()),
+        ..guyu_api::UpdateTaskRequest::default()
+    };
+    let value = serde_json::to_value(&omitted)?;
+    assert_eq!(value, json!({"title": "改名"}));
+    assert!(value.get("episodes").is_none(), "省略表示保持原值");
+
+    let cleared = guyu_api::UpdateTaskRequest {
+        episodes: Some(Vec::new()),
+        ..guyu_api::UpdateTaskRequest::default()
+    };
+    let value = serde_json::to_value(&cleared)?;
+    assert_eq!(value, json!({"episodes": []}), "空数组表示清空");
+    Ok(())
+}
+
+#[test]
+fn task_rows_and_requests_have_no_single_episode_field() -> serde_json::Result<()> {
+    let row = json!({
+        "id": "42",
+        "title": "仙逆",
+        "episodes": [163, 164],
+        "kind": "tv",
+        "status": "queued",
+        "progress": 0,
+        "created_at": 1,
+        "updated_at": 2
+    });
+    let parsed: TaskRow = serde_json::from_value(row.clone())?;
+    assert_eq!(parsed.episodes, [163, 164]);
+    assert_eq!(serde_json::to_value(&parsed)?, row);
+    Ok(())
+}

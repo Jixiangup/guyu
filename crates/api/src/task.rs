@@ -608,10 +608,7 @@ pub struct TaskRow {
     pub id: String,
     /// 任务标题。
     pub title: String,
-    /// 指定的单集集号。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<u32>,
-    /// 任务包含的集号。没有指定集号时宿主可省略此字段。
+    /// 任务目标集号集合。没有指定集号时宿主省略此字段。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,
     /// 分集状态，缺省时没有分集条目。
@@ -709,10 +706,8 @@ pub struct CreateTaskRequest {
     /// 媒体类型；缺省时由宿主按片名推断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<MediaKind>,
-    /// 指定单集集号。与 `episodes` 二选一。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub episode: Option<u32>,
-    /// 指定多集集号。
+    /// 任务目标集号集合：单集填 `[100]`，多集填 `[100, 101]`。
+    /// 省略或传空数组都表示没有指定集号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,
     /// 指定决策策略扩展名。
@@ -730,7 +725,10 @@ pub struct CreateTaskRequest {
 }
 
 /// 草稿编辑请求：缺省表示保持原值，空字符串表示清空。
+///
+/// 目标集号只接受 `episodes`；旧的 `episode` 字段会作为未知字段被拒绝，不会静默忽略。
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateTaskRequest {
     /// 片名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -738,10 +736,7 @@ pub struct UpdateTaskRequest {
     /// 媒体类型。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<MediaKind>,
-    /// 单集集号；传 `[]` 表示清空。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub episode: Option<Option<u32>>,
-    /// 多集集号。
+    /// 任务目标集号集合。缺省保持原值；`[]` 表示清空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodes: Option<Vec<u32>>,
     /// 方案名；缺省保持创建时的快照。

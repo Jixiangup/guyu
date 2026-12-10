@@ -337,15 +337,15 @@ fn seen_of(task: &TaskView) -> Seen {
 
 /// 任务状态消息正文；带任务 id 前缀，避免新旧任务同名同集时混淆。
 pub fn task_text(task: &TaskView) -> String {
-    let head = match task.episode {
-        Some(episode) => format!("任务 {}《{}》E{episode}", task.id, task.title),
-        None if !task.episodes.is_empty() => format!(
+    let head = if task.episodes.is_empty() {
+        format!("任务 {}《{}》", task.id, task.title)
+    } else {
+        format!(
             "任务 {}《{}》E{}",
             task.id,
             task.title,
             guyu_core::format_episode_ranges(&task.episodes)
-        ),
-        None => format!("任务 {}《{}》", task.id, task.title),
+        )
     };
     match task.status {
         RunStatus::Draft => format!("{head} 草稿"),

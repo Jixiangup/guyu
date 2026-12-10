@@ -86,7 +86,7 @@ macro_rules! define_conversions {
             fn from(v: guyu_core::TaskRequest) -> Self {
                 Self {
                     title: v.title,
-                    episode: v.episode.or_else(|| v.episodes.first().copied()),
+                    episodes: v.episodes,
                     kind: v.kind.into(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
@@ -99,8 +99,7 @@ macro_rules! define_conversions {
             fn from(v: $m::guyu::abi::types::TaskRequest) -> Self {
                 Self {
                     title: v.title,
-                    episode: v.episode,
-                    episodes: v.episode.into_iter().collect(),
+                    episodes: v.episodes,
                     kind: v.kind.into(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,

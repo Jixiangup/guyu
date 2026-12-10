@@ -25,7 +25,6 @@ fn series() -> TaskRequest {
     TaskRequest {
         title: "雨季".into(),
         kind: MediaKind::Tv,
-        episode: None,
         episodes: vec![1, 2],
         decision_strategy: None,
         share_url: None,

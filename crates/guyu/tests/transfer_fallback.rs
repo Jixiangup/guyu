@@ -13,7 +13,6 @@ use guyu_host::{
 fn request(episodes: &[u32]) -> TaskRequest {
     TaskRequest {
         title: "仙逆".into(),
-        episode: (episodes.len() == 1).then(|| episodes[0]),
         episodes: episodes.to_vec(),
         kind: MediaKind::Tv,
         decision_strategy: None,

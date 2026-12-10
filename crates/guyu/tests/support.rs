@@ -146,7 +146,6 @@ pub async fn delete(app: &Router, uri: &str) -> Reply {
 pub fn task_request(title: &str) -> TaskRequest {
     TaskRequest {
         title: title.into(),
-        episode: None,
         episodes: Vec::new(),
         kind: MediaKind::Anime,
         decision_strategy: None,

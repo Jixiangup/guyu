@@ -1136,9 +1136,10 @@ impl WorkbenchApp {
         let Some(row) = session.task_by_id(&event.task_id).cloned() else {
             return;
         };
-        let message = match row.episode {
-            Some(episode) => format!("{} · 第 {episode} 集", row.title),
-            None => row.title.clone(),
+        let message = match row.episodes.as_slice() {
+            [episode] => format!("{} · 第 {episode} 集", row.title),
+            [first, .., last] => format!("{} · 第 {first}–{last} 集", row.title),
+            [] => row.title.clone(),
         };
         let weak = cx.entity().downgrade();
         let task_id = event.task_id.clone();
@@ -1545,7 +1546,6 @@ impl WorkbenchApp {
         let request = CreateTaskRequest {
             title,
             kind: self.new_task.kind,
-            episode: (episodes.len() == 1).then(|| episodes[0]),
             episodes,
             decision_strategy: None,
             share_url: (!share_url.is_empty()).then_some(share_url),

@@ -298,7 +298,7 @@ fn store_lists_compatible_versions_and_installs_the_selected_release() -> TestRe
 
 fn task() -> Value {
     json!({
-        "id": "task-42", "title": "测试剧集", "episode": 7, "episodes": [7],
+        "id": "task-42", "title": "测试剧集", "episodes": [7],
         "kind": "anime", "status": "queued", "progress": 0, "created_at": 100, "updated_at": 100,
         "items": [{"episode": 7, "status": "pending"}]
     })
@@ -340,7 +340,7 @@ fn sends_only_creation_fields_and_preserves_idempotency_key() -> TestResult {
         assert!(headers.contains("idempotency-key: draft-42\r\n"));
         assert_eq!(
             serde_json::from_slice::<Value>(&body)?,
-            json!({"title": "测试剧集", "episode": 7})
+            json!({"title": "测试剧集", "episodes": [7]})
         );
         json_response(&mut connection, "201 Created", &task())
     });
@@ -348,12 +348,12 @@ fn sends_only_creation_fields_and_preserves_idempotency_key() -> TestResult {
     let created = runtime()?.block_on(client.create_task(
         &guyu_api::CreateTaskRequest {
             title: "测试剧集".into(),
-            episode: Some(7),
+            episodes: vec![7],
             ..guyu_api::CreateTaskRequest::default()
         },
         Some("draft-42"),
     ))?;
-    assert_eq!(created.episode, Some(7));
+    assert_eq!(created.episodes, [7]);
     assert_eq!(created.id, "task-42");
     server.join().expect("fixture panicked")?;
     Ok(())
@@ -614,7 +614,7 @@ fn update_task_patches_only_editable_fields() -> TestResult {
         assert_eq!(line, "PATCH /api/v1/tasks/task-42 HTTP/1.1\r\n");
         assert_eq!(
             serde_json::from_slice::<Value>(&body)?,
-            json!({"title": "新片名", "kind": "movie"})
+            json!({"title": "新片名", "kind": "movie", "episodes": []})
         );
         let mut updated = task();
         updated["title"] = json!("新片名");
@@ -628,6 +628,7 @@ fn update_task_patches_only_editable_fields() -> TestResult {
         &guyu_api::UpdateTaskRequest {
             title: Some("新片名".into()),
             kind: Some(MediaKind::Movie),
+            episodes: Some(Vec::new()),
             ..guyu_api::UpdateTaskRequest::default()
         },
     ))?;

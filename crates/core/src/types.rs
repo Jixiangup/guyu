@@ -20,10 +20,14 @@ pub struct SearchQuery {
 }
 
 /// 任务请求
+///
+/// `episodes` 是任务目标集号集合的唯一字段：单集是 `[100]`，多集是 `[100, 101]`，
+/// 空列表表示没有指定集号（剧集任务走自动补全）。解码旧记录时拒绝未知字段，
+/// 避免只在 `episode` 字段保存集号的旧数据被静默当成补全任务。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskRequest {
     pub title: String,
-    pub episode: Option<u32>,
     /// 这次任务要处理的集号。多于一集时搜索和转存只跑一遍。空列表表示没指定集，剧集任务走补全。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,

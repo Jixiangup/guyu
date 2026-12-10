@@ -1073,14 +1073,10 @@ impl LoadedExtension {
     }
 
     pub fn call_decide(&self, context: DecisionContext) -> Result<Decision> {
-        let episodes = if context.task.episodes.is_empty() {
-            context.task.episode.into_iter().collect()
-        } else {
-            context.task.episodes.clone()
-        };
+        let episodes = context.task.episodes.clone();
         let query = wit::SearchQuery {
             title: context.task.title.clone(),
-            episode: context.task.episode,
+            episode: (episodes.len() == 1).then(|| episodes[0]),
             season: None,
             kind: context.task.kind.into(),
             params: context.params.clone(),

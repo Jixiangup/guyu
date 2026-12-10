@@ -94,3 +94,31 @@ fn schedule_and_run_status_match_their_wire_names() {
     assert!(error.to_string().contains("partial"), "{error}");
     assert!(RunStatus::from_str("sleeping").is_err());
 }
+
+#[test]
+fn task_request_uses_episodes_and_rejects_the_legacy_episode_field() {
+    let request: guyu_core::TaskRequest = serde_json::from_value(serde_json::json!({
+        "title": "仙逆",
+        "episodes": [163, 164],
+        "kind": "tv",
+        "decision_strategy": null,
+        "share_url": null,
+        "decision_params": null,
+        "force": false
+    }))
+    .expect("新契约应能解析");
+    assert_eq!(request.episodes, [163, 164]);
+
+    let legacy = serde_json::json!({
+        "title": "仙逆",
+        "episode": 163,
+        "kind": "tv",
+        "decision_strategy": null,
+        "share_url": null,
+        "decision_params": null,
+        "force": false
+    });
+    let error = serde_json::from_value::<guyu_core::TaskRequest>(legacy)
+        .expect_err("旧记录不能静默丢掉 episode 集号");
+    assert!(error.to_string().contains("episode"), "{error}");
+}

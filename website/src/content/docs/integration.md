@@ -67,7 +67,7 @@ curl -i "$GUYU_URL/api/v1/tasks"
 
 `POST /api/v1/tasks` 创建的是**草稿**（`status: draft`）：立即返回 201、`Location` 和稳定任务 ID，但不会入队，也不会唤醒 worker。宿主会在后台用已激活的 metadata 扩展查询真实媒体元数据（海报、年份、简介、匹配标题），结果随时可通过 `GET /api/v1/tasks/{id}` 的 `metadata` 字段读取，状态可能是 `loading` / `matched` / `no_match` / `no_extension` / `failed`。
 
-草稿可以改参数（`PATCH /api/v1/tasks/{id}`，只允许草稿），改完调用 `POST /api/v1/tasks/{id}/start` 显式入队。执行校验在开始时进行：`title`（非空，最多 200 个字符）必填；`kind` 可省略、由宿主按 `ANIME_TITLES` 推断；`episode` 0 到 9999，超出返回 422 `episode_out_of_range`；`tv`/`anime` 不传集号就是补全任务，没有 metadata 扩展时开始返回 422 `episode_required`；指定集号但都**已在媒体库**时开始返回 409 `episode_exists`，草稿保留，带 `"force": true` 才会重新下载替换。未知字段返回 400 `invalid_field`。
+草稿可以改参数（`PATCH /api/v1/tasks/{id}`，只允许草稿），改完调用 `POST /api/v1/tasks/{id}/start` 显式入队。执行校验在开始时进行：`title`（非空，最多 200 个字符）必填；`kind` 可省略、由宿主按 `ANIME_TITLES` 推断；`episodes` 是目标集号集合（单集 `[100]`，多集 `[100,101]`），集号范围 0 到 9999，超出返回 422 `episode_out_of_range`，宿主统一排序去重；省略或传 `[]` 都表示未指定集号，`tv`/`anime` 不传集号就是补全任务，没有 metadata 扩展时开始返回 422 `episode_required`；指定集号但都**已在媒体库**时开始返回 409 `episode_exists`，草稿保留，带 `"force": true` 才会重新下载替换。未知字段返回 400 `invalid_field`。
 
 ```sh
 # 1) 保存草稿
@@ -75,7 +75,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
-  -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
+  -d '{"title":"凡人修仙传","kind":"anime","episodes":[203]}'
 
 # 2) 等待/确认元数据后开始任务（重复调用只会入队一次）
 curl -i -X POST "$GUYU_URL/api/v1/tasks/42/start" \
@@ -88,7 +88,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks/42/start" \
 HTTP/1.1 201 Created
 location: /api/v1/tasks/42
 
-{"id":"42","title":"凡人修仙传","episode":203,"kind":"anime","status":"draft","progress":0,
+{"id":"42","title":"凡人修仙传","episodes":[203],"kind":"anime","status":"draft","progress":0,
  "actions":{"edit":true,"start":true,"copy":true},
  "metadata":{"status":"loading"},
  "created_at":1796630700000,"updated_at":1796630700000}
@@ -138,7 +138,7 @@ done
 
 ### 一项任务处理多集
 
-将区间展开成集号数组，用 `POST /api/v1/tasks` 保存为草稿，再显式开始。`episode` 和 `episodes` 二选一。
+将区间展开成集号数组，用 `POST /api/v1/tasks` 保存为草稿，再显式开始。`episodes` 是任务目标集号集合的唯一字段，单集和多集都填它。
 
 ```sh
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
@@ -450,7 +450,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
-  -d '{"title":"凡人修仙传","kind":"anime","episode":203}'
+  -d '{"title":"凡人修仙传","kind":"anime","episodes":[203]}'
 # 第二次：HTTP/1.1 201 Created，idempotent-replayed: true
 ```
 
@@ -464,8 +464,8 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 | `too_many_requests` | 429 | 等 `Retry-After` 秒后重试 |
 | `invalid_json` / `invalid_field` / `missing_field` | 400 / 422 | 请求本身有问题，修正后再发，不要重试 |
 | `invalid_cursor` | 400 | 丢掉游标，从首页重新翻页 |
-| `episode_out_of_range` | 422 | 集数必须在 0 到 9999 |
-| `episode_required` | 422 | tv/anime 没有指定集数，且没有安装 metadata 扩展，无法补全 |
+| `episode_out_of_range` | 422 | `episodes` 里的集号必须在 0 到 9999 |
+| `episode_required` | 422 | tv/anime 没有指定集号，且没有安装 metadata 扩展，无法补全 |
 | `episode_exists` | 409 | 指定集号的剧集任务，该集已在媒体库；带 `"force": true` 可强制重新下载替换 |
 | `payload_too_large` | 413 | 请求体超过 1 MiB，拆分请求 |
 | `task_not_found` / `candidate_not_found` / `webhook_not_found` | 404 | 资源不存在，不要重试 |

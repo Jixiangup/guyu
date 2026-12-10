@@ -369,14 +369,6 @@ fn record_matches_status(record: &TaskRecord, status: RunStatus) -> bool {
     run_status(record.schedule, &record.items) == status
 }
 
-fn normalized_episodes(request: &TaskRequest) -> &[u32] {
-    if request.episodes.is_empty() {
-        request.episode.as_slice()
-    } else {
-        &request.episodes
-    }
-}
-
 fn pending_items(episodes: &[u32]) -> Vec<EpisodeItem> {
     episodes
         .iter()
@@ -439,9 +431,15 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
     let profile = Profile::parse(&profile_yaml)
         .map_err(|error| anyhow::anyhow!("任务 {row_id} 的方案快照无法解析:{error}"))?;
 
+    let req: TaskRequest = serde_json::from_str(&req_json).with_context(|| {
+        format!(
+            "任务 {row_id} 的请求数据无法按当前契约解析；旧版本可能只在 episode 字段保存集号，需先备份状态库并把这些集号迁移到 episodes 后再启动（数据迁移需要维护者授权）"
+        )
+    })?;
+
     Ok(TaskRecord {
         id: row_id.to_string(),
-        req: serde_json::from_str(&req_json).context("任务反序列化失败")?,
+        req,
         schedule,
         progress: progress.clamp(0, 100) as u8,
         message: row.get(4)?,
@@ -943,9 +941,8 @@ impl State {
     /// `profile_name` 为空时使用当前默认方案，并在任务上保存方案快照。
     pub fn create_task(&self, req: &TaskRequest, profile_name: Option<&str>) -> Result<String> {
         let req_json = serde_json::to_string(req).context("任务序列化失败")?;
-        let episodes = normalized_episodes(req);
         let items_json =
-            serde_json::to_string(&pending_items(&episodes)).context("分集状态序列化失败")?;
+            serde_json::to_string(&pending_items(&req.episodes)).context("分集状态序列化失败")?;
         let now = now_ms();
         let conn = self.conn();
         let profile_yaml = match profile_name {
@@ -986,8 +983,8 @@ impl State {
     ) -> Result<TaskRecord, TaskError> {
         let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
         let req_json = serde_json::to_string(req).context("任务序列化失败")?;
-        let items_json = serde_json::to_string(&pending_items(normalized_episodes(req)))
-            .context("分集状态序列化失败")?;
+        let items_json =
+            serde_json::to_string(&pending_items(&req.episodes)).context("分集状态序列化失败")?;
         let mut conn = self.conn();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
@@ -1113,7 +1110,7 @@ impl State {
         {
             return Err(TaskError::NotRevertible);
         }
-        let items_json = serde_json::to_string(&pending_items(normalized_episodes(&record.req)))
+        let items_json = serde_json::to_string(&pending_items(&record.req.episodes))
             .context("分集状态序列化失败")?;
         transaction.execute(
             "UPDATE tasks SET stage = 'draft', schedule = 'draft', progress = 0, message = NULL,
@@ -1133,22 +1130,12 @@ impl State {
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
         let mut req = record.req.clone();
-        req.episode = None;
-        req.episodes = record
-            .items
-            .iter()
-            .map(|item| item.episode)
-            .collect::<Vec<_>>();
-        if req.episodes.len() == 1 {
-            req.episode = req.episodes.first().copied();
-        }
-        if req.episodes.is_empty() {
-            req.episode = record.req.episode;
-            req.episodes.clone_from(&record.req.episodes);
+        if !record.items.is_empty() {
+            req.episodes = record.items.iter().map(|item| item.episode).collect();
         }
         let req_json = serde_json::to_string(&req).context("任务序列化失败")?;
-        let items_json = serde_json::to_string(&pending_items(normalized_episodes(&req)))
-            .context("分集状态序列化失败")?;
+        let items_json =
+            serde_json::to_string(&pending_items(&req.episodes)).context("分集状态序列化失败")?;
         let profile_yaml =
             serde_yaml::to_string(&record.profile).context("序列化任务方案快照失败")?;
         let now = now_ms();
@@ -1657,7 +1644,7 @@ impl State {
         }
 
         if record.items.is_empty() {
-            record.items = pending_items(normalized_episodes(&record.req));
+            record.items = pending_items(&record.req.episodes);
         } else {
             for item in &mut record.items {
                 if item.status == ItemStatus::Failed
@@ -1804,11 +1791,6 @@ impl State {
         let mut request: TaskRequest =
             serde_json::from_str(&req_json).context("任务反序列化失败")?;
         request.episodes = episodes.to_vec();
-        request.episode = if episodes.len() == 1 {
-            episodes.first().copied()
-        } else {
-            None
-        };
         if request
             .decision_strategy
             .as_deref()

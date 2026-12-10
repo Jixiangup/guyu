@@ -75,7 +75,6 @@ impl From<&TaskRecord> for TaskView {
         Self {
             id: record.id.clone(),
             title: record.req.title.clone(),
-            episode: record.req.episode,
             episodes: record.req.episodes.clone(),
             items: if record.items.is_empty() {
                 episode_items(record)
@@ -227,8 +226,9 @@ where
 struct TaskCreate {
     title: String,
     kind: Option<MediaKind>,
-    episode: Option<u32>,
-    episodes: Option<Vec<u32>>,
+    /// 任务目标集号集合；省略或空数组表示未指定。
+    #[serde(default)]
+    episodes: Vec<u32>,
     decision_strategy: Option<String>,
     share_url: Option<String>,
     decision_params: Option<String>,
@@ -259,44 +259,25 @@ fn validate_episode(episode: u32) -> Result<u32, ApiError> {
     if episode > MAX_EPISODE {
         return Err(ApiError::unprocessable(
             "episode_out_of_range",
-            format!("episode 必须在 0 到 {MAX_EPISODE} 之间"),
+            format!("episodes 里的集号必须在 0 到 {MAX_EPISODE} 之间"),
         )
-        .with_details(field_details("episode", "超出有效范围")));
+        .with_details(field_details("episodes", "超出有效范围")));
     }
     Ok(episode)
 }
 
-fn normalize_episodes(
-    episode: Option<u32>,
-    episodes: Option<Vec<u32>>,
-) -> Result<Vec<u32>, ApiError> {
-    if episode.is_some() && episodes.is_some() {
-        return Err(
-            ApiError::unprocessable("invalid_field", "episode 和 episodes 只能填一个")
-                .with_details(field_details("episodes", "与 episode 重复")),
-        );
+/// 校验并规范化目标集号集合：空列表合法，表示未指定集号。
+fn normalize_episodes(episodes: Vec<u32>) -> Result<Vec<u32>, ApiError> {
+    if episodes.len() > MAX_BATCH_ITEMS {
+        return Err(ApiError::unprocessable(
+            "invalid_field",
+            format!("episodes 最多 {MAX_BATCH_ITEMS} 集"),
+        )
+        .with_details(field_details("episodes", "超出单次上限")));
     }
-    let mut numbers = Vec::new();
-    if let Some(episode) = episode {
+    let mut numbers = Vec::with_capacity(episodes.len());
+    for episode in episodes {
         numbers.push(validate_episode(episode)?);
-    }
-    if let Some(episodes) = episodes {
-        if episodes.is_empty() {
-            return Err(
-                ApiError::unprocessable("invalid_field", "episodes 不能是空列表")
-                    .with_details(field_details("episodes", "至少要有一集")),
-            );
-        }
-        if episodes.len() > MAX_BATCH_ITEMS {
-            return Err(ApiError::unprocessable(
-                "invalid_field",
-                format!("episodes 最多 {MAX_BATCH_ITEMS} 集"),
-            )
-            .with_details(field_details("episodes", "超出单次上限")));
-        }
-        for episode in episodes {
-            numbers.push(validate_episode(episode)?);
-        }
     }
     numbers.sort_unstable();
     numbers.dedup();
@@ -308,14 +289,9 @@ fn validate_create(
     config: &Config,
 ) -> Result<(TaskRequest, Option<String>), ApiError> {
     let title = validate_title(&create.title)?;
-    let episodes = normalize_episodes(create.episode, create.episodes)?;
+    let episodes = normalize_episodes(create.episodes)?;
     let kind = create.kind.unwrap_or_else(|| config.media_kind_for(&title));
     let force = create.force.unwrap_or(false);
-    let episode = if episodes.len() == 1 {
-        Some(episodes[0])
-    } else {
-        None
-    };
 
     if let Some(url) = &create.share_url {
         let valid = url::Url::parse(url)
@@ -351,7 +327,6 @@ fn validate_create(
     Ok((
         TaskRequest {
             title,
-            episode,
             episodes,
             kind,
             decision_strategy: create.decision_strategy,
@@ -366,22 +341,7 @@ fn validate_create(
 /// 校验一份完整执行参数。创建、草稿编辑和开始前都走同一份校验。
 fn validate_request(mut req: TaskRequest) -> Result<TaskRequest, ApiError> {
     req.title = validate_title(&req.title)?;
-    if req.episodes.len() > MAX_BATCH_ITEMS {
-        return Err(ApiError::unprocessable("invalid_field", "episodes 过多")
-            .with_details(field_details("episodes", "超出单次上限")));
-    }
-    for episode in &req.episodes {
-        validate_episode(*episode)?;
-    }
-    req.episodes.sort_unstable();
-    req.episodes.dedup();
-    if req.episodes.len() == 1 {
-        req.episode = req.episodes.first().copied();
-    } else if !req.episodes.is_empty() {
-        req.episode = None;
-    } else if let Some(episode) = req.episode {
-        req.episodes = vec![episode];
-    }
+    req.episodes = normalize_episodes(std::mem::take(&mut req.episodes))?;
     if let Some(url) = req
         .share_url
         .as_deref()
@@ -437,20 +397,8 @@ fn merge_update(
     if let Some(kind) = patch.kind {
         req.kind = kind;
     }
-    match patch.episode {
-        Some(None) => {
-            req.episode = None;
-            req.episodes.clear();
-        }
-        Some(Some(episode)) => {
-            req.episode = Some(episode);
-            req.episodes = vec![episode];
-        }
-        None => {}
-    }
     if let Some(episodes) = patch.episodes {
         req.episodes = episodes;
-        req.episode = None;
     }
     if let Some(strategy) = patch.decision_strategy {
         req.decision_strategy = strategy.filter(|value| !value.trim().is_empty());
@@ -1074,7 +1022,7 @@ fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> Bat
 }
 
 /// batch-update 允许改的字段。状态机字段不在其中，必须走 `/retry`、`/cancel`。
-const BATCHABLE_FIELDS: [&str; 2] = ["title", "episode"];
+const BATCHABLE_FIELDS: [&str; 2] = ["title", "episodes"];
 
 /// `POST /api/v1/tasks/batch-update`
 pub async fn batch_update(
@@ -1164,16 +1112,26 @@ fn update_one(
                     ));
                 }
             },
-            episode: match fields.get("episode") {
+            episodes: match fields.get("episodes") {
                 None => None,
                 Some(value) => {
-                    let number = value
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| {
-                            ApiError::unprocessable("invalid_field", "episode 必须是非负整数")
-                        })?;
-                    Some(Some(validate_episode(number)?))
+                    let items = value.as_array().ok_or_else(|| {
+                        ApiError::unprocessable("invalid_field", "episodes 必须是整数数组")
+                    })?;
+                    let mut episodes = Vec::with_capacity(items.len());
+                    for item in items {
+                        let number = item
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                ApiError::unprocessable(
+                                    "invalid_field",
+                                    "episodes 里的集号必须是非负整数",
+                                )
+                            })?;
+                        episodes.push(validate_episode(number)?);
+                    }
+                    Some(episodes)
                 }
             },
             ..UpdateTaskRequest::default()

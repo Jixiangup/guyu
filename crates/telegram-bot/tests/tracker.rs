@@ -7,14 +7,13 @@ use telegram_bot::tracker::{
     Action, CallbackTarget, Tracker, candidate_button_text, status_label, task_text, truncate_chars,
 };
 
-fn task(status: RunStatus, episode: Option<u32>) -> TaskView {
+fn task(status: RunStatus, episodes: &[u32]) -> TaskView {
     TaskView {
         id: "42".into(),
         title: "凡人修仙传".into(),
-        episode,
         step: None,
         step_label: None,
-        episodes: Vec::new(),
+        episodes: episodes.to_vec(),
         items: Vec::new(),
         kind: MediaKind::Anime,
         status,
@@ -27,13 +26,13 @@ fn task(status: RunStatus, episode: Option<u32>) -> TaskView {
 
 #[test]
 fn done_message_has_check() {
-    let text = task_text(&task(RunStatus::Done, Some(203)));
+    let text = task_text(&task(RunStatus::Done, &[203]));
     assert_eq!(text, "任务 42《凡人修仙传》E203 完成 ✅");
 }
 
 #[test]
 fn failed_message_carries_error() {
-    let mut failed = task(RunStatus::Failed, Some(203));
+    let mut failed = task(RunStatus::Failed, &[203]);
     failed.error = Some("链接失效".into());
     assert_eq!(
         task_text(&failed),
@@ -43,7 +42,7 @@ fn failed_message_carries_error() {
 
 #[test]
 fn running_message_shows_status_and_progress() {
-    let mut downloading = task(RunStatus::Running, Some(1));
+    let mut downloading = task(RunStatus::Running, &[1]);
     downloading.message = Some("正在下载".into());
     assert_eq!(
         task_text(&downloading),
@@ -53,14 +52,14 @@ fn running_message_shows_status_and_progress() {
 
 #[test]
 fn deciding_message_mentions_timeout() {
-    let text = task_text(&task(RunStatus::Parked, Some(1)));
+    let text = task_text(&task(RunStatus::Parked, &[1]));
     assert!(text.contains("等待选择候选"), "实际：{text}");
     assert!(text.contains("超时"), "实际：{text}");
 }
 
 #[test]
 fn running_message_prefers_step_name() {
-    let mut downloading = task(RunStatus::Running, Some(1));
+    let mut downloading = task(RunStatus::Running, &[1]);
     downloading.step = Some("downloader-openlist".into());
     downloading.message = Some("正在下载".into());
     assert_eq!(
@@ -71,8 +70,7 @@ fn running_message_prefers_step_name() {
 
 #[test]
 fn partial_message_shows_the_failed_episode_and_its_reason() {
-    let mut partial = task(RunStatus::Partial, None);
-    partial.episodes = vec![1, 2];
+    let mut partial = task(RunStatus::Partial, &[1, 2]);
     partial.items = vec![guyu_core::EpisodeItem {
         episode: 2,
         status: guyu_core::ItemStatus::Failed,
@@ -85,8 +83,8 @@ fn partial_message_shows_the_failed_episode_and_its_reason() {
 }
 
 #[test]
-fn completion_task_has_no_episode_suffix() {
-    let text = task_text(&task(RunStatus::Running, None));
+fn completion_task_has_no_episodes_suffix() {
+    let text = task_text(&task(RunStatus::Running, &[]));
     assert_eq!(text, "任务 42《凡人修仙传》 运行中 35%");
 }
 
@@ -158,4 +156,27 @@ fn callback_action_encoding_fits_telegram_limit() {
         let encoded = action.encode().expect("编码成功");
         assert!((1..=64).contains(&encoded.len()), "{encoded} 超出 64 字节");
     }
+}
+
+#[test]
+fn create_task_payload_uses_only_the_episodes_target_set() {
+    let item = telegram_bot::host::CreateTask {
+        title: "凡人修仙传".into(),
+        episodes: vec![203],
+        kind: Some(MediaKind::Anime),
+        decision_strategy: Some("auto".into()),
+        force: None,
+        share_url: None,
+    };
+    let value = serde_json::to_value(item).expect("应能序列化");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "title": "凡人修仙传",
+            "episodes": [203],
+            "kind": "anime",
+            "decision_strategy": "auto"
+        })
+    );
+    assert!(value.get("episode").is_none());
 }

@@ -10,7 +10,6 @@ fn task(id: &str, status: RunStatus) -> TaskRow {
     TaskRow {
         id: id.to_owned(),
         title: format!("任务 {id}"),
-        episode: None,
         episodes: Vec::new(),
         items: Vec::new(),
         kind: MediaKind::Movie,

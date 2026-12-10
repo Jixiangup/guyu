@@ -19,9 +19,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateTask {
     pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<u32>,
-    /// 一次任务里的多集。有值时不再为每一集单独建任务。
+    /// 任务目标集号集合：单集 `[203]`，多集放在同一个任务里。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,8 +39,6 @@ pub struct CreateTask {
 pub struct TaskView {
     pub id: String,
     pub title: String,
-    #[serde(default)]
-    pub episode: Option<u32>,
     /// 方案里当前步骤的扩展名。没有时界面退回阶段名。
     #[serde(default)]
     pub step: Option<String>,
@@ -73,10 +69,10 @@ pub struct Candidate {
     pub size: Option<u64>,
 }
 
-/// 批量创建的结果：成功的 `(集号, 任务 id)` 与逐条失败原因。
+/// 批量创建的结果：成功的任务 id 与逐条失败原因。
 #[derive(Debug, Default)]
 pub struct BatchOutcome {
-    pub created: Vec<(Option<u32>, String)>,
+    pub created: Vec<String>,
     pub failures: Vec<String>,
 }
 
@@ -122,7 +118,6 @@ impl HostClient {
             results: Vec<BatchItem>,
         }
 
-        let episodes: Vec<Option<u32>> = items.iter().map(|item| item.episode).collect();
         let mut request = self
             .http
             .post(format!("{}/api/v1/tasks/batch-create", self.base))
@@ -141,7 +136,7 @@ impl HostClient {
         for (index, item) in parsed.results.into_iter().enumerate() {
             match (item.id, item.error) {
                 (Some(id), _) => match self.start_task(&id).await {
-                    Ok(()) => outcome.created.push((episodes[index], id)),
+                    Ok(()) => outcome.created.push(id),
                     Err(error) => outcome.failures.push(format!(
                         "任务 {id} 开始失败：{error:#}；草稿已保存，可在控制台任务 {id} 里修正后重新开始"
                     )),

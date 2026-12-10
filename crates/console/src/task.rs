@@ -17,6 +17,8 @@ use gpui_kit::{
 use guyu_api::{MediaKind, RunStatus, TaskRow};
 use guyu_client::Client;
 use guyu_ui::{Feedback, Heading, ListRow, MutedText};
+
+use crate::workbench::state::parse_episodes_input;
 use uuid::Uuid;
 
 const TASK_LIMIT: usize = 20;
@@ -30,7 +32,7 @@ enum Feed {
 #[derive(PartialEq, Eq)]
 struct Draft {
     title: String,
-    episode: Option<u32>,
+    episodes: Vec<u32>,
 }
 
 enum TaskCommand {
@@ -67,7 +69,7 @@ impl Tasks {
         rows: Vec<TaskRow>,
     ) -> Self {
         let title = cx.new(|cx| InputState::new(window, cx));
-        let episode = cx.new(|cx| InputState::new(window, cx));
+        let episode = cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 203 或 1-5,7"));
         let submit_inputs = [&title, &episode]
             .into_iter()
             .map(|input| {
@@ -114,7 +116,7 @@ impl Tasks {
             _ => Uuid::new_v4().to_string(),
         };
         let title = draft.title.clone();
-        let episode = draft.episode;
+        let episodes = draft.episodes.clone();
         self.retry_request = Some((draft, key.clone()));
         self.create_error = None;
         self.creating = true;
@@ -124,7 +126,7 @@ impl Tasks {
         self.operation = Some(cx.spawn_in(window, async move |view, cx| {
             let request = guyu_api::CreateTaskRequest {
                 title,
-                episode,
+                episodes,
                 ..guyu_api::CreateTaskRequest::default()
             };
             let result = client.create_task(&request, Some(&key)).await;
@@ -182,25 +184,13 @@ impl Tasks {
         }));
     }
 
-    fn read_draft(&self, cx: &Context<Self>) -> Result<Draft, &'static str> {
+    fn read_draft(&self, cx: &Context<Self>) -> Result<Draft, String> {
         let title = self.title.read(cx).value().trim().to_owned();
         if title.is_empty() || title.chars().count() > 200 {
-            return Err("请输入 1 到 200 个字符的片名。");
+            return Err("请输入 1 到 200 个字符的片名。".to_owned());
         }
-        let raw_episode = self.episode.read(cx).value();
-        let episode = if raw_episode.trim().is_empty() {
-            None
-        } else {
-            Some(
-                raw_episode
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|value| (1..=9999).contains(value))
-                    .ok_or("集号应为 1 到 9999 的整数。")?,
-            )
-        };
-        Ok(Draft { title, episode })
+        let episodes = parse_episodes_input(&self.episode.read(cx).value())?;
+        Ok(Draft { title, episodes })
     }
 
     fn subscribe(client: Client, cx: &mut Context<Self>) -> Task<()> {
@@ -323,10 +313,11 @@ impl Tasks {
                 MediaKind::Movie => "电影",
                 MediaKind::Anime => "动画",
             };
-            let episode = row
-                .episode
-                .map(|episode| format!("{kind} · 第 {episode} 集"))
-                .unwrap_or_else(|| kind.to_owned());
+            let episode = match row.episodes.as_slice() {
+                [episode] => format!("{kind} · 第 {episode} 集"),
+                [first, .., last] => format!("{kind} · 第 {first}–{last} 集"),
+                [] => kind.to_owned(),
+            };
             let detail = row
                 .error
                 .as_ref()

@@ -13,7 +13,7 @@ use support::{
 };
 
 fn new_task(title: &str) -> Value {
-    json!({"title": title, "kind": "anime", "episode": 1})
+    json!({"title": title, "kind": "anime", "episodes": [1]})
 }
 
 /// 显式开始一条草稿。
@@ -132,7 +132,7 @@ async fn create_task_returns_201_with_location() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "kind": "anime", "episode": 10})),
+        Some(&json!({"title": "凡人修仙传", "kind": "anime", "episodes": [10]})),
     )
     .await;
 
@@ -143,7 +143,7 @@ async fn create_task_returns_201_with_location() {
     assert_eq!(body["status"], "draft");
     assert_eq!(body["actions"]["edit"], true);
     assert_eq!(body["actions"]["start"], true);
-    assert_eq!(body["episode"], 10);
+    assert_eq!(body["episodes"], json!([10]));
     assert_eq!(body["episodes"], json!([10]));
     assert_eq!(body["items"][0]["episode"], 10);
     assert_eq!(body["items"][0]["status"], "pending");
@@ -160,12 +160,158 @@ async fn create_task_returns_201_with_location() {
 }
 
 #[tokio::test]
+async fn create_uses_episodes_as_the_only_target_set_field() {
+    let h = harness();
+
+    // 重复、乱序的集号由宿主排序去重；响应里没有旧的单集字段。
+    let created = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "凡人修仙传", "kind": "anime", "episodes": [102, 100, 101, 100]})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let body = created.json();
+    assert_eq!(body["episodes"], json!([100, 101, 102]));
+    assert!(body.get("episode").is_none(), "响应不再带单集字段");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(3));
+
+    // 省略 episodes 与传空数组等价：都表示未指定集号，剧集任务走补全。
+    for body in [
+        json!({"title": "补全一", "kind": "tv"}),
+        json!({"title": "补全二", "kind": "tv", "episodes": []}),
+    ] {
+        let created = post(&h.app, "/api/v1/tasks", Some(&body)).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        let created = created.json();
+        assert!(created.get("episodes").is_none(), "未指定集号时省略字段");
+        assert!(created.get("items").is_none(), "未指定集号时不生成分集条目");
+        let started = start(&h.app, created["id"].as_str().unwrap_or_default()).await;
+        assert_eq!(started.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(started.error_code(), "episode_required");
+    }
+
+    let out_of_range = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "越界", "kind": "tv", "episodes": [10000]})),
+    )
+    .await;
+    assert_eq!(out_of_range.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(out_of_range.error_code(), "episode_out_of_range");
+    assert_eq!(
+        out_of_range.json()["error"]["details"],
+        json!({"episodes": "超出有效范围"})
+    );
+}
+
+#[tokio::test]
+async fn draft_patch_keeps_omitted_episodes_clears_empty_and_validates_episodes() {
+    let h = harness();
+    let created = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "可编辑", "kind": "tv", "episodes": [100]})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let id = created.json()["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // 省略 episodes 保持原值。
+    let renamed = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"title": "改过名"})),
+        ),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{:?}", renamed.body);
+    assert_eq!(renamed.json()["episodes"], json!([100]));
+
+    // 显式给出集号时统一排序去重。
+    let replaced = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"episodes": [102, 100, 100]})),
+        ),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK);
+    assert_eq!(replaced.json()["episodes"], json!([100, 102]));
+
+    // 旧字段不会被静默忽略：PATCH 带 episode 直接按未知字段拒绝。
+    let legacy = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"episode": 100})),
+        ),
+    )
+    .await;
+    assert_eq!(legacy.status, StatusCode::BAD_REQUEST);
+    assert_eq!(legacy.error_code(), "invalid_field");
+
+    // 越界错误关联到 episodes，草稿保持上一次的有效值。
+    let out_of_range = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"episodes": [10000]})),
+        ),
+    )
+    .await;
+    assert_eq!(out_of_range.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(out_of_range.error_code(), "episode_out_of_range");
+    assert_eq!(
+        out_of_range.json()["error"]["details"],
+        json!({"episodes": "超出有效范围"})
+    );
+    assert_eq!(
+        get(&h.app, &format!("/api/v1/tasks/{id}")).await.json()["episodes"],
+        json!([100, 102])
+    );
+
+    // 显式空数组清空集号，任务仍是草稿；补全能力仍由开始时按媒体类型校验。
+    let cleared = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"episodes": []})),
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    let cleared = cleared.json();
+    assert!(cleared.get("episodes").is_none());
+    assert!(cleared.get("items").is_none(), "清空后不保留旧分集条目");
+    assert_eq!(cleared["status"], "draft");
+    let started = start(&h.app, &id).await;
+    assert_eq!(started.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(started.error_code(), "episode_required");
+}
+
+#[tokio::test]
 async fn create_task_infers_kind_when_omitted() {
     let h = harness();
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "episode": 1})),
+        Some(&json!({"title": "凡人修仙传", "episodes": [1]})),
     )
     .await;
 
@@ -186,7 +332,7 @@ async fn create_task_infers_anime_from_anime_titles() {
     let anime = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "episode": 1})),
+        Some(&json!({"title": "凡人修仙传", "episodes": [1]})),
     )
     .await;
     assert_eq!(anime.status, StatusCode::CREATED);
@@ -195,7 +341,7 @@ async fn create_task_infers_anime_from_anime_titles() {
     let other = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "三体", "episode": 1})),
+        Some(&json!({"title": "三体", "episodes": [1]})),
     )
     .await;
     assert_eq!(
@@ -243,6 +389,16 @@ async fn create_task_validates_input() {
     .await;
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
 
+    // 旧的单集字段不再接受，避免和 episodes 出现两个集号来源。
+    let legacy = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "x", "kind": "tv", "episode": 1})),
+    )
+    .await;
+    assert_eq!(legacy.status, StatusCode::BAD_REQUEST);
+    assert_eq!(legacy.error_code(), "invalid_field");
+
     let blank = post(
         &h.app,
         "/api/v1/tasks",
@@ -255,7 +411,7 @@ async fn create_task_validates_input() {
     let episode = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "x", "kind": "tv", "episode": 10000})),
+        Some(&json!({"title": "x", "kind": "tv", "episodes": [10000]})),
     )
     .await;
     assert_eq!(episode.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -338,7 +494,7 @@ async fn failed_requests_are_not_cached_by_idempotency_key() {
     let bad = call(json!({"title": "", "kind": "tv"})).await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let fixed = call(json!({"title": "修正后", "kind": "tv", "episode": 1})).await;
+    let fixed = call(json!({"title": "修正后", "kind": "tv", "episodes": [1]})).await;
     assert_eq!(
         fixed.status,
         StatusCode::CREATED,
@@ -644,7 +800,6 @@ async fn retry_only_allowed_for_failed() {
 async fn retry_partial_requeues_only_failed_episodes() {
     let h = harness();
     let mut request = support::task_request("示例剧集");
-    request.episode = None;
     request.episodes = vec![1, 2];
     let state = &h.engine.state;
     let id = support::create_queued(state, &request);
@@ -800,9 +955,9 @@ async fn batch_create_reports_each_item() {
         &h.app,
         "/api/v1/tasks/batch-create",
         Some(&json!({"items": [
-            {"title": "凡人修仙传", "kind": "anime", "episode": 1},
+            {"title": "凡人修仙传", "kind": "anime", "episodes": [1]},
             {"title": "", "kind": "tv"},
-            {"title": "三体", "kind": "tv", "episode": 3},
+            {"title": "三体", "kind": "tv", "episodes": [3]},
         ]})),
     )
     .await;
@@ -820,6 +975,18 @@ async fn batch_create_reports_each_item() {
         body["summary"],
         json!({"succeeded": 2, "failed": 1, "skipped": 0})
     );
+
+    let created = get(
+        &h.app,
+        &format!(
+            "/api/v1/tasks/{}",
+            results[0]["id"].as_str().unwrap_or_default()
+        ),
+    )
+    .await
+    .json();
+    assert_eq!(created["episodes"], json!([1]));
+    assert!(created.get("episode").is_none());
 }
 
 #[tokio::test]
@@ -868,10 +1035,10 @@ async fn batch_update_edits_only_drafts() {
         &h.app,
         "/api/v1/tasks/batch-update",
         Some(&json!({"items": [
-            {"id": draft, "fields": {"title": "新名", "episode": 5}},
+            {"id": draft, "fields": {"title": "新名", "episodes": [5]}},
             {"id": queued, "fields": {"title": "改不了"}},
             {"id": running, "fields": {"title": "改不了"}},
-            {"id": done, "fields": {"episode": 1}},
+            {"id": done, "fields": {"episodes": [1]}},
             {"id": "9999", "fields": {"title": "不存在"}},
         ]})),
     )
@@ -895,7 +1062,7 @@ async fn batch_update_edits_only_drafts() {
 
     let edited = get(&h.app, &format!("/api/v1/tasks/{draft}")).await.json();
     assert_eq!(edited["title"], "新名");
-    assert_eq!(edited["episode"], 5);
+    assert_eq!(edited["episodes"], json!([5]));
 }
 
 #[tokio::test]
@@ -1169,7 +1336,7 @@ async fn events_endpoints_validate_stage_filter() {
 }
 
 #[tokio::test]
-async fn series_task_without_episode_is_rejected_at_start_when_no_metadata_plugin() {
+async fn series_task_without_episodes_is_rejected_at_start_when_no_metadata_plugin() {
     let h = harness();
 
     // 保存草稿不校验执行环境：草稿先落库，用户还能补集号。
@@ -1203,7 +1370,7 @@ async fn series_task_without_episode_is_rejected_at_start_when_no_metadata_plugi
 }
 
 #[tokio::test]
-async fn movie_task_without_episode_is_accepted() {
+async fn movie_task_without_episodes_is_accepted() {
     let h = harness();
 
     let response = post(
@@ -1236,7 +1403,7 @@ async fn create_task_skips_existing_episode_unless_force() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "episode": 203})),
+        Some(&json!({"title": "凡人修仙传", "episodes": [203]})),
     )
     .await;
     assert_eq!(reply.status, StatusCode::CREATED);
@@ -1251,7 +1418,7 @@ async fn create_task_skips_existing_episode_unless_force() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "episode": 204})),
+        Some(&json!({"title": "凡人修仙传", "episodes": [204]})),
     )
     .await;
     assert_eq!(reply.status, StatusCode::CREATED);
@@ -1262,7 +1429,7 @@ async fn create_task_skips_existing_episode_unless_force() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "episode": 203, "force": true})),
+        Some(&json!({"title": "凡人修仙传", "episodes": [203], "force": true})),
     )
     .await;
     assert_eq!(reply.status, StatusCode::CREATED);

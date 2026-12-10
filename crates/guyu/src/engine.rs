@@ -66,7 +66,7 @@ impl std::error::Error for StartFailure {}
 
 /// 不带集号的剧集任务是「补全」任务：按元数据算出缺哪几集，逐集补上。电影没有集号，不算。
 pub fn is_completion(req: &TaskRequest) -> bool {
-    req.episode.is_none() && req.episodes.is_empty() && req.kind != MediaKind::Movie
+    req.episodes.is_empty() && req.kind != MediaKind::Movie
 }
 
 /// 下载进度消息，例如 `下载 1.93/2.37 GiB · 18.6 MB/s`；总量未知时只显示已下字节。
@@ -284,7 +284,7 @@ impl Engine {
         if is_completion(req) && snapshot.by_kind(ExtensionKind::Metadata).is_empty() {
             return Err(RequestRejected {
                 code: "episode_required",
-                message: "tv/anime 任务需要指定 episode；不指定就是补全任务，要求安装 metadata 扩展（如 metadata-tmdb）来查出缺哪几集".to_string(),
+                message: "tv/anime 任务需要指定 episodes；不指定就是补全任务，要求安装 metadata 扩展（如 metadata-tmdb）来查出缺哪几集".to_string(),
             });
         }
         Ok(())
@@ -377,11 +377,6 @@ impl Engine {
                 }
                 if remaining.len() != episodes.len() {
                     req.episodes.clone_from(&remaining);
-                    req.episode = if remaining.len() == 1 {
-                        remaining.first().copied()
-                    } else {
-                        None
-                    };
                     self.state
                         .update_draft(id, &req, None)
                         .map_err(StartFailure::Task)?;
@@ -995,7 +990,6 @@ impl Engine {
     ) -> Result<Vec<CloudFile>> {
         let mut query = query_of(request);
         query.params = serde_json::json!({
-            "episode": request.episode,
             "episodes": episodes,
             "title": request.title,
             "kind": request.kind.as_str(),
@@ -1804,9 +1798,6 @@ fn attempt_request(record: &TaskRecord) -> Result<TaskRequest> {
     if request.episodes.is_empty() {
         bail!("任务没有可继续处理的分集");
     }
-    request.episode = (request.episodes.len() == 1)
-        .then(|| request.episodes.first().copied())
-        .flatten();
     Ok(request)
 }
 
@@ -1838,10 +1829,7 @@ fn dedupe_candidates(candidates: Vec<Candidate>) -> Vec<Candidate> {
 }
 
 fn task_episodes(req: &TaskRequest) -> Vec<u32> {
-    if !req.episodes.is_empty() {
-        return req.episodes.clone();
-    }
-    req.episode.into_iter().collect()
+    req.episodes.clone()
 }
 
 fn query_of(req: &TaskRequest) -> SearchQuery {
