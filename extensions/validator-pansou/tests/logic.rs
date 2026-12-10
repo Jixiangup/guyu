@@ -6,8 +6,8 @@ use guyu_extension_api as guyu;
 
 use guyu::abi::types::Candidate;
 use guyu_validator_pansou::{
-    ShareItem, candidate_episodes, contains_full_keyword, dedup, episode_files, episode_number,
-    is_full, is_noise, parse_quark_share, rank,
+    Targets, candidate_episodes, contains_full_keyword, dedup, episode_number, is_full, is_noise,
+    local_episode_filter, parse_quark_share, rank, share_identity,
 };
 
 fn candidate(
@@ -194,15 +194,29 @@ fn rank_uses_reverse_for_size_ordering() {
 }
 
 #[test]
-fn dedup_keeps_first_of_same_share_url() {
+fn dedup_merges_only_same_share_and_same_passcode() {
     let first = candidate("a", "一", "https://pan.quark.cn/s/same", None, &[], "{}");
     let second = candidate("b", "二", "https://pan.quark.cn/s/same", None, &[], "{}");
     let other = candidate("c", "三", "https://pan.quark.cn/s/other", None, &[], "{}");
+    // 同一分享、不同提取码：可能是不同内容，不能合并。
+    let other_passcode = candidate(
+        "d",
+        "四",
+        "https://pan.quark.cn/s/same?pwd=abcd",
+        None,
+        &[],
+        "{}",
+    );
 
-    let kept = dedup(vec![first, second, other]);
-    assert_eq!(kept.len(), 2);
+    let kept = dedup(vec![first, second, other, other_passcode]);
+    assert_eq!(kept.len(), 3);
     assert_eq!(kept[0].id, "a");
     assert_eq!(kept[1].id, "c");
+    assert_eq!(kept[2].id, "d");
+    assert_ne!(
+        share_identity("https://pan.quark.cn/s/same"),
+        share_identity("https://pan.quark.cn/s/same?pwd=abcd")
+    );
 }
 
 #[test]
@@ -223,42 +237,6 @@ fn parse_quark_share_rejects_other_links() {
     assert_eq!(parse_quark_share("https://pan.quark.cn/other/abc"), None);
     assert_eq!(parse_quark_share("https://pan.quark.cn/s/"), None);
     assert_eq!(parse_quark_share("not a url"), None);
-}
-
-fn item(name: &str, dir: bool) -> ShareItem {
-    ShareItem {
-        fid: format!("fid-{name}"),
-        name: name.to_string(),
-        dir,
-    }
-}
-
-#[test]
-fn episode_files_returns_only_matching_videos() {
-    let items = vec![
-        item("A.Record.S01E202.2160p.mp4", false),
-        item("A.Record.S01E203.2160p.mp4", false),
-        item("A.Record.S01E203.2160p.srt", false),
-        item("S01E203 合集", true),
-    ];
-    assert_eq!(
-        episode_files(&items, 203),
-        vec!["A.Record.S01E203.2160p.mp4".to_string()]
-    );
-    assert!(episode_files(&items, 201).is_empty());
-}
-
-#[test]
-fn episode_files_matches_zip_archives_too() {
-    // 夸克分享常把单集压成 zip：同样要按集号命中，交给宿主解压入库
-    let items = vec![
-        item("Renegade.Immortal.S01E169.2160p.PanWEB.zip", false),
-        item("Renegade.Immortal.S01E170.2160p.PanWEB.mkv", false),
-    ];
-    assert_eq!(
-        episode_files(&items, 169),
-        vec!["Renegade.Immortal.S01E169.2160p.PanWEB.zip".to_string()]
-    );
 }
 
 #[test]
@@ -314,7 +292,7 @@ fn local_filter_drops_non_quark_and_wrong_episode_candidates() {
             full_pack.clone(),
             title_episode.clone(),
         ],
-        201,
+        &Targets::Episodes(vec![201]),
     );
     let ids: Vec<String> = kept.iter().map(|c| c.id.clone()).collect();
     assert_eq!(

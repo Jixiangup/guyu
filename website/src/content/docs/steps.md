@@ -157,6 +157,10 @@ flowchart TD
 
 步骤 c 的细节：
 
+- 校验按**完整目标集号**进行：多集任务用宿主传入的 `CallContext.episodes`（重试时是仍未完成的集号），单集用 `episode`，电影按分享里是否有可读视频文件判断。不再只看第一集，也不用标题或全集标记冒充实际覆盖。
+- 每个分享只遍历一次目录，同时检查全部目标集；命中全部目标就提前结束，否则把目录走完再下结论。目录分页、嵌套层数和列目录次数都有上限，多个候选共享一次校验的总预算。
+- 覆盖结论分四类：`complete`（目标全中）、`partial`（命中一部分，其余已确认不在分享内）、`missing`（范围完整但一个都没命中）、`unverified`（分页/深度/预算/网络不足，不能确认缺集）。判定缺集前必须确认检查范围完整；预算耗尽时保留已确认的集号，其余标为待验证。
+- 同一个分享 id + 同一个提取码才算等价候选：盘点前先合并等价候选，避免重复消耗预算；不同提取码不合并。
 - 旧的 `drive-h.quark.cn` 分享接口已下线，改用 `POST https://drive-pc.quark.cn/1/clouddrive/share/sharepage/v2/detail`，JSON `{"pwd_id":"<分享 id>","passcode":"<提取码>","page":1,"size":200,"force":0}`。这一调用同时返回 `token_info.stoken` 和顶层 `detail_info.list`，公开分享不需要登录态。
 - 进子目录用 `GET …/share/sharepage/detail`，参数 `pwd_id`、`stoken`、`pdir_fid`、`_page`、`_size=50` 等；所有夸克请求带 `pr=ucpro&fr=third`。
 - 顶层没有就进子目录：**最多 3 层、每个分享最多 8 次列目录**。
