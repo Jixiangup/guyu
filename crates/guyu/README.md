@@ -48,8 +48,17 @@ curl http://127.0.0.1:5266/healthz
 文件和扩展的单集搜索查询里。HTTP 接口不再接受创建/编辑请求里的 `episode`。
 
 旧状态库的任务 `req_json` 可能只在 `episode` 字段保存集号。宿主不会自动兼容这种旧格式：解码会
-明确报错，避免把原单集任务静默变成补全任务。升级前先停止宿主并备份 `state/guyu.db`，把这类记录的
-集号合并到 `episodes` 后再启动；迁移操作涉及用户数据，需维护者明确授权后执行。
+明确报错，避免把原单集任务静默变成补全任务。升级前停止宿主，用仓库脚本先预览再迁移：
+
+```bash
+python3 scripts/migrate-task-episodes.py --dry-run   # 只列出将迁移的记录
+python3 scripts/migrate-task-episodes.py             # 自动备份 state/guyu.db 后写入
+python3 scripts/migrate-task-episodes.py --db /path/to/guyu.db
+```
+
+脚本只删除 `req_json` 的 `episode`，把集号合并到 `episodes`（已有非空 `episodes` 时以它为准）；
+若两个字段同时存在且不一致会拒绝迁移。迁移前会自动用 SQLite 备份 API 生成
+`guyu.db.bak-<时间>`，可重复执行。迁移操作涉及用户数据，执行前需维护者明确授权。
 
 ## 测试
 
