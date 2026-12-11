@@ -116,8 +116,7 @@ pub struct XzRequest {
 }
 
 /// 用法提示，解析失败与 `/help` 共用。
-pub const USAGE: &str =
-    "用法：/xz 剧名 [集数或区间] [tv|movie|anime|variety] [force] [分享链接]\n例如：/xz 凡人修仙传 1-5";
+pub const USAGE: &str = "用法：/xz 剧名 [集数或区间] [tv|movie|anime|variety] [force] [分享链接]\n例如：/xz 凡人修仙传 1-5";
 
 /// 解析 `/xz 剧名 [集数或区间] [tv|movie|anime] [force] [分享链接]`。
 ///
