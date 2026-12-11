@@ -4,92 +4,92 @@
     {
       "id": "schema-types:components.schemas.BatchUpdateItem",
       "reason": "批量更新元素尚无共享类型，宿主在 handler 里用 serde_json::Value 解析",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.BatchItemResult",
       "reason": "批量响应元素是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.BatchSummary",
       "reason": "批量摘要计数是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.BatchResult",
       "reason": "批量响应外层是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.WebhookCreate",
       "reason": "webhook 创建请求是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.Webhook",
       "reason": "webhook 视图是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.ConfigTestRequest",
       "reason": "配置连通性测试请求是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.ConfigTestResponse",
       "reason": "配置连通性测试响应是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "schema-types:components.schemas.ErrorCode",
       "reason": "错误 code 在宿主仍用 &'static str 构造，没有共享枚举；按类型建模应补 enum",
-      "issue": "#1"
+      "issue": "#13"
     },
     {
       "id": "dto-fields:components.schemas.TaskCreate.profile",
       "reason": "文档和宿主都接受 profile，但 guyu_api::CreateTaskRequest 还没有该字段，客户端无法指定方案",
-      "issue": "#1"
+      "issue": "#14"
     },
     {
       "id": "client-violation:crates/cli/src/cli.rs#direct-http",
       "reason": "CLI 手写 reqwest 调宿主，等 guyu-client 提供 blocking 入口后迁移",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/cli/src/cli.rs#TaskView",
       "reason": "CLI 本地复制的任务视图，待迁移到 guyu_api::TaskRow",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/cli/src/cli.rs#BatchItemView",
       "reason": "CLI 本地复制的批量结果视图，待共享批量类型",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/cli/src/cli.rs#PublishResultView",
       "reason": "CLI 本地复制的发布结果视图，待迁移到 guyu_api::PublishExtensionResult",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/cli/src/cli.rs#ReloadResultView",
       "reason": "CLI 本地复制的重载结果视图，待迁移到 guyu_api::ReloadExtensionsResult",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/telegram-bot/src/host.rs#direct-http",
       "reason": "bot 手写 reqwest 调宿主，待迁移到 guyu-client",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/telegram-bot/src/host.rs#TaskView",
       "reason": "bot 本地复制的任务视图，待迁移到 guyu_api::TaskRow",
-      "issue": "#1"
+      "issue": "#15"
     },
     {
       "id": "client-violation:crates/telegram-bot/src/host.rs#Candidate",
       "reason": "bot 本地复制的候选视图，待迁移到 guyu_api::Candidate",
-      "issue": "#1"
+      "issue": "#15"
     }
   ],
   "exempt": []
