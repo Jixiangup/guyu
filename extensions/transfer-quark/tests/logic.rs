@@ -1,9 +1,9 @@
-//! transfer-quark 的纯逻辑测试：集号识别、视频判定、分享链接解析、转存选择。
+//! transfer-quark 的纯逻辑测试：季/集识别、视频判定、分享链接解析、按季转存选择。
 //!
 //! 这些函数不碰网络与宿主能力，可以在宿主上直接跑，不需要 wasm 运行时。
 
 use guyu_transfer_quark::{
-    ShareEntry, category_name, episode_number, is_video, parse_share, select, select_episodes,
+    ShareEntry, category_name, is_video, parse_episode, parse_share, select, select_episodes,
 };
 
 fn entry(name: &str, size: u64, dir: bool) -> ShareEntry {
@@ -17,20 +17,45 @@ fn entry(name: &str, size: u64, dir: bool) -> ShareEntry {
 }
 
 #[test]
-fn episode_number_supports_common_naming() {
-    assert_eq!(episode_number("凡人修仙传.S01E203.2160p.mkv"), Some(203));
-    assert_eq!(episode_number("凡人修仙传 EP203.mp4"), Some(203));
-    assert_eq!(episode_number("凡人修仙传 第203集.mkv"), Some(203));
-    assert_eq!(episode_number("203.mkv"), Some(203));
+fn parse_episode_reads_season_and_episode_from_common_naming() {
+    assert_eq!(
+        parse_episode("凡人修仙传.S07E03.2160p.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(parse_episode("凡人修仙传.S7E3.mkv"), Some((Some(7), 3)));
+    assert_eq!(parse_episode("凡人修仙传.S07.E03.mkv"), Some((Some(7), 3)));
+    assert_eq!(
+        parse_episode("凡人修仙传 第7季 第3集.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(
+        parse_episode("凡人修仙传 第七季 03.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(
+        parse_episode("凡人修仙传 S07 第3集.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(
+        parse_episode("凡人修仙传 第3集 S07.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(parse_episode("凡人修仙传 第3集.mkv"), Some((None, 3)));
+    assert_eq!(parse_episode("凡人修仙传 EP3.mp4"), Some((None, 3)));
+    assert_eq!(parse_episode("03.mkv"), Some((None, 3)));
 }
 
 #[test]
-fn episode_number_ignores_samples_and_resolutions() {
-    assert_eq!(episode_number("EP1080.mp4"), None);
-    assert_eq!(episode_number("sample.mkv"), None);
-    assert_eq!(episode_number("trailer-203.mkv"), None);
-    assert_eq!(episode_number("预告 203.mkv"), None);
-    assert_eq!(episode_number("2160.mkv"), None);
+fn parse_episode_ignores_samples_multi_episode_and_resolutions() {
+    assert_eq!(parse_episode("EP1080.mp4"), None);
+    assert_eq!(parse_episode("sample.mkv"), None);
+    assert_eq!(parse_episode("trailer-203.mkv"), None);
+    assert_eq!(parse_episode("预告 203.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传 特别篇.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传 番外 03.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传.S01E01-E02.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传 第1-2集.mkv"), None);
+    assert_eq!(parse_episode("2160.mkv"), None);
 }
 
 #[test]
@@ -73,13 +98,42 @@ fn select_prefers_exact_episode_file() {
         entry("凡人修仙传.S01E202.mkv", 900, false),
         entry("凡人修仙传.S01E203.mkv", 1000, false),
     ];
-    let picked = select(&share, Some(203), &[]);
+    let picked = select(&share, 1, Some(203), &[]);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].name, "凡人修仙传.S01E203.mkv");
-    let many = select_episodes(&share, &[202, 203]);
+    let many = select_episodes(&share, 1, &[202, 203]);
     assert_eq!(many.len(), 2);
     assert_eq!(many[0].name, "凡人修仙传.S01E202.mkv");
     assert_eq!(many[1].name, "凡人修仙传.S01E203.mkv");
+}
+
+#[test]
+fn select_only_takes_files_from_the_target_season() {
+    let share = vec![
+        entry("凡人修仙传.S01E03.mkv", 1000, false),
+        entry("凡人修仙传.S07E03.mkv", 2000, false),
+    ];
+
+    let picked = select(&share, 7, Some(3), &[]);
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].name, "凡人修仙传.S07E03.mkv");
+
+    let picked = select(&share, 1, Some(3), &[]);
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].name, "凡人修仙传.S01E03.mkv");
+
+    let other_season = vec![entry("凡人修仙传.S07E03.mkv", 2000, false)];
+    assert!(
+        select(&other_season, 1, Some(3), &[]).is_empty(),
+        "只有第七季文件时不能当成第一季的第 3 集"
+    );
+}
+
+#[test]
+fn select_accepts_unmarked_files_in_any_season() {
+    let share = vec![entry("凡人修仙传 第3集.mkv", 1000, false)];
+    assert_eq!(select(&share, 7, Some(3), &[]).len(), 1);
+    assert_eq!(select(&share, 1, Some(3), &[]).len(), 1);
 }
 
 #[test]
@@ -88,7 +142,7 @@ fn select_keeps_largest_duplicate_episode() {
         entry("凡人修仙传.S01E203.1080p.mkv", 1000, false),
         entry("凡人修仙传.S01E203.2160p.mkv", 4000, false),
     ];
-    let picked = select(&share, Some(203), &[]);
+    let picked = select(&share, 1, Some(203), &[]);
     assert_eq!(picked[0].size, 4000);
 }
 
@@ -99,19 +153,19 @@ fn select_returns_nothing_when_episode_is_missing() {
         entry("凡人修仙传.S01E30.mkv", 1000, false),
         entry("说明.txt", 10, false),
     ];
-    assert!(select(&share, Some(203), &[]).is_empty());
+    assert!(select(&share, 1, Some(203), &[]).is_empty());
 }
 
 #[test]
 fn select_without_episode_takes_whole_share() {
     let share = vec![entry("a.mkv", 100, false), entry("b.mkv", 200, false)];
-    assert_eq!(select(&share, None, &[]).len(), 2);
+    assert_eq!(select(&share, 1, None, &[]).len(), 2);
 }
 
 #[test]
 fn select_honours_explicit_wanted_files() {
     let share = vec![entry("a.mkv", 100, false), entry("b.mkv", 200, false)];
-    let picked = select(&share, Some(203), &["b.mkv".to_string()]);
+    let picked = select(&share, 1, Some(203), &["b.mkv".to_string()]);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].name, "b.mkv");
 }
@@ -120,6 +174,7 @@ fn select_honours_explicit_wanted_files() {
 fn category_name_maps_media_kinds() {
     assert_eq!(category_name("movie"), "电影");
     assert_eq!(category_name("anime"), "动画");
+    assert_eq!(category_name("variety"), "综艺");
     assert_eq!(category_name("tv"), "电视剧");
     assert_eq!(category_name("unknown"), "电视剧");
 }

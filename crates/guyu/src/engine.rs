@@ -14,9 +14,9 @@ use guyu_api::MetadataStatus;
 use guyu_core::{
     ArtifactKind, Candidate, CloudFile, Decision, DecisionContext, DownloadedFile,
     ExtensionDeclaration, ExtensionKind, ItemStatus, LookupStatus, MediaInfo, MediaKind, Profile,
-    ProfileStep, PublishedFile, ScheduleStatus, SearchQuery, TaskEvent, TaskRequest,
-    episode_number, extract_archive_video, format_episode_ranges, install, is_archive,
-    local_episodes, merge_decisions, missing_episodes, video_extension,
+    ProfileStep, PublishedFile, ScheduleStatus, SearchQuery, TaskEvent, TaskRequest, episode_ref,
+    extract_archive_video, format_episode_ranges, install, is_archive, local_episodes,
+    merge_decisions, missing_episodes, split_season_suffix,
 };
 
 use crate::config::Config;
@@ -342,6 +342,17 @@ impl Engine {
         }
         let snapshot = self.registry.snapshot();
         let mut req = record.req.clone();
+        // 老草稿或复制出来的草稿可能只在片名里写季，入队前补一次拆分，
+        // 让媒体库路径与集号匹配都用同一份季信息。
+        if req.season.is_none()
+            && let (title, Some(season)) = split_season_suffix(&req.title)
+        {
+            req.title = title;
+            req.season = Some(season);
+            self.state
+                .update_draft(id, &req, None)
+                .map_err(StartFailure::Task)?;
+        }
         self.check_request_with(&snapshot, &req)
             .map_err(StartFailure::Rejected)?;
         if req
@@ -362,8 +373,12 @@ impl Engine {
         if !req.force && req.kind != MediaKind::Movie {
             let episodes = task_episodes(&req);
             if !episodes.is_empty() {
-                let have = local_episodes(&self.config().media_root, &req.title)
-                    .map_err(|error| StartFailure::Task(TaskError::Storage(error)))?;
+                let have = local_episodes(
+                    &self.config().media_root,
+                    &req.title,
+                    req.effective_season(),
+                )
+                .map_err(|error| StartFailure::Task(TaskError::Storage(error)))?;
                 let remaining: Vec<u32> = episodes
                     .iter()
                     .copied()
@@ -584,7 +599,7 @@ impl Engine {
                 None,
                 None,
             )?;
-            let request = attempt_request(&record)?;
+            let request = step_request(&record, declaration.input)?;
             let output = self
                 .run_step(
                     snapshot,
@@ -611,7 +626,13 @@ impl Engine {
         }
 
         if record.published_files.is_empty() && !record.local_files.is_empty() {
-            let request = attempt_request(&record)?;
+            // 还有没完成的集时只整理这些集；全部完成说明分集状态是转存阶段写下的，
+            // 这里的本地文件仍需要按完整目标集整理入库。
+            let request = if remaining_episodes(&record, &record.req).is_empty() {
+                record.req.clone()
+            } else {
+                attempt_request(&record)?
+            };
             self.library_files(id, &request, &record.local_files)?;
         }
         self.update(
@@ -705,6 +726,7 @@ impl Engine {
         use ArtifactKind::*;
         let id = &record.id;
         let episodes = task_episodes(request);
+        let season = request.effective_season();
         let output = match (declaration.input, declaration.output) {
             (Query, Candidates) => {
                 let mut found = Vec::new();
@@ -793,7 +815,7 @@ impl Engine {
                     self.download_files(id, group, &record.files, &episodes, progress, end)?;
                 let files =
                     self.scope_files(id, request, files, "没有下载到目标集", |file| {
-                        file_episode(&file.path)
+                        file_episode(&file.path, season)
                     })?;
                 TaskStepOutput::LocalFiles(files)
             }
@@ -868,7 +890,7 @@ impl Engine {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .contains(&file.source);
-                    let label = match file_episode(&file.target) {
+                    let label = match file_episode(&file.target, season) {
                         Some(episode) => format!("第 {episode} 集"),
                         None => file.target.clone(),
                     };
@@ -889,7 +911,7 @@ impl Engine {
                 }
                 let files =
                     self.scope_files(id, request, published, "没有发布目标集", |file| {
-                        file_episode(&file.target)
+                        file_episode(&file.target, season)
                     })?;
                 TaskStepOutput::LibraryFiles(files)
             }
@@ -918,7 +940,7 @@ impl Engine {
                     request,
                     indexed,
                     "媒体库未索引到目标文件",
-                    |file| file_episode(&file.target),
+                    |file| file_episode(&file.target, season),
                 )?;
                 TaskStepOutput::Indexed(files)
             }
@@ -1021,14 +1043,23 @@ impl Engine {
         let mut files: Vec<CloudFile> = Vec::new();
         let mut last_reason: Option<String> = None;
         let mut tried = 0usize;
+        let season = request.effective_season();
 
         for _ in 0..MAX_TRANSFER_CANDIDATES {
             let record = self.reload(id)?;
             let remaining = remaining_episodes(&record, request);
-            let Some(candidate) = pick_candidate(&record, &remaining) else {
+            if remaining.is_empty() {
+                // 所有目标集都已转存过：不要再用空目标集调一次扩展，否则会覆盖已落库的文件。
+                return Ok(TransferOutcome::Done(if files.is_empty() {
+                    record.files.clone()
+                } else {
+                    files
+                }));
+            }
+            let Some(candidate) = pick_candidate(&record, &remaining, season) else {
                 break;
             };
-            let attempt_episodes = attempt_episodes_for(&candidate, &remaining);
+            let attempt_episodes = attempt_episodes_for(&candidate, &remaining, season);
             if !remaining.is_empty() && attempt_episodes.is_empty() {
                 last_reason = Some("候选里没有目标集的文件".to_string());
                 self.note_switch(
@@ -1268,11 +1299,12 @@ impl Engine {
             bail!("缺少本机文件，不能整理入库；请重试任务");
         }
         let episodes = task_episodes(request);
+        let season = request.effective_season();
         let root = self.config().media_root.clone();
         let mut output = Vec::new();
         let mut failures = Vec::new();
         for file in downloaded {
-            let episode = file_episode(&file.path);
+            let episode = file_episode(&file.path, season);
             if !episodes.is_empty() && episode.is_none_or(|episode| !episodes.contains(&episode)) {
                 continue;
             }
@@ -1291,7 +1323,7 @@ impl Engine {
         for (episode, error) in failures {
             if !output
                 .iter()
-                .any(|file| file_episode(&file.target) == Some(episode))
+                .any(|file| file_episode(&file.target, season) == Some(episode))
             {
                 self.state
                     .set_episode_result(id, episode, true, Some(&error))?;
@@ -1343,7 +1375,11 @@ impl Engine {
             .latest_aired
             .or_else(|| info.aired.last().copied())
             .unwrap_or_default();
-        let have = local_episodes(&self.config().media_root, &req.title)?;
+        let have = local_episodes(
+            &self.config().media_root,
+            &req.title,
+            req.effective_season(),
+        )?;
         let missing = missing_episodes(&info.aired, &have);
         info!(
             "任务 {id} 补全《{}》:已播出 {} 集，最新第 {} 集，缺 {} 集",
@@ -1386,7 +1422,7 @@ impl Engine {
     fn lookup_series(&self, snapshot: &ExtensionSnapshot, req: &TaskRequest) -> Result<MediaInfo> {
         let metadata = snapshot.require(ExtensionKind::Metadata, None)?;
         let params = req.decision_params.as_deref().unwrap_or("{}");
-        metadata.call_lookup(&req.title, req.kind, params)
+        metadata.call_lookup(&req.title, req.kind, req.season, params)
     }
 
     // Jellyfin 扫描异步，单次网络失败不代表目标文件没有索引。
@@ -1448,36 +1484,35 @@ impl Engine {
             }
             (source, target, file.size)
         } else {
-            let episode = episode_number(name).ok_or_else(|| anyhow!("无法识别集号:{name}"))?;
-            let (source, extension, size) = if is_archive(name) {
+            let season = request.effective_season();
+            let parsed = episode_ref(name).ok_or_else(|| anyhow!("无法识别集号:{name}"))?;
+            if !parsed.belongs_to(season) {
+                bail!(
+                    "文件属于第 {} 季，不是目标第 {season} 季",
+                    parsed.season.unwrap_or(0)
+                );
+            }
+            let episode = parsed.episode;
+            let (source, size) = if is_archive(name) {
                 let unzip = staging
                     .join(".unzip")
                     .join(&request.title)
                     .join(episode.to_string());
                 std::fs::create_dir_all(&unzip).context("无法创建解压目录")?;
                 let video = extract_archive_video(&source, &unzip)?;
-                let extension = video
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(video_extension)
-                    .unwrap_or_else(|| "mkv".into());
                 let size = std::fs::metadata(&video)
                     .context("无法读取解压后的视频大小")?
                     .len();
-                (video, extension, size)
+                (video, size)
             } else {
-                (
-                    source,
-                    video_extension(name).unwrap_or_else(|| "mkv".into()),
-                    file.size,
-                )
+                (source, file.size)
             };
             let target = install(
                 root,
                 &request.title,
+                season,
                 episode,
                 &source,
-                &extension,
                 size,
                 request.force,
             )?;
@@ -1681,11 +1716,11 @@ pub fn remaining_episodes(record: &TaskRecord, request: &TaskRequest) -> Vec<u32
 }
 
 /// 候选能从 `files` 里确认覆盖的分集；识别不出集号时返回空。
-fn candidate_file_episodes(candidate: &Candidate) -> Vec<u32> {
+fn candidate_file_episodes(candidate: &Candidate, season: u32) -> Vec<u32> {
     let mut episodes: Vec<u32> = candidate
         .files
         .iter()
-        .filter_map(|file| file_episode(file))
+        .filter_map(|file| file_episode(file, season))
         .collect();
     episodes.sort_unstable();
     episodes.dedup();
@@ -1693,11 +1728,11 @@ fn candidate_file_episodes(candidate: &Candidate) -> Vec<u32> {
 }
 
 /// 这次尝试要覆盖的集号：候选能确认的目标集；候选没有可识别集号时按剩余目标整体尝试。
-pub fn attempt_episodes_for(candidate: &Candidate, remaining: &[u32]) -> Vec<u32> {
+pub fn attempt_episodes_for(candidate: &Candidate, remaining: &[u32], season: u32) -> Vec<u32> {
     if remaining.is_empty() {
         return Vec::new();
     }
-    let covered = candidate_file_episodes(candidate);
+    let covered = candidate_file_episodes(candidate, season);
     if covered.is_empty() {
         return remaining.to_vec();
     }
@@ -1720,16 +1755,16 @@ fn coverage_rank(candidate: &Candidate) -> u8 {
     }
 }
 
-fn covered_count(candidate: &Candidate) -> usize {
+fn covered_count(candidate: &Candidate, season: u32) -> usize {
     let meta = serde_json::from_str::<serde_json::Value>(&candidate.meta).unwrap_or_default();
     meta.get("covered_episodes")
         .and_then(serde_json::Value::as_array)
         .map(Vec::len)
-        .unwrap_or_else(|| candidate_file_episodes(candidate).len())
+        .unwrap_or_else(|| candidate_file_episodes(candidate, season).len())
 }
 
 /// 挑下一个候选：优先已选且本轮没试过的，其次优先从未失败的、覆盖档位更好的。
-pub fn pick_candidate(record: &TaskRecord, remaining: &[u32]) -> Option<Candidate> {
+pub fn pick_candidate(record: &TaskRecord, remaining: &[u32], season: u32) -> Option<Candidate> {
     let attempted_round: HashSet<&str> = record
         .attempts
         .iter()
@@ -1745,7 +1780,7 @@ pub fn pick_candidate(record: &TaskRecord, remaining: &[u32]) -> Option<Candidat
         if remaining.is_empty() {
             return true;
         }
-        let covered = candidate_file_episodes(candidate);
+        let covered = candidate_file_episodes(candidate, season);
         covered.is_empty() || covered.iter().any(|episode| remaining.contains(episode))
     };
     let mut pool: Vec<&Candidate> = record
@@ -1766,7 +1801,7 @@ pub fn pick_candidate(record: &TaskRecord, remaining: &[u32]) -> Option<Candidat
         (
             attempted_ever.contains(candidate.id.as_str()),
             coverage_rank(candidate),
-            std::cmp::Reverse(covered_count(candidate)),
+            std::cmp::Reverse(covered_count(candidate, season)),
             std::cmp::Reverse(candidate.size.unwrap_or(0)),
         )
     });
@@ -1801,9 +1836,28 @@ fn attempt_request(record: &TaskRecord) -> Result<TaskRequest> {
     Ok(request)
 }
 
-fn file_episode(path: &str) -> Option<u32> {
+/// 某个执行步骤应该用的目标集。
+///
+/// 转存成功后分集会被立刻标记为完成，所以下载、发布、入库这些后续步骤必须拿到任务
+/// 完整的目标集；只有搜索、校验、转存这类「还没处理完的集」按剩余集收窄。
+pub fn step_request(record: &TaskRecord, input: ArtifactKind) -> Result<TaskRequest> {
+    match input {
+        ArtifactKind::RemoteFiles
+        | ArtifactKind::LocalFiles
+        | ArtifactKind::LibraryFiles
+        | ArtifactKind::Indexed => Ok(record.req.clone()),
+        ArtifactKind::Query | ArtifactKind::Candidates | ArtifactKind::Choice => {
+            attempt_request(record)
+        }
+    }
+}
+
+/// 文件属于目标季时返回它的集号；写了别的季就当作不是这一集。
+fn file_episode(path: &str, season: u32) -> Option<u32> {
     let name = Path::new(path).file_name()?.to_str()?;
-    episode_number(name).map(u32::from)
+    episode_ref(name)
+        .filter(|parsed| parsed.belongs_to(season))
+        .map(|parsed| u32::from(parsed.episode))
 }
 
 fn relative_artifact_path(path: &Path, root: &Path) -> Result<String> {
@@ -1842,7 +1896,7 @@ fn query_of(req: &TaskRequest) -> SearchQuery {
         } else {
             episodes.first().copied()
         },
-        season: None,
+        season: req.season,
         kind: req.kind,
         params: "{}".into(),
     }

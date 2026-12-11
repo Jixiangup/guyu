@@ -1,9 +1,42 @@
-//! metadata-tmdb 的纯逻辑测试：选剧、已播出集号、凭据类型。
+//! metadata-tmdb 的纯逻辑测试：季解析、选剧、已播出集号、凭据类型。
 
 use guyu_metadata_tmdb::{
-    Credential, aired_episodes, credential, last_episode_to_air, normalize, pick_show,
+    Credential, aired_episodes, credential, has_season, last_episode_to_air, normalize, pick_show,
+    pick_shows, resolve_title_season, split_season_suffix,
 };
 use serde_json::json;
+
+#[test]
+fn pick_shows_ranks_same_name_versions_and_checks_seasons() {
+    let results = json!([
+        {"id": 73078, "name": "武动乾坤", "original_name": "武动乾坤", "genre_ids": [18]},
+        {"id": 87007, "name": "武动乾坤", "original_name": "武动乾坤", "genre_ids": [16]},
+        {"id": 1, "name": "无关", "original_name": "Other", "genre_ids": [18]}
+    ]);
+    let tv = pick_shows(&results, "武动乾坤", false);
+    let anime = pick_shows(&results, "武动乾坤", true);
+    assert_eq!(tv.first().map(|(id, _)| *id), Some(73078), "tv 优先真人版");
+    assert_eq!(
+        anime.first().map(|(id, _)| *id),
+        Some(87007),
+        "anime 优先动画版"
+    );
+    assert_eq!(tv.len(), 2, "同名两版都保留，季核对可以往下找");
+
+    let drama = json!({"seasons": [{"season_number": 1, "episode_count": 44}]});
+    let donghua = json!({"seasons": [
+        {"season_number": 1, "episode_count": 12},
+        {"season_number": 7, "episode_count": 24}
+    ]});
+    assert!(has_season(&drama, 1));
+    assert!(!has_season(&drama, 7), "真人版没有第 7 季");
+    assert!(has_season(&donghua, 7));
+    assert!(!has_season(
+        &json!({"seasons": [{"season_number": 8, "episode_count": 0}]}),
+        8
+    ));
+    assert!(!has_season(&json!({}), 1));
+}
 
 fn shows() -> serde_json::Value {
     json!([
@@ -46,6 +79,77 @@ fn pick_show_refuses_unrelated_results() {
 }
 
 #[test]
+fn split_season_suffix_reads_chinese_and_english_marks() {
+    assert_eq!(
+        split_season_suffix("凡人修仙传 第七季"),
+        ("凡人修仙传".to_string(), Some(7))
+    );
+    assert_eq!(
+        split_season_suffix("凡人修仙传 第12部"),
+        ("凡人修仙传".to_string(), Some(12))
+    );
+    assert_eq!(
+        split_season_suffix("凡人修仙传 Season 2"),
+        ("凡人修仙传".to_string(), Some(2))
+    );
+    assert_eq!(
+        split_season_suffix("凡人修仙传 season12"),
+        ("凡人修仙传".to_string(), Some(12))
+    );
+    assert_eq!(
+        split_season_suffix("凡人修仙传·第七季。"),
+        ("凡人修仙传".to_string(), Some(7))
+    );
+}
+
+#[test]
+fn split_season_suffix_supports_chinese_numerals_up_to_99() {
+    assert_eq!(split_season_suffix("剧 第十季").1, Some(10));
+    assert_eq!(split_season_suffix("剧 第十一季").1, Some(11));
+    assert_eq!(split_season_suffix("剧 第二十季").1, Some(20));
+    assert_eq!(split_season_suffix("剧 第九十九季").1, Some(99));
+    // 超过 99 的写法不在约定范围，整条标记都不认。
+    assert_eq!(
+        split_season_suffix("剧 第一百季"),
+        ("剧 第一百季".to_string(), None)
+    );
+}
+
+#[test]
+fn split_season_suffix_keeps_non_suffix_and_plain_titles() {
+    assert_eq!(
+        split_season_suffix("凡人修仙传"),
+        ("凡人修仙传".to_string(), None)
+    );
+    // 季标记后面还有别的字时不属于后缀，不能把中间的字误删。
+    assert_eq!(
+        split_season_suffix("第七季 凡人修仙传"),
+        ("第七季 凡人修仙传".to_string(), None)
+    );
+    // 标题本身只有季标记时无法再缩短，保留原标题。
+    assert_eq!(
+        split_season_suffix("第七季"),
+        ("第七季".to_string(), Some(7))
+    );
+}
+
+#[test]
+fn resolve_title_season_prefers_query_season_over_title_suffix() {
+    assert_eq!(
+        resolve_title_season(Some(3), "凡人修仙传 第七季"),
+        ("凡人修仙传".to_string(), 3)
+    );
+    assert_eq!(
+        resolve_title_season(None, "凡人修仙传 第七季"),
+        ("凡人修仙传".to_string(), 7)
+    );
+    assert_eq!(
+        resolve_title_season(None, "凡人修仙传"),
+        ("凡人修仙传".to_string(), 1)
+    );
+}
+
+#[test]
 fn last_episode_to_air_reads_season_and_episode() {
     let details = json!({"last_episode_to_air": {"season_number": 1, "episode_number": 203}});
     assert_eq!(last_episode_to_air(&details), Some((1, 203)));
@@ -61,9 +165,13 @@ fn season(numbers: &[u32]) -> serde_json::Value {
 }
 
 #[test]
-fn aired_episodes_cuts_at_the_latest_aired_one() {
+fn aired_episodes_cuts_at_the_latest_aired_one_in_that_season() {
     assert_eq!(
-        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((1, 3))),
+        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((2, 3)), 2),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((1, 3)), 1),
         vec![1, 2, 3]
     );
 }
@@ -71,15 +179,29 @@ fn aired_episodes_cuts_at_the_latest_aired_one() {
 #[test]
 fn aired_episodes_keeps_all_when_latest_is_in_a_later_season() {
     assert_eq!(
-        aired_episodes(&season(&[3, 1, 2, 2]), Some((2, 5))),
+        aired_episodes(&season(&[3, 1, 2, 2]), Some((2, 5)), 1),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        aired_episodes(&season(&[1, 2, 3]), Some((3, 1)), 2),
         vec![1, 2, 3]
     );
 }
 
 #[test]
-fn aired_episodes_is_empty_before_the_show_starts() {
-    assert!(aired_episodes(&season(&[1, 2]), None).is_empty());
-    assert!(aired_episodes(&json!({}), Some((1, 1))).is_empty());
+fn aired_episodes_is_empty_for_a_season_that_has_not_started() {
+    assert!(aired_episodes(&season(&[1, 2, 3, 4]), Some((7, 4)), 8).is_empty());
+    assert_eq!(
+        aired_episodes(&season(&[1, 2, 3, 4]), Some((7, 4)), 7),
+        vec![1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn aired_episodes_is_empty_before_the_show_starts_or_without_episodes() {
+    assert!(aired_episodes(&season(&[1, 2]), None, 1).is_empty());
+    assert!(aired_episodes(&json!({}), Some((1, 1)), 1).is_empty());
+    assert!(aired_episodes(&season(&[]), Some((1, 1)), 1).is_empty());
 }
 
 #[test]

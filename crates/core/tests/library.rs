@@ -36,6 +36,46 @@ fn ranges_collapse_consecutive_numbers() {
     assert_eq!(format_episode_ranges(&[]), "");
 }
 
+#[test]
+fn install_places_files_in_the_requested_season() {
+    let tree = tempfile::tempdir().expect("临时目录");
+    let root = tree.path();
+    let source = root.join("stage.mkv");
+    std::fs::write(&source, b"video").expect("写暂存文件");
+
+    let target =
+        guyu_core::install(root, "武动乾坤", 7, 3, &source, 5, false).expect("归档到第七季");
+    assert_eq!(
+        target,
+        root.join("tv")
+            .join("武动乾坤")
+            .join("Season 07")
+            .join("武动乾坤 S07E03.mkv")
+    );
+
+    let season_seven = guyu_core::local_episodes(root, "武动乾坤", 7).expect("读第七季");
+    assert!(season_seven.contains_key(&3));
+    let season_one = guyu_core::local_episodes(root, "武动乾坤", 1).expect("读第一季");
+    assert!(season_one.is_empty(), "季之间互相隔离");
+}
+
+#[test]
+fn episode_ref_reads_the_season_from_file_names() {
+    let parsed = guyu_core::episode_ref("武动乾坤.S07E03.1080p.mkv").expect("识别季与集");
+    assert_eq!(parsed.season, Some(7));
+    assert_eq!(parsed.episode, 3);
+    assert!(parsed.belongs_to(7));
+    assert!(!parsed.belongs_to(1));
+
+    let unmarked = guyu_core::episode_ref("武动乾坤 第3集.mkv").expect("识别集");
+    assert_eq!(unmarked.season, None);
+    assert!(unmarked.belongs_to(1) && unmarked.belongs_to(7));
+
+    let chinese = guyu_core::episode_ref("武动乾坤 第七季 03.mkv").expect("识别中文季");
+    assert_eq!(chinese.season, Some(7));
+    assert_eq!(chinese.episode, 3);
+}
+
 #[cfg(feature = "archive")]
 #[test]
 fn extract_archive_video_unpacks_first_video_and_uses_only_file_name() {

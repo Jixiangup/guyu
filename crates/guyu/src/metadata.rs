@@ -98,7 +98,7 @@ pub fn request(
             .and_then(|extension| {
                 let params = req.decision_params.as_deref().unwrap_or("{}");
                 extension
-                    .call_lookup(&req.title, req.kind, params)
+                    .call_lookup(&req.title, req.kind, req.season, params)
                     .map_err(|error| format!("{error:#}"))
             });
         let metadata = match result {

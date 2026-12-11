@@ -12,8 +12,9 @@
 //!    只保留真的含有目标集文件的候选，并把命中的文件名写进 `files`。已经被清空或取消的分享、
 //!    只有别的集的分享都会在这里被剔除，决策扩展不会再选到它们。查看次数与命中数量都有上限。
 //!
-//! 集号识别参考 crates/core/src/organizer.rs:85-127 的 episode_number 的简化移植，
-//! 支持 S01E201、EP201、第201集、201.mkv 四种形式。
+//! 集号识别按文件名的 `(季, 集)` 解析：`S07E03`、`第7季 第3集`、`第七季 03` 带季标记，
+//! `第3集`、`EP3`、`03.mkv` 只有集号。任务目标季取 `SearchQuery.season.unwrap_or(1)`，
+//! 带季标记但季不符的文件不算命中。
 //! 本扩展为同步纯逻辑：网络一律走宿主注入的 `http.fetch`。
 
 use guyu_extension_api as guyu;
@@ -49,9 +50,73 @@ static MULTI_EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         r"(?i)(?:E\d{1,4}[ ._]*[-~至][ ._]*(?:E|S\d+E)?\d{1,4}|E\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話])",
     )
 });
+static SEASON_MARKER: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)第\s*([0-9]{1,3}|[零〇一二两三四五六七八九十]{1,3})\s*季|(?:^|[^a-z0-9])S(\d{1,3})(?:$|[^a-z0-9])",
+    )
+});
 
-/// 从文件名解析累计集号（organizer.rs:85-127 的简化移植，无法识别返回 None）
-pub fn episode_number(name: &str) -> Option<u16> {
+/// 中文数字（只覆盖 1-99 会用到的字符）。
+fn chinese_digit(character: char) -> Option<u32> {
+    match character {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' | '两' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
+fn parse_season_number(text: &str) -> Option<u32> {
+    if let Ok(number) = text.parse::<u32>() {
+        return (number > 0).then_some(number);
+    }
+
+    let mut total = 0u32;
+    let mut pending: Option<u32> = None;
+    for character in text.chars() {
+        if character == '十' {
+            let tens = pending.take().unwrap_or(1);
+            total = total.checked_add(tens.checked_mul(10)?)?;
+            continue;
+        }
+        if pending.is_some() {
+            return None;
+        }
+        pending = Some(chinese_digit(character)?);
+    }
+
+    total
+        .checked_add(pending.unwrap_or(0))
+        .filter(|number| *number > 0)
+}
+
+fn parse_episode_number(text: &str) -> Option<u16> {
+    let number = text.parse::<u32>().ok()?;
+    u16::try_from(number).ok().filter(|number| *number > 0)
+}
+
+/// 从一段文本里找集号：先认「第N集」/「EPN」，再认开头或季标记后面的裸数字。
+fn episode_in(text: &str) -> Option<u16> {
+    if let Some(parts) = EPISODE.as_ref().ok()?.captures(text) {
+        return parse_episode_number(parts.get(1).or_else(|| parts.get(2))?.as_str());
+    }
+    let parts = BARE_EPISODE.as_ref().ok()?.captures(text)?;
+    parse_episode_number(parts.get(1)?.as_str())
+        .filter(|episode| *episode != 1080 && *episode != 2160)
+}
+
+/// 从文件名解析 `(季, 集)`：季可以没有标记（None）。
+///
+/// 带季标记时季号必须被核对：第七季的第 3 集不能当成第一季的第 3 集。
+/// 多集文件与 sample/trailer/预告/花絮/特别篇/番外 一律返回 None。
+pub fn parse_episode(name: &str) -> Option<(Option<u32>, u16)> {
     let stem = Path::new(name).file_stem()?.to_str()?;
     let lower = stem.to_ascii_lowercase();
     if lower.contains("sample")
@@ -65,34 +130,22 @@ pub fn episode_number(name: &str) -> Option<u16> {
         return None;
     }
     if let Some(parts) = SEASON_EPISODE.as_ref().ok()?.captures(stem) {
-        if parts.get(1)?.as_str().parse::<u16>().ok()? != 1 {
-            return None;
+        let season = parse_season_number(parts.get(1)?.as_str())?;
+        let episode = parse_episode_number(parts.get(2)?.as_str())?;
+        return Some((Some(season), episode));
+    }
+
+    let (season, remainder) = match SEASON_MARKER.as_ref().ok()?.captures(stem) {
+        Some(parts) => {
+            let raw = parts.get(1).or_else(|| parts.get(2))?.as_str();
+            let season = parse_season_number(raw)?;
+            (Some(season), &stem[parts.get(0)?.end()..])
         }
-        return parts
-            .get(2)?
-            .as_str()
-            .parse()
-            .ok()
-            .filter(|&value| value > 0);
-    }
-    if let Some(parts) = EPISODE.as_ref().ok()?.captures(stem) {
-        return parts
-            .get(1)
-            .or_else(|| parts.get(2))?
-            .as_str()
-            .parse()
-            .ok()
-            .filter(|&value| value > 0);
-    }
-    BARE_EPISODE
-        .as_ref()
-        .ok()?
-        .captures(stem)?
-        .get(1)?
-        .as_str()
-        .parse()
-        .ok()
-        .filter(|&value| value > 0 && value != 1080 && value != 2160)
+        None => (None, stem),
+    };
+    // 集号可能写在季标记前面（`第3集 S07`），季标记之后找不到时再整名找一次。
+    let episode = episode_in(remainder).or_else(|| season.and_then(|_| episode_in(stem)))?;
+    Some((season, episode))
 }
 
 fn env_get(key: &str) -> Option<String> {
@@ -217,14 +270,70 @@ pub fn is_full(c: &Candidate) -> bool {
     contains_full_keyword(&c.title)
 }
 
-/// 候选包含的集号集合（files 里识别；files 为空时用 title 兜底识别）
-pub fn candidate_episodes(c: &Candidate) -> Vec<u16> {
-    let mut episodes: Vec<u16> = c.files.iter().filter_map(|f| episode_number(f)).collect();
-    if episodes.is_empty()
-        && let Some(n) = episode_number(&c.title)
-    {
-        episodes.push(n);
+/// 把集号压缩成区间文本，如 `[1, 2, 3, 7, 9, 10]` → `1-3、7、9-10`。
+///
+/// 失败信息里逐条罗列集号会很长，区间文本才能一眼看出「缺 5-12 集」。
+pub fn format_episode_ranges(episodes: &[u32]) -> String {
+    let mut sorted = episodes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = sorted.into_iter();
+    let Some(first) = iter.next() else {
+        return String::new();
+    };
+    let (mut start, mut end) = (first, first);
+    for episode in iter {
+        if episode == end + 1 {
+            end = episode;
+            continue;
+        }
+        parts.push(range_text(start, end));
+        (start, end) = (episode, episode);
     }
+    parts.push(range_text(start, end));
+    parts.join("、")
+}
+
+fn range_text(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
+}
+
+fn episode_range_label(episodes: &[u32]) -> String {
+    let ranges = format_episode_ranges(episodes);
+    if ranges.is_empty() {
+        "无".to_string()
+    } else {
+        format!("第 {ranges} 集")
+    }
+}
+
+/// 候选里能识别出的 `(季, 集)`；files 里识别不到时用 title 兜底。
+fn candidate_positions(c: &Candidate) -> Vec<(Option<u32>, u16)> {
+    let mut positions: Vec<(Option<u32>, u16)> =
+        c.files.iter().filter_map(|f| parse_episode(f)).collect();
+    if positions.is_empty()
+        && let Some(position) = parse_episode(&c.title)
+    {
+        positions.push(position);
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+/// 目标季下候选包含的集号集合（季标记缺失的文件算目标季）。
+pub fn candidate_episodes(c: &Candidate, season: u32) -> Vec<u16> {
+    let mut episodes: Vec<u16> = candidate_positions(c)
+        .into_iter()
+        .filter(|(file_season, _)| file_season.is_none_or(|file_season| file_season == season))
+        .map(|(_, episode)| episode)
+        .collect();
     episodes.sort_unstable();
     episodes.dedup();
     episodes
@@ -265,8 +374,8 @@ pub struct ShareItem {
 /// 这次校验要确认的目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Targets {
-    /// 只关心这些集号（多集任务按 `CallContext.episodes` 给出完整目标）。
-    Episodes(Vec<u32>),
+    /// 只关心这一季的这些集号（多集任务按 `CallContext.episodes` 给出完整目标）。
+    Episodes { season: u32, episodes: Vec<u32> },
     /// 电影：按分享里是否有可读视频文件校验。
     Movie,
     /// 没有目标集号，只做规则过滤与排序。
@@ -276,8 +385,15 @@ pub enum Targets {
 impl Targets {
     fn episodes(&self) -> &[u32] {
         match self {
-            Targets::Episodes(episodes) => episodes,
+            Targets::Episodes { episodes, .. } => episodes,
             Targets::Movie | Targets::Unspecified => &[],
+        }
+    }
+
+    fn season(&self) -> Option<u32> {
+        match self {
+            Targets::Episodes { season, .. } => Some(*season),
+            Targets::Movie | Targets::Unspecified => None,
         }
     }
 }
@@ -626,17 +742,21 @@ fn load_dir(
     Ok((items, false))
 }
 
-/// 扫描一批条目，把命中目标集的视频记进结果。
+/// 扫描一批条目，把命中目标季目标集的视频记进结果。
 fn scan_items(items: &[ShareItem], targets: &Targets, inspection: &mut Inspection) {
     for item in items
         .iter()
         .filter(|item| !item.dir && is_video(&item.name))
     {
         match targets {
-            Targets::Episodes(episodes) => {
-                let Some(episode) = episode_number(&item.name).map(u32::from) else {
+            Targets::Episodes { season, episodes } => {
+                let Some((file_season, episode)) = parse_episode(&item.name) else {
                     continue;
                 };
+                if file_season.is_some_and(|file_season| file_season != *season) {
+                    continue;
+                }
+                let episode = u32::from(episode);
                 if episodes.contains(&episode) {
                     inspection
                         .episodes
@@ -661,7 +781,7 @@ fn child_dirs(items: &[ShareItem]) -> Vec<String> {
 
 fn satisfied(targets: &Targets, inspection: &Inspection) -> bool {
     match targets {
-        Targets::Episodes(episodes) => episodes
+        Targets::Episodes { episodes, .. } => episodes
             .iter()
             .all(|episode| inspection.episodes.contains_key(episode)),
         Targets::Movie => !inspection.files.is_empty(),
@@ -716,9 +836,8 @@ pub fn inspect_share(
             break;
         }
         let mut next = Vec::new();
-        let mut listings = 0usize;
-        for fid in &level {
-            if listings >= MAX_LISTINGS {
+        for (listing, fid) in level.iter().enumerate() {
+            if listing >= MAX_LISTINGS {
                 scope_complete = false;
                 break;
             }
@@ -726,7 +845,6 @@ pub fn inspect_share(
                 scope_complete = false;
                 break;
             }
-            listings += 1;
             match load_dir(source, pwd_id, &stoken, fid) {
                 Ok((items, pagination_complete)) => {
                     if !pagination_complete {
@@ -776,12 +894,21 @@ pub fn inspect_share(
     };
     let covered = inspection.covered_episodes();
     inspection.detail = match inspection.coverage {
-        Coverage::Partial => format!("已确认 {covered:?} 集，缺第 {missing:?} 集"),
-        Coverage::Missing => format!("检查范围完整，分享内没有目标集 {missing:?}"),
+        Coverage::Partial => format!(
+            "已确认{}，缺{}",
+            episode_range_label(&covered),
+            episode_range_label(&missing)
+        ),
+        Coverage::Missing => format!(
+            "检查范围完整，分享内没有目标集：缺{}",
+            episode_range_label(&missing)
+        ),
         Coverage::Complete => "检查范围完整，目标已命中".to_string(),
-        Coverage::Unverified | Coverage::Invalid => {
-            format!("检查范围不完整（已确认 {covered:?} 集，待验证 {missing:?}）")
-        }
+        Coverage::Unverified | Coverage::Invalid => format!(
+            "检查范围不完整（已确认{}，待验证{}）",
+            episode_range_label(&covered),
+            episode_range_label(&missing)
+        ),
     };
     inspection
 }
@@ -841,13 +968,18 @@ pub fn candidate_coverage(candidate: &Candidate) -> (Coverage, usize) {
 }
 
 /// 排序键：覆盖结论 → 已确认集数 → 全集标记 → 文件大小降序（stable，保持原顺序兜底）。
+///
+/// `target` 是 `(季, 集)`：带季标记但季不符的文件不能因为集号相同就被排在前面。
 pub fn rank(
     candidate: &Candidate,
-    target: Option<u32>,
+    target: Option<(u32, u32)>,
 ) -> (u8, Reverse<usize>, bool, Reverse<u64>) {
     let (coverage, covered) = candidate_coverage(candidate);
-    let episodes = candidate_episodes(candidate);
-    let has_target = target.is_some_and(|t| episodes.iter().any(|&n| n as u32 == t));
+    let has_target = target.is_some_and(|(season, episode)| {
+        candidate_episodes(candidate, season)
+            .iter()
+            .any(|&number| u32::from(number) == episode)
+    });
     let covered = if covered > 0 {
         covered
     } else {
@@ -892,6 +1024,8 @@ struct InspectSummary {
     invalid: Vec<&'static str>,
     unverified: usize,
     unexamined: usize,
+    /// 确认缺集的分享合起来少哪些目标集，失败信息里用区间说明缺口。
+    missing_episodes: Vec<u32>,
 }
 
 impl InspectSummary {
@@ -914,7 +1048,14 @@ impl InspectSummary {
             ));
         }
         if self.missing > 0 {
-            details.push(format!("{} 个分享确认没有目标集", self.missing));
+            let mut detail = format!("{} 个分享确认没有目标集", self.missing);
+            if !self.missing_episodes.is_empty() {
+                detail.push_str(&format!(
+                    "（缺{}）",
+                    episode_range_label(&self.missing_episodes)
+                ));
+            }
+            details.push(detail);
         }
         if self.unverified > 0 {
             details.push(format!(
@@ -995,6 +1136,9 @@ fn inspect_candidates(
             }
             Coverage::Missing => {
                 summary.missing += 1;
+                summary
+                    .missing_episodes
+                    .extend(targets.episodes().iter().copied());
                 log::info(&format!(
                     "候选 {}（分享 {}…）已确认没有目标：{}",
                     candidate.id,
@@ -1062,7 +1206,9 @@ fn validate(
         .collect();
 
     // 先按便宜信号排序再按分享身份合并：同一个分享的重复候选只盘点一次，不重复消耗预算。
-    let target = q.episode;
+    let target = q
+        .episode
+        .map(|episode| (targets.season().unwrap_or(1), episode));
     candidates.sort_by_key(|c| rank(c, target));
     let before = candidates.len();
     candidates = dedup(candidates);
@@ -1118,15 +1264,20 @@ fn validate(
 }
 
 /// 目标来源：`CallContext.episodes` 优先，其次 `query.episode`；电影按文件校验。
+/// 目标季取 `query.season`，未指定时按第 1 季处理。
 fn targets_of(q: &SearchQuery, ctx_episodes: &[u32]) -> Targets {
+    let season = q.season.unwrap_or(1);
     if !ctx_episodes.is_empty() {
         let mut episodes = ctx_episodes.to_vec();
         episodes.sort_unstable();
         episodes.dedup();
-        return Targets::Episodes(episodes);
+        return Targets::Episodes { season, episodes };
     }
     if let Some(episode) = q.episode {
-        return Targets::Episodes(vec![episode]);
+        return Targets::Episodes {
+            season,
+            episodes: vec![episode],
+        };
     }
     if q.kind == MediaKind::Movie {
         return Targets::Movie;
@@ -1134,11 +1285,12 @@ fn targets_of(q: &SearchQuery, ctx_episodes: &[u32]) -> Targets {
     Targets::Unspecified
 }
 
-/// 本地规则过滤：剔除能识别出集号但没有一个落在目标里的候选。
+/// 本地规则过滤：剔除能识别出集号但没有一个落在目标季目标集里的候选。
 ///
-/// 识别不出集号的候选保留（全集包、未知命名），交给内容盘点确认。
+/// 识别不出集号的候选保留（全集包、未知命名），交给内容盘点确认；
+/// 只带别的季的集号的候选则明显不含目标，直接剔除。
 pub fn local_episode_filter(candidates: Vec<Candidate>, targets: &Targets) -> Vec<Candidate> {
-    let Targets::Episodes(episodes) = targets else {
+    let Targets::Episodes { season, episodes } = targets else {
         return candidates;
     };
     candidates
@@ -1148,11 +1300,12 @@ pub fn local_episode_filter(candidates: Vec<Candidate>, targets: &Targets) -> Ve
             if parse_quark_share(&candidate.share_url).is_none() {
                 return false;
             }
-            let identified = candidate_episodes(candidate);
-            identified.is_empty()
-                || identified
-                    .iter()
-                    .any(|episode| episodes.contains(&u32::from(*episode)))
+            let positions = candidate_positions(candidate);
+            positions.is_empty()
+                || positions.iter().any(|(file_season, episode)| {
+                    file_season.is_none_or(|file_season| file_season == *season)
+                        && episodes.contains(&u32::from(*episode))
+                })
         })
         .collect()
 }

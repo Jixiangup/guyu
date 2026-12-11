@@ -152,6 +152,7 @@ pub fn task_request(title: &str) -> TaskRequest {
         share_url: None,
         decision_params: None,
         force: false,
+        season: None,
     }
 }
 

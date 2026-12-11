@@ -1,9 +1,24 @@
 use guyu_api::{
     BatchItemResult, BatchResult, BatchSummary, BatchUpdateFields, BatchUpdateItem, ConfigService,
-    ConfigTestRequest, ConfigTestResponse, ErrorCode, ErrorEnvelope, ExtensionConfigStatus, Page,
-    RunStatus, TaskEvent, TaskRow, Webhook, WebhookCreate,
+    ConfigTestRequest, ConfigTestResponse, ErrorCode, ErrorEnvelope, ExtensionConfigStatus,
+    MediaKind, Page, RunStatus, TaskEvent, TaskRow, Webhook, WebhookCreate,
 };
 use serde_json::{Value, json};
+
+#[test]
+fn media_kind_roundtrips_every_variant() {
+    for (kind, wire) in [
+        (MediaKind::Tv, "tv"),
+        (MediaKind::Movie, "movie"),
+        (MediaKind::Anime, "anime"),
+        (MediaKind::Variety, "variety"),
+    ] {
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(MediaKind::parse(wire), Some(kind), "{wire}");
+        assert_eq!(serde_json::to_value(kind).expect("序列化"), json!(wire));
+    }
+    assert_eq!(MediaKind::parse("zongyi"), None);
+}
 
 #[test]
 fn task_rows_preserve_http_omission_rules_and_update_from_events() -> serde_json::Result<()> {

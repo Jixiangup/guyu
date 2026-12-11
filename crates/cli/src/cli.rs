@@ -42,13 +42,16 @@ enum Command {
         title: String,
         /// 集号或区间，如 203、1-5、1-3,7；缺省 = 补缺集（需要 metadata 扩展）
         episodes: Option<String>,
+        /// 季号，如 7；缺省时按片名里的「第 X 季」推断，再缺省为第 1 季
+        #[arg(long)]
+        season: Option<u32>,
         /// 决策策略（user-choice / auto / ai；缺省用默认 decider）
         #[arg(long)]
         strategy: Option<String>,
         /// 直接指定分享链接（跳过搜索）
         #[arg(long)]
         link: Option<String>,
-        /// 媒体类型（tv / movie / anime；缺省由 server 按 ANIME_TITLES 判定）
+        /// 媒体类型（tv / movie / anime / variety；缺省由 server 按 ANIME_TITLES 判定）
         #[arg(long)]
         kind: Option<String>,
         /// 强制重新下载并替换媒体库里已有的集（默认跳过已存在的集）
@@ -96,6 +99,7 @@ fn main() -> anyhow::Result<()> {
         Command::OnDemand {
             title,
             episodes,
+            season,
             strategy,
             link,
             kind,
@@ -104,6 +108,7 @@ fn main() -> anyhow::Result<()> {
         } => on_demand(
             &title,
             episodes.as_deref(),
+            season,
             strategy.as_deref(),
             link.as_deref(),
             kind.as_deref(),
@@ -346,9 +351,14 @@ struct ErrorObject {
 ///
 /// 地址从 `GUYU_LISTEN_ADDR` 或 `--url` 读取。API Key 从进程环境变量或 `.env` 读取。
 /// 未指定地址或 Key 时会尝试读取本地 SQLite 保存的 Key，最后使用内置默认值。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "点播选项与命令行参数一一对应，拆成结构体只是把参数搬个位置"
+)]
 fn on_demand(
     title: &str,
     episodes: Option<&str>,
+    season: Option<u32>,
     strategy: Option<&str>,
     link: Option<&str>,
     kind: Option<&str>,
@@ -380,6 +390,9 @@ fn on_demand(
         let mut item = serde_json::json!({ "title": title });
         if let Some(episodes) = episodes {
             item["episodes"] = serde_json::json!(episodes);
+        }
+        if let Some(season) = season {
+            item["season"] = serde_json::json!(season);
         }
         if let Some(kind) = kind {
             item["kind"] = serde_json::to_value(kind).context("序列化 kind 失败")?;
@@ -627,7 +640,7 @@ fn client_addr(listen_addr: SocketAddr) -> SocketAddr {
 
 fn parse_kind(kind: &str) -> anyhow::Result<MediaKind> {
     MediaKind::parse(kind)
-        .with_context(|| format!("未知媒体类型:{kind}（可选 tv / movie / anime）"))
+        .with_context(|| format!("未知媒体类型:{kind}（可选 tv / movie / anime / variety）"))
 }
 
 /// 解出 JSON 响应；非 2xx 时把 server 的统一错误结构翻成一句人话。

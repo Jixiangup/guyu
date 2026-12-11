@@ -30,6 +30,7 @@ fn series() -> TaskRequest {
         share_url: None,
         decision_params: None,
         force: true,
+        season: None,
     }
 }
 
@@ -123,7 +124,11 @@ fn retry_resume_does_not_organize_an_already_finished_episode() -> Result<()> {
     config.media_root = directory.path().join("library");
     fs::create_dir_all(&config.staging_dir)?;
     let request = series();
-    let library = season_dir(&config.media_root, &request.title);
+    let library = season_dir(
+        &config.media_root,
+        &request.title,
+        request.effective_season(),
+    );
     fs::create_dir_all(&library)?;
     let existing = library.join("雨季 S01E01.mkv");
     fs::write(&existing, b"old")?;

@@ -1,8 +1,11 @@
 //! metadata-tmdb：用 TMDb 补全任务的展示元数据，并查出剧集已播出到第几集。
 //!
 //! 剧集和动画查 `/3/search/tv`，电影查 `/3/search/movie`；`params` 里给了
-//! `{"tmdb_id": N}` 就直接按 ID 取详情，不再搜索。剧集还会取第一季的集列表用于自动补全；
+//! `{"tmdb_id": N}` 就直接按 ID 取详情，不再搜索。剧集还会取目标季的集列表用于自动补全；
 //! 电影的集数字段为空。
+//!
+//! 目标季按 `query.season` → 标题里的季后缀（`第X季`、`第X部`、`Season X`）→ 第 1 季的
+//! 顺序确定；搜索与选剧都用去掉季后缀的标题，因为 TMDb 的剧名通常不带季号。
 //!
 //! 名称没有明确匹配时返回 `no-match`，而不是退而求其次选第一条：选错剧会把别的剧的
 //! 集号当缺集去补。接口或凭据错误才返回失败。
@@ -46,20 +49,195 @@ pub fn normalize(text: &str) -> String {
         .collect()
 }
 
-/// 从搜索结果里选出最像的一部剧，返回 `(id, 名称)`。
+/// 中文数字（只覆盖 1-99 会用到的字符）。
+fn chinese_digit(character: char) -> Option<u32> {
+    match character {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' | '两' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
+/// 季号既可能是阿拉伯数字，也可能是「第七季」这样的中文数字。
+fn season_number(text: &str) -> Option<u32> {
+    if let Ok(number) = text.parse::<u32>() {
+        return (number > 0).then_some(number);
+    }
+
+    let mut total = 0u32;
+    let mut pending: Option<u32> = None;
+    for character in text.chars() {
+        if character == '十' {
+            let tens = pending.take().unwrap_or(1);
+            total = total.checked_add(tens.checked_mul(10)?)?;
+            continue;
+        }
+        if pending.is_some() {
+            return None;
+        }
+        pending = Some(chinese_digit(character)?);
+    }
+
+    total
+        .checked_add(pending.unwrap_or(0))
+        .filter(|number| *number > 0)
+}
+
+fn is_season_digit(character: char) -> bool {
+    character == '十' || character.is_ascii_digit() || chinese_digit(character).is_some()
+}
+
+/// 标题里的季标记位置：`(标记起点, 标记终点, 季号)`。多处出现时取最后一处。
+fn season_marker(title: &str) -> Option<(usize, usize, u32)> {
+    let mut marker = None;
+
+    for (start, _) in title.match_indices('第') {
+        let digits_start = start + '第'.len_utf8();
+        let rest = &title[digits_start..];
+        let digits_end = rest
+            .char_indices()
+            .take_while(|(_, character)| is_season_digit(*character))
+            .map(|(index, character)| index + character.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if digits_end == 0 {
+            continue;
+        }
+        let Some(unit) = rest[digits_end..].chars().next() else {
+            continue;
+        };
+        if unit != '季' && unit != '部' {
+            continue;
+        }
+        let Some(season) =
+            season_number(&rest[..digits_end]).filter(|season| (1..=99).contains(season))
+        else {
+            continue;
+        };
+        marker = Some((start, digits_start + digits_end + unit.len_utf8(), season));
+    }
+
+    let lowered = title.to_ascii_lowercase();
+    for (start, _) in lowered.match_indices("season") {
+        if title[..start]
+            .chars()
+            .last()
+            .is_some_and(|previous| previous.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let after = start + "season".len();
+        let rest = &title[after..];
+        let trimmed = rest.trim_start();
+        let digits_end = trimmed
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .count();
+        if digits_end == 0 || digits_end > 4 {
+            continue;
+        }
+        let Some(season) =
+            season_number(&trimmed[..digits_end]).filter(|season| (1..=99).contains(season))
+        else {
+            continue;
+        };
+        marker = Some((
+            start,
+            after + (rest.len() - trimmed.len()) + digits_end,
+            season,
+        ));
+    }
+
+    marker
+}
+
+/// 季后缀后面允许出现的收尾符号，例如「凡人修仙传 第七季（已完结）」里的括号内容不算收尾。
+fn is_trailing_decoration(character: char) -> bool {
+    character.is_whitespace()
+        || matches!(
+            character,
+            ')' | '）'
+                | ']'
+                | '】'
+                | '」'
+                | '』'
+                | '》'
+                | '。'
+                | '.'
+                | '!'
+                | '！'
+                | '?'
+                | '？'
+                | ','
+                | '，'
+                | '、'
+                | ';'
+                | '；'
+                | ':'
+                | '：'
+                | '~'
+                | '～'
+        )
+}
+
+fn trim_title_separators(title: &str) -> &str {
+    title.trim_end_matches(|character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '-' | '—' | '_' | '.' | '·' | '、' | ':' | '：' | '(' | '（' | '[' | '【'
+            )
+    })
+}
+
+/// 拆出标题末尾的季标记：返回 `(去掉季标记的标题, 季号)`。
+///
+/// 搜索与选剧必须用去掉「第七季」这类后缀的标题：TMDb 里的剧名通常不带季号，
+/// 带后缀去比对会匹配失败。标题本身只有季标记时无法再缩短，保留原标题。
+pub fn split_season_suffix(title: &str) -> (String, Option<u32>) {
+    let Some((start, end, season)) = season_marker(title) else {
+        return (title.to_string(), None);
+    };
+    if !title[end..].chars().all(is_trailing_decoration) {
+        return (title.to_string(), None);
+    }
+    let base = trim_title_separators(&title[..start]);
+    if base.is_empty() {
+        return (title.to_string(), Some(season));
+    }
+    (base.to_string(), Some(season))
+}
+
+/// 目标季：`query.season` 优先，其次是标题里的季后缀，都没有时按第 1 季处理。
+pub fn resolve_title_season(query_season: Option<u32>, title: &str) -> (String, u32) {
+    let (base, suffix_season) = split_season_suffix(title);
+    (base, query_season.or(suffix_season).unwrap_or(1))
+}
+
+/// 从搜索结果里挑出所有名称相关的剧，按相似度排序。
 ///
 /// 规则：名称（或原名）规范化后与剧名完全相等的优先，其次是包含剧名的；
 /// 同一档里，`anime` 优先动画类（类型 16），`tv` 优先非动画；再同档保持 TMDb 给的热度顺序。
-/// 没有任何名称相关的结果就返回 `None`。
-pub fn pick_show(results: &Value, title: &str, anime: bool) -> Option<(u64, String)> {
+/// 同名剧可能有真人版和动画版，指定季时按这个顺序逐个核对季是否存在。
+pub fn pick_shows(results: &Value, title: &str, anime: bool) -> Vec<(u64, String)> {
     let wanted = normalize(title);
     if wanted.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    let mut best: Option<((u8, u8, usize), u64, String)> = None;
-    for (index, show) in results.as_array()?.iter().enumerate() {
-        let id = show.get("id").and_then(Value::as_u64)?;
+    let mut ranked: Vec<((u8, u8, usize), u64, String)> = Vec::new();
+    for (index, show) in results.as_array().into_iter().flatten().enumerate() {
+        let Some(id) = show.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
         let name = show.get("name").and_then(Value::as_str).unwrap_or_default();
         let original = show
             .get("original_name")
@@ -67,7 +245,7 @@ pub fn pick_show(results: &Value, title: &str, anime: bool) -> Option<(u64, Stri
             .unwrap_or_default();
         let names = [normalize(name), normalize(original)];
 
-        let name_rank = if names.iter().any(|n| *n == wanted) {
+        let name_rank = if names.contains(&wanted) {
             0
         } else if names.iter().any(|n| !n.is_empty() && n.contains(&wanted)) {
             1
@@ -80,12 +258,32 @@ pub fn pick_show(results: &Value, title: &str, anime: bool) -> Option<(u64, Stri
             .is_some_and(|ids| ids.iter().any(|g| g.as_i64() == Some(ANIMATION_GENRE_ID)));
         let genre_rank = u8::from(is_animation != anime);
 
-        let rank = (name_rank, genre_rank, index);
-        if best.as_ref().is_none_or(|(current, _, _)| rank < *current) {
-            best = Some((rank, id, name.to_string()));
-        }
+        ranked.push(((name_rank, genre_rank, index), id, name.to_string()));
     }
-    best.map(|(_, id, name)| (id, name))
+    ranked.sort_by_key(|(rank, _, _)| *rank);
+    ranked.into_iter().map(|(_, id, name)| (id, name)).collect()
+}
+
+/// 从搜索结果里选出最像的一部剧，返回 `(id, 名称)`。
+pub fn pick_show(results: &Value, title: &str, anime: bool) -> Option<(u64, String)> {
+    pick_shows(results, title, anime).into_iter().next()
+}
+
+/// 剧集详情里是否真的有这一季（特别篇是第 0 季，不算）。
+pub fn has_season(details: &Value, season: u32) -> bool {
+    let season = u64::from(season);
+    details
+        .get("seasons")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("season_number").and_then(Value::as_u64) == Some(season)
+                    && item
+                        .get("episode_count")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|count| count > 0)
+            })
+        })
 }
 
 /// 从电影搜索结果里选出最像的一部，返回 `(id, 名称)`。规则与 [`pick_show`] 相同，
@@ -108,7 +306,7 @@ pub fn pick_movie(results: &Value, title: &str) -> Option<(u64, String)> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let names = [normalize(name), normalize(original)];
-        let name_rank = if names.iter().any(|n| *n == wanted) {
+        let name_rank = if names.contains(&wanted) {
             0
         } else if names.iter().any(|n| !n.is_empty() && n.contains(&wanted)) {
             1
@@ -159,14 +357,18 @@ pub fn last_episode_to_air(details: &Value) -> Option<(u32, u32)> {
     Some((season, episode))
 }
 
-/// 第一季里已播出的集号，升序。
+/// 目标季里已播出的集号，升序。
 ///
-/// 最新播出的一集在第一季时，只算不超过它的集；在别的季（说明第一季早已播完）时，
-/// 第一季列出的集都算已播出；没有最新播出信息说明还没开播，返回空。
-pub fn aired_episodes(season: &Value, last: Option<(u32, u32)>) -> Vec<u32> {
+/// 最新播出的一集在本季时，只算不超过它的集；在更晚的季时说明这一季早已播完，
+/// 列出的集都算已播出；在更早的季时说明这一季还没开播，返回空。
+/// 没有最新播出信息也同样说明还没开播。
+pub fn aired_episodes(season: &Value, last: Option<(u32, u32)>, target_season: u32) -> Vec<u32> {
     let Some((last_season, last_episode)) = last else {
         return Vec::new();
     };
+    if target_season > last_season {
+        return Vec::new();
+    }
     let mut episodes: Vec<u32> = season
         .get("episodes")
         .and_then(Value::as_array)
@@ -175,7 +377,7 @@ pub fn aired_episodes(season: &Value, last: Option<(u32, u32)>) -> Vec<u32> {
         .filter_map(|episode| episode.get("episode_number")?.as_u64())
         .filter_map(|number| u32::try_from(number).ok())
         .filter(|number| *number > 0)
-        .filter(|number| last_season != 1 || *number <= last_episode)
+        .filter(|number| last_season != target_season || *number <= last_episode)
         .collect();
     episodes.sort_unstable();
     episodes.dedup();
@@ -274,11 +476,27 @@ fn no_match(kind: MediaKind, title: &str) -> MediaInfo {
 fn kind_label(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Movie => "电影",
+        MediaKind::Variety => "综艺",
         MediaKind::Tv | MediaKind::Anime => "剧集",
     }
 }
 
-fn lookup(title: String, kind: MediaKind, params: String) -> Result<MediaInfo, String> {
+/// 一次查询共用的 TMDb 接口参数。
+///
+/// 剧集和电影分支都要带同一组值；打包成结构后，新增季号这类查询条件时调用点不再堆参数。
+struct Endpoint<'a> {
+    base: &'a str,
+    image_base: &'a str,
+    credential: &'a Credential,
+    language: &'a str,
+}
+
+fn lookup(
+    title: String,
+    season: Option<u32>,
+    kind: MediaKind,
+    params: String,
+) -> Result<MediaInfo, String> {
     let cfg = config();
     let key = env_value(&cfg, "TMDB_API_KEY")
         .ok_or_else(|| "未配置 TMDB_API_KEY（TMDb 的 API Key 或 v4 读取令牌）".to_string())?;
@@ -288,77 +506,112 @@ fn lookup(title: String, kind: MediaKind, params: String) -> Result<MediaInfo, S
     let language = env_value(&cfg, "TMDB_LANGUAGE").unwrap_or_else(|| "zh-CN".to_string());
     let credential = credential(&key);
     let overridden = parse_override(&params);
+    let endpoint = Endpoint {
+        base: &base,
+        image_base: &image_base,
+        credential: &credential,
+        language: &language,
+    };
 
     if kind == MediaKind::Movie {
-        lookup_movie(
-            &base,
-            &image_base,
-            &credential,
-            &language,
-            &title,
-            overridden,
-        )
+        lookup_movie(&endpoint, &title, overridden)
     } else {
-        lookup_show(
-            &base,
-            &image_base,
-            &credential,
-            &language,
-            &title,
-            kind,
-            overridden,
-        )
+        lookup_show(&endpoint, &title, season, kind, overridden)
     }
 }
 
+/// 同名剧最多核对几部；超过就不再为「这一季是否存在」额外拉详情。
+const SEASON_CANDIDATES: usize = 5;
+
 fn lookup_show(
-    base: &str,
-    image_base: &str,
-    credential: &Credential,
-    language: &str,
+    endpoint: &Endpoint<'_>,
     title: &str,
+    query_season: Option<u32>,
     kind: MediaKind,
     overridden: Option<u64>,
 ) -> Result<MediaInfo, String> {
-    let id = match overridden {
-        Some(id) => id,
+    let (search_title, season) = resolve_title_season(query_season, title);
+    let (id, details) = match overridden {
+        Some(id) => {
+            let details = get_json(
+                endpoint.base,
+                endpoint.credential,
+                &format!("/3/tv/{id}"),
+                &[("language", endpoint.language)],
+            )?;
+            (id, details)
+        }
         None => {
             let found = get_json(
-                base,
-                credential,
+                endpoint.base,
+                endpoint.credential,
                 "/3/search/tv",
-                &[("query", title), ("language", language)],
+                &[
+                    ("query", search_title.as_str()),
+                    ("language", endpoint.language),
+                ],
             )?;
             let results = found.get("results").cloned().unwrap_or(Value::Null);
-            match pick_show(&results, title, matches!(kind, MediaKind::Anime)) {
-                Some((id, _)) => id,
-                None => return Ok(no_match(kind, title)),
+            let candidates = pick_shows(&results, &search_title, matches!(kind, MediaKind::Anime));
+            if candidates.is_empty() {
+                return Ok(no_match(kind, title));
+            }
+            // 同名剧既有真人版也有动画版：按名称相似度逐个核对，选中真正有这一季的那部。
+            let mut chosen = None;
+            let mut first: Option<(String, Value)> = None;
+            for (id, name) in candidates.iter().take(SEASON_CANDIDATES) {
+                let details = get_json(
+                    endpoint.base,
+                    endpoint.credential,
+                    &format!("/3/tv/{id}"),
+                    &[("language", endpoint.language)],
+                )?;
+                if has_season(&details, season) {
+                    chosen = Some((*id, details));
+                    break;
+                }
+                if first.is_none() {
+                    first = Some((name.clone(), details));
+                }
+            }
+            match chosen {
+                Some(found) => found,
+                None => {
+                    let name = first
+                        .map(|(name, _)| name)
+                        .unwrap_or_else(|| search_title.clone());
+                    return Err(format!(
+                        "TMDb 上《{name}》没有第 {season} 季；可在 decision_params 里用 tmdb_id 指定剧集，或改为指定集号"
+                    ));
+                }
             }
         }
     };
-    log::info(&format!("metadata-tmdb：{title} → TMDb 剧集 {id}"));
+    log::info(&format!(
+        "metadata-tmdb：{search_title} → TMDb 剧集 {id}（第 {season} 季）"
+    ));
 
-    let details = get_json(
-        base,
-        credential,
-        &format!("/3/tv/{id}"),
-        &[("language", language)],
-    )?;
     let matched_title = text(&details, "name")
         .or_else(|| text(&details, "original_name"))
         .unwrap_or_else(|| title.to_string());
     let last = last_episode_to_air(&details);
-    let season = get_json(
-        base,
-        credential,
-        &format!("/3/tv/{id}/season/1"),
-        &[("language", language)],
-    )?;
-    let aired = aired_episodes(&season, last);
+    // 季列表里出现过但详情缺失（刚建季或接口抽风）时按「还没有已播出的集」处理，
+    // 不要因为一个 404 让整个任务失败。
+    let season_details = match get_json(
+        endpoint.base,
+        endpoint.credential,
+        &format!("/3/tv/{id}/season/{season}"),
+        &[("language", endpoint.language)],
+    ) {
+        Ok(value) => value,
+        Err(error) if error.starts_with("TMDb 上找不到") => Value::Null,
+        Err(error) => return Err(error),
+    };
+    let aired = aired_episodes(&season_details, last, season);
     let latest_aired = aired.last().copied();
     if let Some(latest) = latest_aired {
         log::info(&format!(
-            "metadata-tmdb：TMDb 剧集 {id} 第一季已播出 {} 集，最新第 {latest} 集",
+            "metadata-tmdb：TMDb 剧集 {id} 第 {season} 季已播出 {} 集，最新第 {latest} 集",
             aired.len()
         ));
     }
@@ -369,17 +622,14 @@ fn lookup_show(
         title: matched_title,
         year: release_year(&details, "first_air_date"),
         overview: text(&details, "overview"),
-        poster_url: poster_url(image_base, &details),
+        poster_url: poster_url(endpoint.image_base, &details),
         latest_aired,
         aired,
     })
 }
 
 fn lookup_movie(
-    base: &str,
-    image_base: &str,
-    credential: &Credential,
-    language: &str,
+    endpoint: &Endpoint<'_>,
     title: &str,
     overridden: Option<u64>,
 ) -> Result<MediaInfo, String> {
@@ -387,10 +637,10 @@ fn lookup_movie(
         Some(id) => id,
         None => {
             let found = get_json(
-                base,
-                credential,
+                endpoint.base,
+                endpoint.credential,
                 "/3/search/movie",
-                &[("query", title), ("language", language)],
+                &[("query", title), ("language", endpoint.language)],
             )?;
             let results = found.get("results").cloned().unwrap_or(Value::Null);
             match pick_movie(&results, title) {
@@ -402,10 +652,10 @@ fn lookup_movie(
     log::info(&format!("metadata-tmdb：{title} → TMDb 电影 {id}"));
 
     let details = get_json(
-        base,
-        credential,
+        endpoint.base,
+        endpoint.credential,
         &format!("/3/movie/{id}"),
-        &[("language", language)],
+        &[("language", endpoint.language)],
     )?;
     let matched_title = text(&details, "title")
         .or_else(|| text(&details, "original_title"))
@@ -417,7 +667,7 @@ fn lookup_movie(
         title: matched_title,
         year: release_year(&details, "release_date"),
         overview: text(&details, "overview"),
-        poster_url: poster_url(image_base, &details),
+        poster_url: poster_url(endpoint.image_base, &details),
         latest_aired: None,
         aired: Vec::new(),
     })
@@ -432,7 +682,7 @@ impl guyu::Extension for Component {
         let StepInput::Query(query) = input else {
             return Ok(StepResult::Failed("metadata-tmdb 只接受 query".into()));
         };
-        match lookup(query.title, query.kind, query.params) {
+        match lookup(query.title, query.season, query.kind, query.params) {
             Ok(info) => Ok(StepResult::Done(StepOutput::Media(info))),
             Err(message) => Ok(StepResult::Failed(message)),
         }

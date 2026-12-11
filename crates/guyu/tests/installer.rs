@@ -137,7 +137,8 @@ fn publishes_raw_files_loadable_by_existing_registry() -> Result<()> {
 fn validates_component_abi_without_running_start_code() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let config = config(&temporary)?;
-    let component = COMPONENT.replace(
+    // Windows 签出下的 .wat 是 CRLF，注入点按 LF 匹配，先统一行尾。
+    let component = COMPONENT.replace("\r\n", "\n").replace(
         "  )\n  (core instance (;0;)",
         "    (func $startup unreachable)\n    (start $startup)\n  )\n  (core instance (;0;)",
     );

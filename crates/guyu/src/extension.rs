@@ -1077,7 +1077,7 @@ impl LoadedExtension {
         let query = wit::SearchQuery {
             title: context.task.title.clone(),
             episode: (episodes.len() == 1).then(|| episodes[0]),
-            season: None,
+            season: context.task.season,
             kind: context.task.kind.into(),
             params: context.params.clone(),
         };
@@ -1130,11 +1130,17 @@ impl LoadedExtension {
         }
     }
 
-    pub fn call_lookup(&self, title: &str, kind: MediaKind, params: &str) -> Result<MediaInfo> {
+    pub fn call_lookup(
+        &self,
+        title: &str,
+        kind: MediaKind,
+        season: Option<u32>,
+        params: &str,
+    ) -> Result<MediaInfo> {
         let input = wit::StepInput::Query(wit::SearchQuery {
             title: title.to_string(),
             episode: None,
-            season: None,
+            season,
             kind: kind.into(),
             params: params.to_string(),
         });

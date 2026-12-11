@@ -6,6 +6,7 @@ interface types {
     tv,
     movie,
     anime,
+    variety,
   }
 
   /// 搜索请求（宿主 → search 扩展）
@@ -36,6 +37,8 @@ interface types {
     title: string,
     /// 这次任务的目标集号集合：单集 `[100]`，多集 `[100, 101]`，空列表表示未指定。
     episodes: list<u32>,
+    /// 目标季；缺省表示第 1 季，集号是这一季内的集号。
+    season: option<u32>,
     kind: media-kind,
     /// 指定决策策略扩展名；缺省用默认 decider
     decision-strategy: option<string>,

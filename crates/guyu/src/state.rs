@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types
 use guyu_api::{CandidateAttempt, MetadataStatus, TaskActions, TaskMetadata, TransferInfo};
 use guyu_core::{
     Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, Profile, PublishedFile,
-    RunStatus, ScheduleStatus, TaskRequest, run_status,
+    RunStatus, ScheduleStatus, TaskRequest, run_status, split_season_suffix,
 };
 
 /// 任务记录（含对外展示用的时间戳）。
@@ -1643,6 +1643,15 @@ impl State {
             _ => return Err(TaskError::NotFailed),
         }
 
+        // 这次改动之前建的任务可能只在片名里写季；重试时补一次拆分，
+        // 否则媒体库会把第七季的集放进 Season 01。
+        if record.req.season.is_none()
+            && let (title, Some(season)) = split_season_suffix(&record.req.title)
+        {
+            record.req.title = title;
+            record.req.season = Some(season);
+        }
+
         if record.items.is_empty() {
             record.items = pending_items(&record.req.episodes);
         } else {
@@ -1656,14 +1665,22 @@ impl State {
             }
         }
         let items_json = serde_json::to_string(&record.items).context("分集状态序列化失败")?;
+        let req_json = serde_json::to_string(&record.req).context("任务请求序列化失败")?;
         let now = now_ms();
         transaction.execute(
             "UPDATE tasks SET stage = ?2, schedule = ?2, progress = 0, message = NULL,
              candidates_json = '[]', chosen = NULL, chosen_source = NULL, error = NULL,
              step = NULL, step_index = NULL, step_label = NULL,
              completed_step = NULL, files_json = '[]', local_json = '[]', published_json = '[]',
-             items_json = ?3, attempt_round = attempt_round + 1, updated_at = ?4 WHERE id = ?1",
-            params![id_num, ScheduleStatus::Queued.as_str(), items_json, now],
+             items_json = ?3, req_json = ?4, attempt_round = attempt_round + 1,
+             updated_at = ?5 WHERE id = ?1",
+            params![
+                id_num,
+                ScheduleStatus::Queued.as_str(),
+                items_json,
+                req_json,
+                now
+            ],
         )?;
         let queued = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
         transaction.commit()?;

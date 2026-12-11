@@ -19,6 +19,7 @@ macro_rules! define_conversions {
                     guyu_core::MediaKind::Tv => Self::Tv,
                     guyu_core::MediaKind::Movie => Self::Movie,
                     guyu_core::MediaKind::Anime => Self::Anime,
+                    guyu_core::MediaKind::Variety => Self::Variety,
                 }
             }
         }
@@ -28,6 +29,7 @@ macro_rules! define_conversions {
                     $m::guyu::abi::types::MediaKind::Tv => Self::Tv,
                     $m::guyu::abi::types::MediaKind::Movie => Self::Movie,
                     $m::guyu::abi::types::MediaKind::Anime => Self::Anime,
+                    $m::guyu::abi::types::MediaKind::Variety => Self::Variety,
                 }
             }
         }
@@ -87,6 +89,7 @@ macro_rules! define_conversions {
                 Self {
                     title: v.title,
                     episodes: v.episodes,
+                    season: v.season,
                     kind: v.kind.into(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
@@ -100,6 +103,7 @@ macro_rules! define_conversions {
                 Self {
                     title: v.title,
                     episodes: v.episodes,
+                    season: v.season,
                     kind: v.kind.into(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,

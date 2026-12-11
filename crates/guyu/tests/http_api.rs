@@ -160,6 +160,74 @@ async fn create_task_returns_201_with_location() {
 }
 
 #[tokio::test]
+async fn create_task_splits_season_suffix_and_honors_explicit_season() {
+    let h = harness();
+
+    let created = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "武动乾坤第七季", "kind": "anime", "episodes": [3]})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let body = created.json();
+    assert_eq!(body["title"], "武动乾坤", "季后缀从标题里拆掉");
+    assert_eq!(body["season"], 7);
+    let id = body["id"].as_str().expect("id 是字符串");
+
+    // 显式 season 优先于标题后缀，标题仍然只剩剧名。
+    let explicit = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({
+            "title": "武动乾坤 第七季",
+            "kind": "anime",
+            "episodes": [3],
+            "season": 6
+        })),
+    )
+    .await;
+    assert_eq!(explicit.status, StatusCode::CREATED, "{:?}", explicit.body);
+    assert_eq!(explicit.json()["title"], "武动乾坤");
+    assert_eq!(explicit.json()["season"], 6);
+
+    // 草稿可以把季改掉，也可以传 null 清回默认。
+    let patched = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"season": 8})),
+        ),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK);
+    assert_eq!(patched.json()["season"], 8);
+
+    let cleared = send(
+        &h.app,
+        request(
+            Method::PATCH,
+            &format!("/api/v1/tasks/{id}"),
+            Some(TOKEN),
+            Some(&json!({"season": null})),
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert!(cleared.json().get("season").is_none(), "清空后省略字段");
+
+    let out_of_range = post(
+        &h.app,
+        "/api/v1/tasks",
+        Some(&json!({"title": "越界季", "kind": "tv", "season": 100})),
+    )
+    .await;
+    assert_eq!(out_of_range.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn create_uses_episodes_as_the_only_target_set_field() {
     let h = harness();
 

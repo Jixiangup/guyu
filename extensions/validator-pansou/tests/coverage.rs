@@ -105,7 +105,10 @@ fn inspects_all_target_episodes_in_one_pass() {
         &mut source,
         "share1",
         "",
-        &Targets::Episodes(targets.clone()),
+        &Targets::Episodes {
+            season: 1,
+            episodes: targets.clone(),
+        },
         &mut budget,
     );
 
@@ -134,7 +137,10 @@ fn partial_coverage_keeps_confirmed_episodes_and_reports_missing() {
         &mut source,
         "share1",
         "",
-        &Targets::Episodes((163..=170).collect()),
+        &Targets::Episodes {
+            season: 1,
+            episodes: (163..=170).collect(),
+        },
         &mut budget,
     );
 
@@ -181,7 +187,10 @@ fn finds_targets_in_later_pages_and_subdirectories() {
         &mut source,
         "share1",
         "",
-        &Targets::Episodes((163..=170).collect()),
+        &Targets::Episodes {
+            season: 1,
+            episodes: (163..=170).collect(),
+        },
         &mut budget,
     );
 
@@ -210,7 +219,10 @@ fn pagination_exhaustion_marks_scope_incomplete() {
         &mut source,
         "share1",
         "",
-        &Targets::Episodes(vec![163]),
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163],
+        },
         &mut budget,
     );
 
@@ -234,7 +246,10 @@ fn budget_exhaustion_keeps_confirmed_episodes_as_unverified() {
         &mut source,
         "share1",
         "",
-        &Targets::Episodes((163..=170).collect()),
+        &Targets::Episodes {
+            season: 1,
+            episodes: (163..=170).collect(),
+        },
         &mut budget,
     );
 
@@ -277,7 +292,10 @@ fn passcode_error_is_reported_separately_from_gone() {
         &mut source,
         "share1",
         "abcd",
-        &Targets::Episodes(vec![163]),
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163],
+        },
         &mut budget,
     );
 
@@ -298,7 +316,10 @@ fn rate_limit_and_unknown_codes_stay_unverified() {
         &mut throttled,
         "share1",
         "",
-        &Targets::Episodes(vec![163]),
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163],
+        },
         &mut budget,
     );
     assert_eq!(inspection.coverage, Coverage::Unverified);
@@ -310,11 +331,58 @@ fn rate_limit_and_unknown_codes_stay_unverified() {
         &mut unknown,
         "share1",
         "",
-        &Targets::Episodes(vec![163]),
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163],
+        },
         &mut budget,
     );
     assert_eq!(inspection.coverage, Coverage::Unverified);
     assert!(!inspection.detail.contains("失效"));
+}
+
+#[test]
+fn season_marks_must_match_the_target_season() {
+    let mut source = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![
+                file("仙逆.S07E03.2160p.mkv"),
+                file("仙逆.S07E04.2160p.mkv"),
+                file("仙逆 第7季 第5集.mkv"),
+            ]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 7,
+            episodes: vec![3, 5],
+        },
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(episodes_of(&inspection), vec![3, 5]);
+
+    // 同一批文件按第一季校验：带第七季标记的文件全部不算命中。
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![3],
+        },
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Missing);
+    assert!(inspection.detail.contains("缺第 3 集"));
 }
 
 #[test]

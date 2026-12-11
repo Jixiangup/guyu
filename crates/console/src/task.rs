@@ -312,6 +312,7 @@ impl Tasks {
                 MediaKind::Tv => "剧集",
                 MediaKind::Movie => "电影",
                 MediaKind::Anime => "动画",
+                MediaKind::Variety => "综艺",
             };
             let episode = match row.episodes.as_slice() {
                 [episode] => format!("{kind} · 第 {episode} 集"),

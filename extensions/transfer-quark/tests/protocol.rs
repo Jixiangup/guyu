@@ -395,6 +395,7 @@ fn transfer_rotates_expired_token_and_saves_only_selected_file() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123?pwd=abcd".to_string(),
             title: "凡人修仙传".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![3],
             kind: "anime".to_string(),
@@ -505,6 +506,7 @@ fn temporary_network_error_keeps_credentials() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
@@ -547,6 +549,7 @@ fn missing_episode_does_not_create_directories_or_save() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![9],
             kind: "tv".to_string(),
@@ -557,6 +560,75 @@ fn missing_episode_does_not_create_directories_or_save() {
     assert!(error.to_string().contains("第 [9] 集"));
     assert_eq!(transport.path_calls("/open/v1/dir"), 0);
     assert_eq!(transport.path_calls("/open/v1/share/saveas"), 0);
+}
+
+#[test]
+fn season_seven_share_only_saves_episode_from_season_seven() {
+    let transport = MockTransport::new(|request| match url_path(&request.url).as_str() {
+        "/1/clouddrive/share/sharepage/v2/detail" => respond(share_detail(
+            json!([
+                {
+                    "fid": "fid-1-3",
+                    "file_name": "剧.S01E03.mkv",
+                    "size": 100,
+                    "dir": false,
+                    "share_fid_token": "token-1"
+                },
+                {
+                    "fid": "fid-7-3",
+                    "file_name": "剧.S07E03.mkv",
+                    "size": 100,
+                    "dir": false,
+                    "share_fid_token": "token-7"
+                }
+            ]),
+            "stoken-1",
+        )),
+        "/open/v1/file/list" => respond(json!({
+            "status": 0,
+            "data": { "file_list": [], "last_page": true }
+        })),
+        "/open/v1/dir" => respond(json!({
+            "status": 0,
+            "data": { "fid": "created-dir" }
+        })),
+        "/open/v1/share/saveas" => {
+            let body = body_json(request);
+            assert_eq!(body["fid_list"], json!(["fid-7-3"]));
+            assert_eq!(body["fid_token_list"], json!(["token-7"]));
+            respond(json!({
+                "status": 0,
+                "data": { "task_id": "task-1" }
+            }))
+        }
+        "/open/v1/task/query" => respond(json!({
+            "status": 0,
+            "data": { "status": 2 }
+        })),
+        other => panic!("未预期的请求 {other}"),
+    });
+    let store = MemoryKv::default();
+    seed_credentials(&store, "access-1", "refresh-1");
+    let lock = MemoryLock::default();
+    let clock = FixedClock;
+
+    let paths = transfer_with(
+        &transport,
+        &clock,
+        &store,
+        &lock,
+        TransferRequest {
+            share_url: "https://pan.quark.cn/s/share123".to_string(),
+            title: "剧".to_string(),
+            season: 7,
+            files: Vec::new(),
+            episodes: vec![3],
+            kind: "tv".to_string(),
+            dest: String::new(),
+        },
+    )
+    .expect("只转存第七季的第三集");
+    assert_eq!(paths, vec!["/guyu-staging/电视剧/剧/剧.S07E03.mkv"]);
 }
 
 #[test]
@@ -622,6 +694,7 @@ fn explicit_file_is_saved_from_subdirectory() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![3],
             kind: "tv".to_string(),
@@ -691,6 +764,7 @@ fn configured_stage_fid_uses_real_directory_path() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
@@ -719,10 +793,10 @@ fn select_honours_explicit_files_without_episode() {
             token: "tb".to_string(),
         },
     ];
-    let picked = guyu_transfer_quark::select(&share, None, &["b.mkv".to_string()]);
+    let picked = guyu_transfer_quark::select(&share, 1, None, &["b.mkv".to_string()]);
     assert_eq!(picked.len(), 1);
     assert_eq!(picked[0].fid, "b");
-    let missing = guyu_transfer_quark::select(&share, None, &["c.mkv".to_string()]);
+    let missing = guyu_transfer_quark::select(&share, 1, None, &["c.mkv".to_string()]);
     assert!(missing.is_empty());
 }
 
@@ -752,6 +826,7 @@ fn http_error_status_is_exposed_without_body_leak() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
@@ -897,6 +972,7 @@ fn authorized_credentials_are_reused_after_restart() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
@@ -1005,6 +1081,7 @@ fn concurrent_transfers_rotate_only_once() {
                 TransferRequest {
                     share_url: "https://pan.quark.cn/s/share123".to_string(),
                     title: "剧".to_string(),
+                    season: 1,
                     files: Vec::new(),
                     episodes: vec![1],
                     kind: "tv".to_string(),
@@ -1082,6 +1159,7 @@ fn unknown_saveas_result_is_verified_before_retrying() {
         TransferRequest {
             share_url: "https://pan.quark.cn/s/share123".to_string(),
             title: "剧".to_string(),
+            season: 1,
             files: Vec::new(),
             episodes: vec![3],
             kind: "tv".to_string(),

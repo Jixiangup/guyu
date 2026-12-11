@@ -1,4 +1,4 @@
-//! validator-pansou 的纯逻辑测试：集号识别、噪声过滤、全集判定、排序键、去重。
+//! validator-pansou 的纯逻辑测试：季/集识别、噪声过滤、全集判定、排序键、去重、本地过滤。
 
 use std::cmp::Reverse;
 
@@ -6,8 +6,8 @@ use guyu_extension_api as guyu;
 
 use guyu::abi::types::Candidate;
 use guyu_validator_pansou::{
-    Targets, candidate_episodes, contains_full_keyword, dedup, episode_number, is_full, is_noise,
-    local_episode_filter, parse_quark_share, rank, share_identity,
+    Targets, candidate_episodes, contains_full_keyword, dedup, format_episode_ranges, is_full,
+    is_noise, local_episode_filter, parse_episode, parse_quark_share, rank, share_identity,
 };
 
 fn candidate(
@@ -30,27 +30,48 @@ fn candidate(
 }
 
 #[test]
-fn episode_number_reads_common_forms() {
-    assert_eq!(episode_number("凡人修仙传.S01E203.mkv"), Some(203));
-    assert_eq!(episode_number("凡人修仙传 EP203.mp4"), Some(203));
-    assert_eq!(episode_number("凡人修仙传 第203集.mkv"), Some(203));
-    assert_eq!(episode_number("203.mkv"), Some(203));
+fn parse_episode_reads_season_and_episode_from_common_forms() {
+    assert_eq!(parse_episode("凡人修仙传.S07E03.mkv"), Some((Some(7), 3)));
+    assert_eq!(parse_episode("凡人修仙传.S7E3.mkv"), Some((Some(7), 3)));
+    assert_eq!(parse_episode("凡人修仙传.S07.E03.mkv"), Some((Some(7), 3)));
+    assert_eq!(
+        parse_episode("凡人修仙传 第7季 第3集.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(
+        parse_episode("凡人修仙传 第七季 03.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(
+        parse_episode("凡人修仙传 S07 第3集.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(
+        parse_episode("凡人修仙传 第3集 S07.mkv"),
+        Some((Some(7), 3))
+    );
+    assert_eq!(parse_episode("凡人修仙传 第3集.mkv"), Some((None, 3)));
+    assert_eq!(parse_episode("凡人修仙传 EP3.mp4"), Some((None, 3)));
+    assert_eq!(parse_episode("03.mkv"), Some((None, 3)));
 }
 
 #[test]
-fn episode_number_rejects_noise() {
-    assert_eq!(episode_number("sample.mkv"), None);
-    assert_eq!(episode_number("预告 203.mkv"), None);
-    assert_eq!(episode_number("凡人修仙传 特别篇.mkv"), None);
+fn parse_episode_rejects_noise_and_multi_episode_files() {
+    assert_eq!(parse_episode("sample.mkv"), None);
+    assert_eq!(parse_episode("预告 203.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传 特别篇.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传 番外 03.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传.S01E01-E02.mkv"), None);
+    assert_eq!(parse_episode("凡人修仙传 第1-2集.mkv"), None);
 }
 
 #[test]
-fn episode_number_rejects_bare_resolution_like_numbers() {
+fn parse_episode_rejects_bare_resolution_like_numbers() {
     // 裸数字更像分辨率：1080/2160 直接放弃识别，避免把 "1080p" 当成第 1080 集
-    assert_eq!(episode_number("1080.mp4"), None);
-    assert_eq!(episode_number("2160.mp4"), None);
+    assert_eq!(parse_episode("1080.mp4"), None);
+    assert_eq!(parse_episode("2160.mp4"), None);
     // 带 EP 前缀时按集号处理（长剧集确实会有 EP1080）
-    assert_eq!(episode_number("EP1080.mp4"), Some(1080));
+    assert_eq!(parse_episode("EP1080.mp4"), Some((None, 1080)));
 }
 
 #[test]
@@ -58,7 +79,7 @@ fn is_noise_flags_samples_and_trailers() {
     assert!(is_noise("sample.mkv"));
     assert!(is_noise("Trailer.mp4"));
     assert!(is_noise("凡人修仙传 预告.mkv"));
-    assert!(!is_noise("凡人修仙传.S01E203.mkv"));
+    assert!(!is_noise("凡人修仙传.S07E203.mkv"));
 }
 
 #[test]
@@ -66,6 +87,14 @@ fn contains_full_keyword_matches_chinese_and_english() {
     assert!(contains_full_keyword("全集合集"));
     assert!(contains_full_keyword("FULL SEASON"));
     assert!(!contains_full_keyword("第 12 集"));
+}
+
+#[test]
+fn format_episode_ranges_collapses_consecutive_numbers() {
+    assert_eq!(format_episode_ranges(&[1, 2, 3, 7, 9, 10]), "1-3、7、9-10");
+    assert_eq!(format_episode_ranges(&[5]), "5");
+    assert_eq!(format_episode_ranges(&[3, 1, 2, 2]), "1-3");
+    assert_eq!(format_episode_ranges(&[]), "");
 }
 
 #[test]
@@ -102,7 +131,7 @@ fn is_full_prefers_meta_flag_then_title() {
 }
 
 #[test]
-fn candidate_episodes_collects_and_sorts_files() {
+fn candidate_episodes_filters_by_target_season() {
     let c = candidate(
         "c1",
         "凡人修仙传",
@@ -115,7 +144,25 @@ fn candidate_episodes_collects_and_sorts_files() {
         ],
         "{}",
     );
-    assert_eq!(candidate_episodes(&c), vec![201, 203]);
+    assert_eq!(candidate_episodes(&c, 1), vec![201, 203]);
+    assert!(
+        candidate_episodes(&c, 2).is_empty(),
+        "第一季的文件不能算进第二季"
+    );
+}
+
+#[test]
+fn candidate_episodes_treats_unmarked_files_as_any_season() {
+    let c = candidate(
+        "c1",
+        "凡人修仙传",
+        "https://pan.quark.cn/s/a",
+        None,
+        &["凡人修仙传 第203集.mkv"],
+        "{}",
+    );
+    assert_eq!(candidate_episodes(&c, 1), vec![203]);
+    assert_eq!(candidate_episodes(&c, 7), vec![203]);
 }
 
 #[test]
@@ -128,7 +175,7 @@ fn candidate_episodes_falls_back_to_title() {
         &[],
         "{}",
     );
-    assert_eq!(candidate_episodes(&c), vec![12]);
+    assert_eq!(candidate_episodes(&c, 1), vec![12]);
 }
 
 #[test]
@@ -150,9 +197,33 @@ fn rank_puts_episode_match_first() {
         "{}",
     );
 
-    let key_matched = rank(&matched, Some(203));
-    let key_unmatched = rank(&unmatched, Some(203));
+    let key_matched = rank(&matched, Some((1, 203)));
+    let key_unmatched = rank(&unmatched, Some((1, 203)));
     assert!(key_matched < key_unmatched, "命中目标集的候选应排在前面");
+}
+
+#[test]
+fn rank_ignores_a_same_episode_from_another_season() {
+    let wrong_season = candidate(
+        "a",
+        "S07E203",
+        "u1",
+        Some(100),
+        &["凡人修仙传.S07E203.mkv"],
+        "{}",
+    );
+    let matched = candidate(
+        "b",
+        "S01E203",
+        "u2",
+        Some(100),
+        &["凡人修仙传.S01E203.mkv"],
+        "{}",
+    );
+
+    let key_wrong = rank(&wrong_season, Some((1, 203)));
+    let key_matched = rank(&matched, Some((1, 203)));
+    assert!(key_matched < key_wrong, "季不符的同集号不算命中");
 }
 
 #[test]
@@ -174,8 +245,8 @@ fn rank_prefers_larger_size_when_otherwise_equal() {
         "{}",
     );
 
-    let key_small = rank(&small, Some(203));
-    let key_large = rank(&large, Some(203));
+    let key_small = rank(&small, Some((1, 203)));
+    let key_large = rank(&large, Some((1, 203)));
     assert!(key_large < key_small, "集数相同、大小更大者优先");
 }
 
@@ -189,7 +260,7 @@ fn rank_uses_reverse_for_size_ordering() {
         &["凡人修仙传.S01E203.mkv"],
         "{}",
     );
-    let key = rank(&c, Some(203));
+    let key = rank(&c, Some((1, 203)));
     assert_eq!(key.3, Reverse(100));
 }
 
@@ -241,8 +312,6 @@ fn parse_quark_share_rejects_other_links() {
 
 #[test]
 fn local_filter_drops_non_quark_and_wrong_episode_candidates() {
-    use guyu_validator_pansou::local_episode_filter;
-
     let quark_201 = candidate(
         "c1",
         "凡人修仙传",
@@ -292,12 +361,49 @@ fn local_filter_drops_non_quark_and_wrong_episode_candidates() {
             full_pack.clone(),
             title_episode.clone(),
         ],
-        &Targets::Episodes(vec![201]),
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![201],
+        },
     );
     let ids: Vec<String> = kept.iter().map(|c| c.id.clone()).collect();
     assert_eq!(
         ids,
         vec!["c1", "c4", "c5"],
         "保留含 201 集与无法判断的全集包；剔除 200 集与非夸克候选"
+    );
+}
+
+#[test]
+fn local_filter_drops_candidates_from_another_season() {
+    let season_seven = candidate(
+        "c1",
+        "凡人修仙传 第七季",
+        "https://pan.quark.cn/s/aaa",
+        None,
+        &["凡人修仙传.S07E201.mkv"],
+        "{}",
+    );
+    let unknown = candidate(
+        "c2",
+        "凡人修仙传 全集合集",
+        "https://pan.quark.cn/s/bbb",
+        None,
+        &[],
+        "{}",
+    );
+
+    let kept = local_episode_filter(
+        vec![season_seven.clone(), unknown.clone()],
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![201],
+        },
+    );
+    let ids: Vec<String> = kept.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(
+        ids,
+        vec!["c2"],
+        "只带第七季集号的候选明显不含第一季目标，应被剔除；无法判断的全集包保留"
     );
 }

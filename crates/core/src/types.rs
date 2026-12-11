@@ -31,6 +31,9 @@ pub struct TaskRequest {
     /// 这次任务要处理的集号。多于一集时搜索和转存只跑一遍。空列表表示没指定集，剧集任务走补全。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,
+    /// 目标季。缺省表示第 1 季，媒体库路径与文件匹配都按 `season.unwrap_or(1)` 算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u32>,
     pub kind: MediaKind,
     /// 指定决策策略扩展名；缺省用默认 decider
     pub decision_strategy: Option<String>,
@@ -41,6 +44,13 @@ pub struct TaskRequest {
     /// 强制重新下载并替换媒体库里已有的集；默认 false（已存在的集直接跳过）
     #[serde(default)]
     pub force: bool,
+}
+
+impl TaskRequest {
+    /// 生效的季号：没指定时按第 1 季处理，与旧数据保持一致。
+    pub fn effective_season(&self) -> u32 {
+        self.season.unwrap_or(1)
+    }
 }
 
 /// 决策结果

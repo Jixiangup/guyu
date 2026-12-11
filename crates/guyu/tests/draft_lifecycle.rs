@@ -92,6 +92,7 @@ async fn drafts_survive_restart_and_stay_unexecuted() {
                     share_url: None,
                     decision_params: None,
                     force: false,
+                    season: None,
                 },
                 None,
             )
@@ -136,6 +137,7 @@ fn legacy_episode_only_records_fail_loudly_instead_of_becoming_completion_tasks(
                 share_url: None,
                 decision_params: None,
                 force: false,
+                season: None,
             },
             None,
         )
@@ -417,6 +419,7 @@ fn cancel_source_round_trips_through_state() {
         share_url: None,
         decision_params: None,
         force: false,
+        season: None,
     };
     let id = state.create_task(&request, None).expect("草稿");
     state.start_task(&id).expect("排队");
@@ -537,6 +540,7 @@ fn metadata_input_version_depends_on_title_kind_and_explicit_id() {
         share_url: None,
         decision_params: None,
         force: false,
+        season: None,
     };
     let version = input_version(&base);
 
@@ -572,6 +576,7 @@ fn first_claim_fact_survives_a_restart() {
             share_url: None,
             decision_params: None,
             force: false,
+            season: None,
         };
         let id = state.create_task(&request, None).expect("草稿");
         state.start_task(&id).expect("排队");
@@ -605,6 +610,7 @@ fn interrupted_metadata_queries_are_recovered_on_restart() {
             share_url: None,
             decision_params: None,
             force: false,
+            season: None,
         };
         let id = state.create_task(&request, None).expect("草稿");
         assert!(state.begin_metadata(&id, "v1").expect("开始查询"));
@@ -627,6 +633,29 @@ fn interrupted_metadata_queries_are_recovered_on_restart() {
 }
 
 #[test]
+fn retry_splits_season_suffix_from_legacy_titles() {
+    let state = State::open_in_memory().expect("状态库");
+    let request = guyu_core::TaskRequest {
+        title: "武动乾坤第七季".into(),
+        episodes: vec![1, 2],
+        kind: guyu_core::MediaKind::Anime,
+        decision_strategy: None,
+        share_url: None,
+        decision_params: None,
+        force: false,
+        season: None,
+    };
+    let id = state.create_task(&request, None).expect("草稿");
+    state.start_task(&id).expect("入队");
+    state.claim_task(&id).expect("领取");
+    state.mark_failed(&id, "旧版本失败").expect("标记失败");
+
+    let retried = state.retry_task(&id).expect("重试");
+    assert_eq!(retried.req.title, "武动乾坤", "重试时把季后缀从片名里拆掉");
+    assert_eq!(retried.req.season, Some(7));
+}
+
+#[test]
 fn attempts_persist_across_retry_and_round_increments() {
     use guyu_api::CandidateAttempt;
 
@@ -639,6 +668,7 @@ fn attempts_persist_across_retry_and_round_increments() {
         share_url: None,
         decision_params: None,
         force: false,
+        season: None,
     };
     let id = state.create_task(&request, None).expect("草稿");
     state.start_task(&id).expect("入队");
@@ -694,6 +724,7 @@ fn user_choice_source_is_recorded_and_cleared_when_reverting_to_candidates() {
         share_url: None,
         decision_params: None,
         force: false,
+        season: None,
     };
     let id = state.create_task(&request, None).expect("草稿");
     state.start_task(&id).expect("入队");

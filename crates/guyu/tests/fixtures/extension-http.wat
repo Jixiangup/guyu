@@ -3,7 +3,7 @@
 (component
   (type (;0;)
     (instance
-      (type (;0;) (enum "tv" "movie" "anime"))
+      (type (;0;) (enum "tv" "movie" "anime" "variety"))
       (export (;1;) "media-kind" (type (eq 0)))
       (type (;2;) (option u32))
       (type (;3;) (record (field "title" string) (field "episode" 2) (field "season" 2) (field "kind" 1) (field "params" string)))

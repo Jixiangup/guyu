@@ -31,7 +31,8 @@ use gpui_kit::{
     px,
 };
 use guyu_api::{
-    CatalogVersion, CreateTaskRequest, MediaKind, RunStatus, TaskEvent, TaskRow, UpdateTaskRequest,
+    CatalogVersion, CreateTaskRequest, MediaKind, MetadataStatus, RunStatus, TaskEvent,
+    TaskMetadata, TaskRow, TransferDirection, TransferInfo, TransferPhase, UpdateTaskRequest,
 };
 use guyu_client::{Client, ExtensionCatalogSnapshot};
 use std::{
@@ -57,7 +58,8 @@ use crate::{
             AnchorOutcome, BoundedLog, EventLevel, HostLogEntry, LevelFilter, TabId, TabSet,
             TaskFilter, TaskLogEntry, can_cancel, can_delete, can_retry, context_targets,
             format_host_clock, format_host_short, format_transfer, parse_episodes_input,
-            resolve_anchor,
+            parse_season_input, resolve_anchor, should_log_event, transfer_percent,
+            transfer_rate_text, transfer_size_text,
         },
     },
 };
@@ -247,6 +249,13 @@ struct DockCache {
     sizes: std::rc::Rc<Vec<gpui_kit::Size<gpui_kit::Pixels>>>,
 }
 
+/// 底部面板的实时传输状态：哪条任务、最近一次传输采样。
+#[derive(Clone)]
+struct LiveTransfer {
+    task_id: String,
+    info: TransferInfo,
+}
+
 struct Session {
     generation: u64,
     profile: HostProfile,
@@ -254,6 +263,8 @@ struct Session {
     tasks: Vec<TaskRow>,
     /// 宿主返回的下一页游标；`None` 表示已经到末尾。
     next_cursor: Option<String>,
+    /// 最近一条带传输信息的任务事件：底部面板用它画实时进度条，不再逐秒写日志。
+    transfer: Option<LiveTransfer>,
     /// 是否正在加载下一页。
     loading_more: bool,
     /// 最近一次分页失败的原因；失败时保留 next_cursor，供「重试」请求同一页。
@@ -331,6 +342,14 @@ impl Session {
 
     fn upsert_task(&mut self, row: TaskRow) {
         self.last_status.insert(row.id.clone(), row.status);
+        if row.status.is_terminal()
+            && self
+                .transfer
+                .as_ref()
+                .is_some_and(|live| live.task_id == row.id)
+        {
+            self.transfer = None;
+        }
         if let Some(existing) = self.tasks.iter_mut().find(|existing| existing.id == row.id) {
             if row.updated_at >= existing.updated_at {
                 *existing = row;
@@ -348,8 +367,27 @@ impl Session {
         self.dock_cache = None;
     }
 
-    fn push_task_event(&mut self, event: &TaskEvent) {
-        let (level, text) = task_event_text(event);
+    fn push_task_event(&mut self, event: &TaskEvent, previous_metadata: Option<&TaskMetadata>) {
+        // 传输采样每秒一条，写进日志只会刷屏；底部面板用进度条展示，日志只留阶段变化。
+        if let Some(info) = event.transfer.clone() {
+            self.transfer = Some(LiveTransfer {
+                task_id: event.task_id.clone(),
+                info,
+            });
+        } else if event.status.is_terminal()
+            && self
+                .transfer
+                .as_ref()
+                .is_some_and(|live| live.task_id == event.task_id)
+        {
+            self.transfer = None;
+        }
+        if !should_log_event(event) {
+            return;
+        }
+        let Some((level, text)) = task_event_text(event, previous_metadata) else {
+            return;
+        };
         let task_id = event.task_id.clone();
         let at = event.at;
         let transfer = event.transfer.clone();
@@ -379,35 +417,69 @@ impl Session {
     }
 }
 
-fn task_event_text(event: &TaskEvent) -> (EventLevel, String) {
+/// 把一条任务事件渲染成日志；没有值得记录的变化时返回 `None`。
+///
+/// 草稿的元数据查询会连续推送多条事件，逐条写成「草稿 · 0%」只会刷屏；
+/// 这里只保留元数据状态真正变化的那些，以及任务本身的进度与阶段变化。
+fn task_event_text(
+    event: &TaskEvent,
+    previous_metadata: Option<&TaskMetadata>,
+) -> Option<(EventLevel, String)> {
     // 传输事件按结构化字段渲染：集号、字节与速率都来自同一个事件，不解析文案。
     if let Some(transfer) = &event.transfer {
-        return (EventLevel::Info, format_transfer(transfer));
+        return Some((EventLevel::Info, format_transfer(transfer)));
     }
     if let Some(error) = &event.error {
-        return (EventLevel::Error, error.clone());
+        return Some((EventLevel::Error, error.clone()));
     }
     if let Some(message) = &event.message {
         let level = match event.status {
             RunStatus::Failed | RunStatus::Partial => EventLevel::Warn,
             _ => EventLevel::Info,
         };
-        return (level, message.clone());
+        return Some((level, message.clone()));
     }
     if !event.candidates.is_empty() {
-        return (
+        return Some((
             EventLevel::Warn,
             format!("等待选择资源：{} 个候选", event.candidates.len()),
-        );
+        ));
     }
     let label = status_label(event.status);
-    match &event.step_label {
-        Some(step) if !step.is_empty() => (
+    if let Some(metadata) = &event.metadata
+        && previous_metadata != Some(metadata)
+    {
+        let (level, text) = match metadata.status {
+            MetadataStatus::Idle => return None,
+            MetadataStatus::Loading => (EventLevel::Info, "正在查询元数据".to_owned()),
+            MetadataStatus::Matched => (
+                EventLevel::Info,
+                format!("元数据已匹配《{}》", metadata.matched_title),
+            ),
+            MetadataStatus::NoMatch => (EventLevel::Warn, "元数据没有匹配".to_owned()),
+            MetadataStatus::NoExtension => (EventLevel::Warn, "没有可用的元数据扩展".to_owned()),
+            MetadataStatus::Failed => (
+                EventLevel::Warn,
+                format!(
+                    "元数据查询失败：{}",
+                    metadata.error.as_deref().unwrap_or("未知原因")
+                ),
+            ),
+        };
+        return Some((level, format!("{label} · {text}")));
+    }
+    if let Some(step) = &event.step_label
+        && !step.is_empty()
+    {
+        return Some((
             EventLevel::Info,
             format!("{label} · {}% · {step}", event.progress),
-        ),
-        _ => (EventLevel::Info, format!("{label} · {}%", event.progress)),
+        ));
     }
+    if event.status == RunStatus::Draft {
+        return None;
+    }
+    Some((EventLevel::Info, format!("{label} · {}%", event.progress)))
 }
 
 fn now_millis() -> i64 {
@@ -466,6 +538,7 @@ struct PaletteState {
 struct NewTaskState {
     open: bool,
     title: Entity<InputState>,
+    season: Entity<InputState>,
     episode: Entity<InputState>,
     share_url: Entity<InputState>,
     profile: Entity<InputState>,
@@ -547,6 +620,7 @@ impl WorkbenchApp {
         let new_task = NewTaskState {
             open: false,
             title: cx.new(|cx| InputState::new(window, cx).placeholder("例如：葬送的芙莉莲")),
+            season: cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 7（第七季）")),
             episode: cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 203 或 1-5,7")),
             share_url: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("选填，https://pan.quark.cn/s/…")
@@ -756,6 +830,7 @@ impl WorkbenchApp {
             client: client.clone(),
             tasks: rows,
             next_cursor,
+            transfer: None,
             loading_more: false,
             load_more_error: None,
             pagination_epoch: 0,
@@ -887,11 +962,11 @@ impl WorkbenchApp {
                             match subscription.next().await {
                                 Ok(event) => {
                                     delay = Duration::from_secs(1);
-                                    let needs_details = view
+                                    let known = view
                                         .update_in(cx, |view, window, cx| {
                                             view.on_task_event(generation, &event, window, cx)
                                         })
-                                        .unwrap_or(false);
+                                        .unwrap_or(true);
                                     // 只有订阅之后才发生的未知任务事件才值得补详情：
                                     // 订阅时的历史快照可能一次带上几百条旧任务，逐条 GET 会把
                                     // 分页列表一次性拉满，违背按页加载的约定。
@@ -902,7 +977,7 @@ impl WorkbenchApp {
                                             })
                                         })
                                         .unwrap_or(false);
-                                    let needs_details = needs_details && is_fresh_event;
+                                    let needs_details = !known && is_fresh_event;
                                     if needs_details
                                         && let Ok(row) = client.get_task(&event.task_id).await
                                         && view
@@ -1077,7 +1152,10 @@ impl WorkbenchApp {
             if session.generation != generation {
                 return false;
             }
-            session.push_task_event(event);
+            let previous_metadata = session
+                .task_by_id(&event.task_id)
+                .and_then(|row| row.metadata.clone());
+            session.push_task_event(event, previous_metadata.as_ref());
             let previous = session
                 .last_status
                 .insert(event.task_id.clone(), event.status);
@@ -1517,6 +1595,16 @@ impl WorkbenchApp {
         self.new_task
             .episode
             .update(cx, |input, cx| input.set_value("", window, cx));
+        // 上一单的季与分享链接不能带到下一次：链接会跳过搜索，季会改掉媒体库路径。
+        self.new_task
+            .season
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.new_task
+            .share_url
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.new_task
+            .profile
+            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -1541,12 +1629,21 @@ impl WorkbenchApp {
                 return;
             }
         };
+        let season = match parse_season_input(&self.new_task.season.read(cx).value()) {
+            Ok(season) => season,
+            Err(error) => {
+                self.new_task.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
         let share_url = self.new_task.share_url.read(cx).value().trim().to_owned();
         let profile = self.new_task.profile.read(cx).value().trim().to_owned();
         let request = CreateTaskRequest {
             title,
             kind: self.new_task.kind,
             episodes,
+            season,
             decision_strategy: None,
             share_url: (!share_url.is_empty()).then_some(share_url),
             decision_params: None,
@@ -4388,6 +4485,71 @@ impl WorkbenchApp {
             .into_any_element()
     }
 
+    /// 底部面板顶部的实时传输条：方向、集号、进度条与字节/速率。
+    fn render_transfer_strip(
+        &self,
+        live: &LiveTransfer,
+        theme: WorkbenchTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let info = &live.info;
+        let label = match info.episode {
+            Some(episode) => format!("第 {episode} 集"),
+            None => info.file_name.clone(),
+        };
+        let headline = match (info.phase, info.direction) {
+            (TransferPhase::Sending, TransferDirection::Download) => format!("下载{label}"),
+            (TransferPhase::Sending, TransferDirection::Upload) => format!("上传{label}"),
+            (TransferPhase::Sent, TransferDirection::Download) => {
+                format!("{label}下载数据已收完")
+            }
+            (TransferPhase::Sent, TransferDirection::Upload) => {
+                format!("{label}上传数据已发送，正在核对远端文件")
+            }
+            (TransferPhase::Done, TransferDirection::Download) => format!("{label}下载完成"),
+            (TransferPhase::Done, TransferDirection::Upload) => format!("{label}发布完成"),
+        };
+        let percent = transfer_percent(info);
+        let mut detail = transfer_size_text(info.bytes);
+        if let Some(total) = info.total {
+            detail.push_str(&format!(" / {}", transfer_size_text(total)));
+        }
+        if info.phase == TransferPhase::Sending
+            && let Some(rate) = info.rate
+        {
+            detail.push_str(&format!(" · {}", transfer_rate_text(rate)));
+        }
+
+        h_flex()
+            .h(px(26.))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(theme.border_soft)
+            .bg(theme.surface_2)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(260.))
+                    .truncate()
+                    .text_size(FONT_TINY)
+                    .text_color(theme.fg_2)
+                    .child(headline),
+            )
+            .child(thin_progress(percent, theme.primary, theme, "transfer"))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(FONT_TINY)
+                    .text_color(theme.muted)
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+
     fn render_bottom(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = WorkbenchTheme::get(cx);
         let Some(session) = &self.session else {
@@ -4477,7 +4639,18 @@ impl WorkbenchApp {
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_bottom(cx))),
             );
 
+        // 进度条只跟随当前打开的任务：切到别的任务或任务已结束时不再显示上一条传输。
+        let active = session.active_task_id().map(str::to_owned);
+        let live = session.transfer.clone().filter(|live| {
+            active.as_deref() == Some(live.task_id.as_str())
+                && session
+                    .task_by_id(&live.task_id)
+                    .is_some_and(|row| !row.status.is_terminal())
+        });
         let body: AnyElement = self.render_log_panel(cx);
+        let transfer = live
+            .as_ref()
+            .map(|live| self.render_transfer_strip(live, theme, cx));
 
         let element = v_flex()
             .size_full()
@@ -4487,6 +4660,7 @@ impl WorkbenchApp {
             .border_t_1()
             .border_color(theme.border)
             .child(head)
+            .when_some(transfer, |el, strip| el.child(strip))
             .child(
                 div()
                     .flex()
@@ -5405,9 +5579,10 @@ fn truncate_text(text: &str, limit: usize) -> String {
 
 fn media_icon(row: &TaskRow) -> IconName {
     match row.kind {
-        guyu_api::MediaKind::Movie | guyu_api::MediaKind::Tv | guyu_api::MediaKind::Anime => {
-            IconName::Film
-        }
+        guyu_api::MediaKind::Movie
+        | guyu_api::MediaKind::Tv
+        | guyu_api::MediaKind::Anime
+        | guyu_api::MediaKind::Variety => IconName::Film,
     }
 }
 
@@ -5416,6 +5591,7 @@ fn task_kind_label(row: &TaskRow) -> String {
         guyu_api::MediaKind::Tv => "剧集",
         guyu_api::MediaKind::Movie => "电影",
         guyu_api::MediaKind::Anime => "动画",
+        guyu_api::MediaKind::Variety => "综艺",
     };
     match row.episodes.as_slice() {
         [single] => format!("{kind} · 第 {single} 集"),
@@ -6178,6 +6354,7 @@ impl WorkbenchApp {
             ("剧集", Some(MediaKind::Tv)),
             ("电影", Some(MediaKind::Movie)),
             ("动画", Some(MediaKind::Anime)),
+            ("综艺", Some(MediaKind::Variety)),
         ] {
             let selected = self.new_task.kind == value;
             let mut button = Button::new(SharedString::from(format!("new-task-kind-{label}")))
@@ -6214,6 +6391,19 @@ impl WorkbenchApp {
                     .gap(px(4.))
                     .child(field_label("媒体类型", theme))
                     .child(h_flex().gap(px(6.)).children(kind_buttons)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(field_label(
+                        "季（选填，如 7；片名里写「第七季」也会识别）",
+                        theme,
+                    ))
+                    .child(
+                        Input::new(&self.new_task.season)
+                            .id("new-task-season")
+                            .small(),
+                    ),
             )
             .child(
                 v_flex()

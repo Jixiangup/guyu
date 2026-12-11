@@ -2564,15 +2564,14 @@ components:
       type: string
       description: |
         媒体类型，影响转存时的网盘分类目录与整理时的命名规则。
-
-        只有三个值，**没有单独的 `donghua`**：国产动画同样归入 `anime`。
-        `anime` 在这里就是「动画类作品」的总称，不区分日番、国漫或泡面番——
-        三者的转存目录与命名规则完全一致，多一个值只会让调用方去猜该传哪个。
-      enum: [tv, movie, anime]
+        `anime` 是「动画类作品」的总称，不区分日番、国漫或泡面番；`variety` 表示综艺节目。
+        同类的转存目录与命名规则完全一致，多一个值只会让调用方去猜该传哪个。
+      enum: [tv, movie, anime, variety]
       x-enum-descriptions:
         tv: 剧集，真人连续剧；转存到「电视剧」目录
         movie: 电影，单片；转存到「电影」目录，不带季集
         anime: 动画类作品的统称，包含日番、国漫与国产动画；转存到「动画」目录
+        variety: 综艺节目；转存到「综艺」目录，按季与集整理到媒体库
 
     TaskCreate:
       x-rust-type: guyu_api::CreateTaskRequest
@@ -2599,6 +2598,13 @@ components:
             type: integer
             minimum: 0
             maximum: 9999
+        season:
+          type: integer
+          minimum: 1
+          maximum: 99
+          description: |
+            任务目标季；省略时按片名末尾的「第 X 季 / Season X」推断，再缺省为第 1 季。
+            `episodes` 是这一季内的集号，媒体库放在 `Season {season}` 目录下，超出 1 到 99 返回 422。
         kind:
           allOf:
             - $ref: '#/components/schemas/MediaKind'
@@ -2643,6 +2649,12 @@ components:
             任务目标集号集合。省略表示保持原值；传 `[]` 表示清空。集号范围 0 到 9999，
             超出返回 422 `episode_out_of_range`，宿主统一排序去重。
           items: { type: integer, minimum: 0, maximum: 9999 }
+        season:
+          type: integer
+          minimum: 1
+          maximum: 99
+          nullable: true
+          description: 目标季。省略表示保持原值；`null` 表示清空回第 1 季。
         profile:
           type: string
           description: 切换方案；宿主按名称读取方案快照，方案不存在返回 409 `profile_not_found`。
@@ -2696,6 +2708,11 @@ components:
           type: array
           description: 任务目标集号集合；未指定集号时省略。
           items: { type: integer, minimum: 0, maximum: 9999 }
+        season:
+          type: integer
+          minimum: 1
+          maximum: 99
+          description: 任务目标季；第 1 季与未指定都省略。
         items:
           type: array
           items:

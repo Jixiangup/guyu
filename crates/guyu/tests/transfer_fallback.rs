@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use guyu_api::CandidateAttempt;
-use guyu_core::{Candidate, EpisodeItem, ItemStatus, MediaKind, TaskRequest};
+use guyu_core::{ArtifactKind, Candidate, ItemStatus, MediaKind, TaskRequest};
 use guyu_host::extension::ExtensionRegistry;
 use guyu_host::{
     Engine, State,
-    engine::{attempt_episodes_for, pick_candidate, remaining_episodes},
+    engine::{attempt_episodes_for, pick_candidate, remaining_episodes, step_request},
 };
 
 fn request(episodes: &[u32]) -> TaskRequest {
@@ -19,6 +19,7 @@ fn request(episodes: &[u32]) -> TaskRequest {
         share_url: None,
         decision_params: None,
         force: false,
+        season: None,
     }
 }
 
@@ -54,6 +55,25 @@ fn record_with_items(episodes: &[u32], done: &[u32]) -> guyu_host::state::TaskRe
 }
 
 #[test]
+fn later_steps_keep_the_full_target_set_after_transfer_marks_episodes_done() {
+    let record = record_with_items(&[1, 2], &[1, 2]);
+
+    // 下载/发布/入库：转存已经把分集标成完成，仍要按完整目标集执行。
+    let request = step_request(&record, ArtifactKind::RemoteFiles).expect("下载步骤不应缺集");
+    assert_eq!(request.episodes, vec![1, 2]);
+    assert_eq!(
+        step_request(&record, ArtifactKind::LibraryFiles)
+            .expect("发布步骤不应缺集")
+            .episodes,
+        vec![1, 2]
+    );
+
+    // 搜索/校验/转存：没有剩余集时明确报错，避免空目标集继续跑。
+    let error = step_request(&record, ArtifactKind::Choice).expect_err("转存没有剩余集");
+    assert!(format!("{error:#}").contains("任务没有可继续处理的分集"));
+}
+
+#[test]
 fn remaining_episodes_skips_completed_ones() {
     let record = record_with_items(&[163, 164, 165], &[163, 165]);
     assert_eq!(
@@ -71,13 +91,16 @@ fn attempt_episode_selection_uses_candidate_files() {
         r#"{"coverage":"partial","covered_episodes":[163,165]}"#,
     );
     assert_eq!(
-        attempt_episodes_for(&mixed, &[163, 164, 165]),
+        attempt_episodes_for(&mixed, &[163, 164, 165], 1),
         vec![163, 165]
     );
 
     // 识别不出集号的候选按剩余目标整体尝试。
     let unknown = candidate("c2", &[], "{}");
-    assert_eq!(attempt_episodes_for(&unknown, &[163, 164]), vec![163, 164]);
+    assert_eq!(
+        attempt_episodes_for(&unknown, &[163, 164], 1),
+        vec![163, 164]
+    );
 }
 
 #[test]
@@ -109,7 +132,7 @@ fn pick_candidate_prefers_verified_full_coverage_and_skips_attempted() {
     }];
     record.attempt_round = 0;
 
-    let picked = pick_candidate(&record, &[163, 164]).expect("有候选");
+    let picked = pick_candidate(&record, &[163, 164], 1).expect("有候选");
     assert_eq!(picked.id, "full", "优先完整覆盖且没试过的候选");
 
     // 本轮已经试过所有候选时不再重复尝试。
@@ -129,7 +152,7 @@ fn pick_candidate_prefers_verified_full_coverage_and_skips_attempted() {
             round: 0,
         },
     ]);
-    assert!(pick_candidate(&record, &[163, 164]).is_none());
+    assert!(pick_candidate(&record, &[163, 164], 1).is_none());
 }
 
 #[test]
@@ -157,7 +180,7 @@ fn new_round_prefers_never_failed_then_revisits_history() {
     // 新一轮：先试本轮没试过、历史上也没失败过的候选。
     record.attempt_round = 1;
     assert_eq!(
-        pick_candidate(&record, &[163, 164]).map(|c| c.id),
+        pick_candidate(&record, &[163, 164], 1).map(|c| c.id),
         Some("partial".to_string())
     );
 
@@ -170,7 +193,7 @@ fn new_round_prefers_never_failed_then_revisits_history() {
         round: 1,
     });
     assert_eq!(
-        pick_candidate(&record, &[163, 164]).map(|c| c.id),
+        pick_candidate(&record, &[163, 164], 1).map(|c| c.id),
         Some("complete".to_string())
     );
 }
@@ -179,5 +202,5 @@ fn new_round_prefers_never_failed_then_revisits_history() {
 fn candidate_without_target_episodes_is_not_attempted() {
     let mut record = record_with_items(&[163, 164], &[]);
     record.candidates = vec![candidate("other", &["仙逆.S01E001.mkv"], "{}")];
-    assert!(pick_candidate(&record, &[163, 164]).is_none());
+    assert!(pick_candidate(&record, &[163, 164], 1).is_none());
 }

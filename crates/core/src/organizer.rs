@@ -14,6 +14,14 @@ use regex::Regex;
 
 static SEASON_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:$|[^a-z0-9])"));
+/// 只标了季、没写集的那种文件名用到的季标记（`第 7 季`、`第七季`、`S07`）。
+///
+/// 和 `S07E03` 分开：后者由 `SEASON_EPISODE` 一次取出季与集，不参与这里的分支。
+static SEASON_MARKER: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)第\s*([0-9一二三四五六七八九十]{1,3})\s*[季部]|(?:^|[^a-z0-9])S(\d{1,3})(?:$|[^a-z0-9])",
+    )
+});
 static EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:第\s*(\d{1,4})\s*[集话話]|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,4})(?:$|[^a-z0-9]))",
@@ -21,6 +29,9 @@ static EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
 });
 static BARE_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^\s*(\d{1,4})(?:$|\s|[.\-_(\[])"));
+/// 去掉季标记后剩下的独立数字段，用于「第七季 03.mkv」这类集号不带标记的写法。
+static BARE_TOKEN: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^0-9])(\d{1,4})(?:$|[^0-9])"));
 static MULTI_EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(?:E\d{1,4}[ ._]*[-~至][ ._]*(?:E|S\d+E)?\d{1,4}|E\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話])",
@@ -118,31 +129,93 @@ pub fn extract_archive_video(archive: &Path, dest_dir: &Path) -> Result<PathBuf>
     bail!("压缩包内没有视频文件")
 }
 
-/// 从文件名解析累计集号（无法识别返回 None）
-pub fn episode_number(name: &str) -> Option<u16> {
+/// 文件名里的集标识：季只在文件名写了季标记时才有值。
+///
+/// 媒体库和媒体任务都按「季 + 集」定位，`None` 表示文件名没写季，沿用任务的目标季。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpisodeRef {
+    /// 文件名里写明的季号。
+    pub season: Option<u32>,
+    /// 集号；多集文件与噪声文件不会解析出结果。
+    pub episode: u16,
+}
+
+impl EpisodeRef {
+    /// 这个文件是否属于目标季。
+    ///
+    /// 文件名没写季时只能按集号算；写了季就必须和目标季一致，避免合辑里拿错季。
+    pub fn belongs_to(self, season: u32) -> bool {
+        self.season.is_none_or(|value| value == season)
+    }
+}
+
+/// 从文件名解析季与集号（无法识别返回 None）。
+pub fn episode_ref(name: &str) -> Option<EpisodeRef> {
     let stem = Path::new(name).file_stem()?.to_str()?;
+    if is_noise_name(stem) {
+        return None;
+    }
+    if let Some(parts) = SEASON_EPISODE.as_ref().ok()?.captures(stem) {
+        let season = parts.get(1)?.as_str().parse::<u32>().ok()?;
+        let episode = parts.get(2)?.as_str().parse::<u16>().ok()?;
+        return (episode > 0).then_some(EpisodeRef {
+            season: Some(season),
+            episode,
+        });
+    }
+    let season = season_marker(stem);
+    // 「第七季 03.mkv」这种写法集号是裸数字，去掉季标记后按独立数字段再找一次。
+    let episode = episode_of(stem).or_else(|| {
+        let (_, marker) = season.as_ref()?;
+        bare_episode_token(&stem.replacen(marker, " ", 1))
+    })?;
+    Some(EpisodeRef {
+        season: season.map(|(value, _)| value),
+        episode,
+    })
+}
+
+/// 从文件名解析累计集号（无法识别返回 None），忽略季标记。
+pub fn episode_number(name: &str) -> Option<u16> {
+    episode_ref(name).map(|parsed| parsed.episode)
+}
+
+fn is_noise_name(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
-    if lower.contains("sample")
+    lower.contains("sample")
         || lower.contains("trailer")
         || stem.contains("预告")
         || stem.contains("花絮")
         || stem.contains("特别篇")
         || stem.contains("番外")
-        || MULTI_EPISODE.as_ref().ok()?.is_match(stem)
-    {
-        return None;
-    }
-    if let Some(parts) = SEASON_EPISODE.as_ref().ok()?.captures(stem) {
-        if parts.get(1)?.as_str().parse::<u16>().ok()? != 1 {
-            return None;
-        }
-        return parts
-            .get(2)?
-            .as_str()
-            .parse()
-            .ok()
-            .filter(|&value| value > 0);
-    }
+        || MULTI_EPISODE
+            .as_ref()
+            .is_ok_and(|regex| regex.is_match(stem))
+}
+
+fn season_marker(stem: &str) -> Option<(u32, String)> {
+    let parts = SEASON_MARKER.as_ref().ok()?.captures(stem)?;
+    let matched = parts.get(1).or_else(|| parts.get(2))?;
+    let value = if parts.get(1).is_some() {
+        crate::season::parse_number(matched.as_str())?
+    } else {
+        matched.as_str().parse::<u32>().ok()?
+    };
+    Some((value, matched.as_str().to_string()))
+}
+
+/// 独立数字段里的集号；去掉分辨率这类常见误判。
+fn bare_episode_token(text: &str) -> Option<u16> {
+    let parts = BARE_TOKEN.as_ref().ok()?.captures(text)?;
+    parts
+        .get(1)?
+        .as_str()
+        .parse()
+        .ok()
+        .filter(|&value| value > 0 && value != 1080 && value != 2160)
+}
+
+fn episode_of(stem: &str) -> Option<u16> {
     if let Some(parts) = EPISODE.as_ref().ok()?.captures(stem) {
         return parts
             .get(1)
@@ -163,15 +236,18 @@ pub fn episode_number(name: &str) -> Option<u16> {
         .filter(|&value| value > 0 && value != 1080 && value != 2160)
 }
 
-pub fn season_dir(root: &Path, title: &str) -> PathBuf {
-    root.join("tv").join(title).join("Season 01")
+/// 某一季的媒体目录：`tv/<剧名>/Season 07`。
+pub fn season_dir(root: &Path, title: &str, season: u32) -> PathBuf {
+    root.join("tv")
+        .join(title)
+        .join(format!("Season {season:02}"))
 }
 
-/// 列出媒体库中已存在的剧集（集号 → 路径）
-pub fn local_episodes(root: &Path, title: &str) -> Result<BTreeMap<u16, PathBuf>> {
-    let dir = season_dir(root, title);
+/// 列出媒体库中某一季已存在的剧集（集号 → 路径）
+pub fn local_episodes(root: &Path, title: &str, season: u32) -> Result<BTreeMap<u16, PathBuf>> {
+    let dir = season_dir(root, title, season);
     let mut episodes = BTreeMap::new();
-    reject_symlinks(root, title)?;
+    reject_symlinks(root, title, season)?;
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(episodes),
@@ -192,11 +268,11 @@ pub fn local_episodes(root: &Path, title: &str) -> Result<BTreeMap<u16, PathBuf>
     Ok(episodes)
 }
 
-fn reject_symlinks(root: &Path, title: &str) -> Result<()> {
+fn reject_symlinks(root: &Path, title: &str, season: u32) -> Result<()> {
     for dir in [
         root.join("tv"),
         root.join("tv").join(title),
-        season_dir(root, title),
+        season_dir(root, title, season),
     ] {
         match fs::symlink_metadata(dir) {
             Ok(metadata) if !metadata.file_type().is_dir() => bail!("媒体路径不是普通目录"),
@@ -260,27 +336,32 @@ fn range_text(start: u32, end: u32) -> String {
 pub fn install(
     root: &Path,
     title: &str,
+    season: u32,
     episode: u16,
     source: &Path,
-    extension: &str,
     size: u64,
     replace: bool,
 ) -> Result<PathBuf> {
     check_download(source, size)?;
-    if let Some(path) = local_episodes(root, title)?.remove(&episode) {
+    if let Some(path) = local_episodes(root, title, season)?.remove(&episode) {
         if !replace {
             return Ok(path);
         }
         // 强制替换：先移除媒体库里已有的集文件，再归档新文件。
         fs::remove_file(&path).context("无法移除已有剧集文件")?;
     }
-    let directory = season_dir(root, title);
+    let extension = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(video_extension)
+        .unwrap_or_else(|| "mkv".to_string());
+    let directory = season_dir(root, title, season);
     fs::create_dir_all(&directory).context("无法创建剧集目录")?;
-    let target = directory.join(format!("{title} S01E{episode:02}.{extension}"));
+    let target = directory.join(format!("{title} S{season:02}E{episode:02}.{extension}"));
     match fs::hard_link(source, &target) {
         Ok(()) => Ok(target),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            local_episodes(root, title)?
+            local_episodes(root, title, season)?
                 .remove(&episode)
                 .ok_or_else(|| anyhow!("目标文件已存在且无法识别"))
         }
@@ -317,13 +398,33 @@ mod tests {
             assert_eq!(episode_number(name), Some(201), "{name}");
         }
         for name in [
-            "凡人 S04E25.mkv",
             "凡人 S01E201-E202.mkv",
             "凡人 S01E201 sample.mkv",
             "2160p.mkv",
         ] {
             assert_eq!(episode_number(name), None, "{name}");
         }
+        assert_eq!(
+            episode_ref("凡人.S04E25.mkv"),
+            Some(EpisodeRef {
+                season: Some(4),
+                episode: 25
+            })
+        );
+        assert_eq!(
+            episode_ref("凡人 第7季 第3集.mkv"),
+            Some(EpisodeRef {
+                season: Some(7),
+                episode: 3
+            })
+        );
+        assert_eq!(
+            episode_ref("凡人 第3集.mkv"),
+            Some(EpisodeRef {
+                season: None,
+                episode: 3
+            })
+        );
         Ok(())
     }
 
@@ -331,15 +432,15 @@ mod tests {
     fn preserves_existing_episode_and_places_only_complete_files() -> Result<()> {
         let tree = tempfile::tempdir()?;
         let root = tree.path();
-        let folder = season_dir(root, "凡人修仙传");
+        let folder = season_dir(root, "凡人修仙传", 1);
         fs::create_dir_all(&folder)?;
         fs::write(folder.join("凡人修仙传 S01E202.mkv"), b"old")?;
         let temp = root.join("stage.mp4");
         fs::write(&temp, b"new")?;
-        assert!(install(root, "凡人修仙传", 201, &temp, "mp4", 4, false).is_err());
-        let imported = install(root, "凡人修仙传", 201, &temp, "mp4", 3, false)?;
+        assert!(install(root, "凡人修仙传", 1, 201, &temp, 4, false).is_err());
+        let imported = install(root, "凡人修仙传", 1, 201, &temp, 3, false)?;
         assert_eq!(fs::read(imported)?, b"new");
-        let existing = install(root, "凡人修仙传", 202, &temp, "mp4", 3, false)?;
+        let existing = install(root, "凡人修仙传", 1, 202, &temp, 3, false)?;
         assert_eq!(fs::read(existing)?, b"old");
         Ok(())
     }
@@ -348,7 +449,7 @@ mod tests {
     fn force_replace_overwrites_existing_episode() -> Result<()> {
         let tree = tempfile::tempdir()?;
         let root = tree.path();
-        let folder = season_dir(root, "凡人修仙传");
+        let folder = season_dir(root, "凡人修仙传", 1);
         fs::create_dir_all(&folder)?;
         let old = folder.join("凡人修仙传 S01E201.mkv");
         fs::write(&old, b"old")?;
@@ -356,11 +457,11 @@ mod tests {
         fs::write(&temp, b"new")?;
 
         // 默认：保留旧文件
-        let kept = install(root, "凡人修仙传", 201, &temp, "mkv", 3, false)?;
+        let kept = install(root, "凡人修仙传", 1, 201, &temp, 3, false)?;
         assert_eq!(fs::read(kept)?, b"old");
 
         // 强制替换：换成新文件
-        let replaced = install(root, "凡人修仙传", 201, &temp, "mkv", 3, true)?;
+        let replaced = install(root, "凡人修仙传", 1, 201, &temp, 3, true)?;
         assert_eq!(fs::read(replaced)?, b"new");
         Ok(())
     }

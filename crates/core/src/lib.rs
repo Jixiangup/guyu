@@ -31,6 +31,9 @@
 //! 用于串行化跨调用的先读后写；后者返回 Unix 毫秒时间，供签名请求使用。旧组件不导入这两个
 //! 接口仍可加载；导入它们的新组件需要当前宿主，`guyu doctor` 会报告不匹配。
 //!
+//! 再之后 `media-kind` 增加 `variety`（综艺）：WIT 枚举多了一个变体，所有导入该类型的
+//! 组件都需要用 `./scripts/build-extensions.sh` 重新构建；`abi` 版本号保持 `guyu:abi@0.1.0`。
+//!
 //! # Examples
 //!
 //! ```rust
@@ -44,6 +47,7 @@ pub mod episodes;
 pub mod kernel;
 pub mod manifest;
 pub mod organizer;
+pub mod season;
 pub mod store;
 pub mod types;
 
@@ -61,9 +65,10 @@ pub use manifest::{ExtensionKind, ExtensionManifest};
 #[cfg(feature = "archive")]
 pub use organizer::extract_archive_video;
 pub use organizer::{
-    Request, check_download, episode_number, format_episode_ranges, install, is_archive,
-    local_episodes, missing_episodes, season_dir, video_extension,
+    EpisodeRef, Request, check_download, episode_number, episode_ref, format_episode_ranges,
+    install, is_archive, local_episodes, missing_episodes, season_dir, video_extension,
 };
+pub use season::split_season_suffix;
 pub use types::{
     Candidate, CloudFile, Decision, DecisionContext, DownloadedFile, LookupStatus, MediaInfo,
     MediaKind, PublishedFile, RunStatus, ScheduleStatus, SearchQuery, StatusParseError,

@@ -39,58 +39,347 @@ pub struct ShareEntry {
 
 struct Component;
 
-/// 简化集号识别（支持 S01E201、EP201、第201集、201.mkv；返回累计集号）
-pub fn episode_number(name: &str) -> Option<u32> {
-    let stem = std::path::Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name)
-        .to_ascii_lowercase();
-    if stem.contains("sample")
-        || stem.contains("trailer")
-        || stem.contains("预告")
-        || stem.contains("花絮")
+/// 中文数字（只覆盖 1-99 会用到的字符）。
+fn chinese_digit(character: char) -> Option<u32> {
+    match character {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' | '两' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
+fn chinese_number(text: &str) -> Option<u32> {
+    if let Ok(number) = text.parse::<u32>() {
+        return (number > 0).then_some(number);
+    }
+
+    let mut total = 0u32;
+    let mut pending: Option<u32> = None;
+    for character in text.chars() {
+        if character == '十' {
+            let tens = pending.take().unwrap_or(1);
+            total = total.checked_add(tens.checked_mul(10)?)?;
+            continue;
+        }
+        if pending.is_some() {
+            return None;
+        }
+        pending = Some(chinese_digit(character)?);
+    }
+
+    total
+        .checked_add(pending.unwrap_or(0))
+        .filter(|number| *number > 0)
+}
+
+fn ascii_digits_end(text: &str, start: usize) -> Option<usize> {
+    let end = text
+        .get(start..)?
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    (end > 0).then_some(start + end)
+}
+
+/// 季标记 `第X季` 或独立的 `S07`（不含集号部分），返回季号与标记之后的文本。
+fn split_season_marker(stem: &str) -> (Option<u32>, &str) {
+    for (start, _) in stem.match_indices('第') {
+        let after = start + '第'.len_utf8();
+        let rest = stem[after..].trim_start();
+        let digits_end = rest
+            .char_indices()
+            .take_while(|(_, character)| {
+                character.is_ascii_digit()
+                    || *character == '十'
+                    || chinese_digit(*character).is_some()
+            })
+            .map(|(index, character)| index + character.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if digits_end == 0 || !rest[digits_end..].starts_with('季') {
+            continue;
+        }
+        let Some(season) = chinese_number(&rest[..digits_end]) else {
+            continue;
+        };
+        let end = after + (stem[after..].len() - rest.len()) + digits_end + '季'.len_utf8();
+        return (Some(season), &stem[end..]);
+    }
+
+    let lower = stem.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b's' {
+            continue;
+        }
+        if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let Some(end) = ascii_digits_end(&lower, index + 1) else {
+            continue;
+        };
+        if end - (index + 1) > 3
+            || bytes
+                .get(end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let Ok(season) = lower[index + 1..end].parse::<u32>() else {
+            continue;
+        };
+        if (1..=99).contains(&season) {
+            return (Some(season), &stem[end..]);
+        }
+    }
+    (None, stem)
+}
+
+/// `S07E03` / `S7E3` / `S07.E03` 这种把季和集写在一起的命名。
+fn combined_season_episode(lower: &str) -> Option<(u32, u32)> {
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b's' {
+            continue;
+        }
+        if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let Some(season_end) = ascii_digits_end(lower, index + 1) else {
+            continue;
+        };
+        if season_end - (index + 1) > 3 {
+            continue;
+        }
+        let Ok(season) = lower[index + 1..season_end].parse::<u32>() else {
+            continue;
+        };
+        let mut cursor = season_end;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'.' | b'_' | b'-') {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'e') {
+            continue;
+        }
+        let Some(episode_end) = ascii_digits_end(lower, cursor + 1) else {
+            continue;
+        };
+        if episode_end - (cursor + 1) > 4
+            || bytes
+                .get(episode_end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let Ok(episode) = lower[cursor + 1..episode_end].parse::<u32>() else {
+            continue;
+        };
+        if episode > 0 {
+            return Some((season, episode));
+        }
+    }
+    None
+}
+
+/// 多集文件（`E01-E02`、`E01E02`、`第1-2集`）没法只取一集，一律不认。
+fn is_multi_episode(stem: &str) -> bool {
+    is_ascii_episode_range(&stem.to_ascii_lowercase()) || is_chinese_episode_range(stem)
+}
+
+fn is_ascii_episode_range(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b'e' {
+            continue;
+        }
+        let Some(after_first) = ascii_digits_end(lower, index + 1) else {
+            continue;
+        };
+        if bytes.get(after_first) == Some(&b'e')
+            && ascii_digits_end(lower, after_first + 1).is_some()
+        {
+            return true;
+        }
+
+        let mut cursor = after_first;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'.' | b'_') {
+            cursor += 1;
+        }
+        let Some(&connector) = bytes.get(cursor) else {
+            continue;
+        };
+        if connector != b'-' && connector != b'~' && !lower[cursor..].starts_with('至') {
+            continue;
+        }
+        cursor += if lower[cursor..].starts_with('至') {
+            '至'.len_utf8()
+        } else {
+            1
+        };
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'.' | b'_' | b'-') {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b's') {
+            let Some(after_season) = ascii_digits_end(lower, cursor + 1) else {
+                continue;
+            };
+            let mut probe = after_season;
+            while probe < bytes.len() && matches!(bytes[probe], b' ' | b'.' | b'_' | b'-') {
+                probe += 1;
+            }
+            if bytes.get(probe) != Some(&b'e') {
+                continue;
+            }
+            cursor = probe + 1;
+        } else if bytes.get(cursor) == Some(&b'e') {
+            cursor += 1;
+        }
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'.' | b'_' | b'-') {
+            cursor += 1;
+        }
+        if ascii_digits_end(lower, cursor).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_chinese_episode_range(stem: &str) -> bool {
+    for (start, _) in stem.match_indices('第') {
+        let Some(first_end) = ascii_digits_end(stem, start + '第'.len_utf8()) else {
+            continue;
+        };
+        let mut cursor = first_end;
+        while cursor < stem.len() && matches!(stem.as_bytes()[cursor], b' ' | b'.' | b'_') {
+            cursor += 1;
+        }
+        let Some(connector) = stem[cursor..].chars().next() else {
+            continue;
+        };
+        if connector != '-' && connector != '~' && connector != '至' {
+            continue;
+        }
+        cursor += connector.len_utf8();
+        while cursor < stem.len() && matches!(stem.as_bytes()[cursor], b' ' | b'.' | b'_' | b'-') {
+            cursor += 1;
+        }
+        let Some(second_end) = ascii_digits_end(stem, cursor) else {
+            continue;
+        };
+        let unit = stem[second_end..].trim_start().chars().next();
+        if matches!(unit, Some('集' | '话' | '話')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ep_prefixed_episode(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len().saturating_sub(1) {
+        if &bytes[index..index + 2] != b"ep" {
+            continue;
+        }
+        if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let Some(end) = ascii_digits_end(&lower, index + 2) else {
+            continue;
+        };
+        let Ok(episode) = lower[index + 2..end].parse::<u32>() else {
+            continue;
+        };
+        if episode > 0 && episode != 1080 && episode != 2160 {
+            return Some(episode);
+        }
+    }
+    None
+}
+
+fn labelled_episode(text: &str) -> Option<u32> {
+    for (start, _) in text.match_indices('第') {
+        let rest = text[start + '第'.len_utf8()..].trim_start();
+        let Some(end) = ascii_digits_end(rest, 0) else {
+            continue;
+        };
+        let Ok(episode) = rest[..end].parse::<u32>() else {
+            continue;
+        };
+        if episode > 0 {
+            return Some(episode);
+        }
+    }
+    None
+}
+
+fn bare_episode(text: &str) -> Option<u32> {
+    let text = text.trim_start();
+    let end = text.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    if text
+        .as_bytes()
+        .get(end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
     {
         return None;
     }
-    // S01E201
-    if let Some(pos) = stem.find("s01e") {
-        let rest = &stem[pos + 4..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>()
-            && n > 0
-        {
-            return Some(n);
-        }
-    }
-    // EP201
-    if let Some(pos) = stem.find("ep") {
-        let rest = &stem[pos + 2..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>()
-            && n > 0
-            && n != 1080
-            && n != 2160
-        {
-            return Some(n);
-        }
-    }
-    // 第201集/话
-    if let Some(pos) = stem.find('第') {
-        let rest = &stem[pos + '第'.len_utf8()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>()
-            && n > 0
-        {
-            return Some(n);
-        }
-    }
-    // 201.mkv(裸数字开头)
-    let digits: String = stem.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits
+    text[..end]
         .parse::<u32>()
         .ok()
-        .filter(|n| *n > 0 && *n != 1080 && *n != 2160)
+        .filter(|episode| *episode > 0 && *episode != 1080 && *episode != 2160)
+}
+
+fn episode_in(text: &str) -> Option<u32> {
+    ep_prefixed_episode(text)
+        .or_else(|| labelled_episode(text))
+        .or_else(|| bare_episode(text))
+}
+
+/// 文件名里的 `(季, 集)`：季可以没有标记（None）。
+///
+/// 带季标记时季号必须被核对：第七季的第 3 集不能当成第一季的第 3 集。
+/// 多集文件与 sample/trailer/预告/花絮/特别篇/番外 一律返回 None。
+pub fn parse_episode(name: &str) -> Option<(Option<u32>, u32)> {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    let lower = stem.to_ascii_lowercase();
+    if lower.contains("sample")
+        || lower.contains("trailer")
+        || stem.contains("预告")
+        || stem.contains("花絮")
+        || stem.contains("特别篇")
+        || stem.contains("番外")
+        || is_multi_episode(stem)
+    {
+        return None;
+    }
+    if let Some((season, episode)) = combined_season_episode(&lower) {
+        return Some((Some(season), episode));
+    }
+    let (season, remainder) = split_season_marker(stem);
+    // 集号可能写在季标记前面（`第3集 S07`），季标记之后找不到时再整名找一次。
+    let episode = episode_in(remainder).or_else(|| season.and_then(|_| episode_in(stem)))?;
+    Some((season, episode))
+}
+
+/// 文件是否命中 `(季, 集)`：没有季标记的文件按任意季处理，带季标记的必须季相符。
+fn matches_target(name: &str, season: u32, episode: u32) -> bool {
+    parse_episode(name).is_some_and(|(file_season, file_episode)| {
+        file_episode == episode && file_season.is_none_or(|file_season| file_season == season)
+    })
 }
 
 pub fn is_video(name: &str) -> bool {
@@ -135,15 +424,22 @@ pub fn category_name(kind: &str) -> &'static str {
     match kind {
         "movie" => "电影",
         "anime" => "动画",
+        "variety" => "综艺",
         _ => "电视剧",
     }
 }
 
 /// 选择要转存的条目。
 ///
-/// 指定了集号时只会返回对应的文件，找不到就返回空：宁可失败，也不整夹转存，
-/// 否则一个不含目标集的分享会把几十 GB 的无关内容存进用户网盘。
-pub fn select(share: &[ShareEntry], episode: Option<u32>, wanted: &[String]) -> Vec<ShareEntry> {
+/// 指定了 `(季, 集)` 时只会返回对应的文件，找不到就返回空：宁可失败，也不整夹转存，
+/// 否则一个不含目标集的分享会把几十 GB 的无关内容存进用户网盘。带季标记但季不符的
+/// 文件不算命中，避免把第七季的第 3 集当成第一季的第 3 集。
+pub fn select(
+    share: &[ShareEntry],
+    season: u32,
+    episode: Option<u32>,
+    wanted: &[String],
+) -> Vec<ShareEntry> {
     if !wanted.is_empty() {
         let matched: Vec<ShareEntry> = share
             .iter()
@@ -155,7 +451,7 @@ pub fn select(share: &[ShareEntry], episode: Option<u32>, wanted: &[String]) -> 
         }
     }
 
-    let Some(ep) = episode else {
+    let Some(episode) = episode else {
         return share.to_vec();
     };
 
@@ -164,7 +460,7 @@ pub fn select(share: &[ShareEntry], episode: Option<u32>, wanted: &[String]) -> 
         .iter()
         .filter(|entry| !entry.dir && is_video(&entry.name))
     {
-        if episode_number(&file.name) == Some(ep) {
+        if matches_target(&file.name, season, episode) {
             best = match best {
                 Some(current) if file.size <= current.size => Some(current),
                 _ => Some(file),
@@ -175,10 +471,10 @@ pub fn select(share: &[ShareEntry], episode: Option<u32>, wanted: &[String]) -> 
 }
 
 /// 一次选中多集。每一集沿用 [`select`] 的规则，结果按请求顺序拼接，同一文件不重复。
-pub fn select_episodes(share: &[ShareEntry], episodes: &[u32]) -> Vec<ShareEntry> {
+pub fn select_episodes(share: &[ShareEntry], season: u32, episodes: &[u32]) -> Vec<ShareEntry> {
     let mut picked = Vec::new();
     for episode in episodes {
-        for file in select(share, Some(*episode), &[]) {
+        for file in select(share, season, Some(*episode), &[]) {
             if picked
                 .iter()
                 .any(|existing: &ShareEntry| existing.fid == file.fid)
@@ -195,6 +491,8 @@ pub fn select_episodes(share: &[ShareEntry], episodes: &[u32]) -> Vec<ShareEntry
 pub struct TransferRequest {
     pub share_url: String,
     pub title: String,
+    /// 任务目标季；未指定时为第 1 季。
+    pub season: u32,
     pub files: Vec<String>,
     pub episodes: Vec<u32>,
     pub kind: String,
@@ -365,6 +663,7 @@ fn find_in_directories<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     pwd_id: &str,
     stoken: &str,
     top: &[ShareEntry],
+    season: u32,
     episode: u32,
 ) -> Result<Vec<ShareEntry>, QuarkError> {
     let mut level: Vec<ShareEntry> = top.iter().filter(|entry| entry.dir).cloned().collect();
@@ -379,7 +678,7 @@ fn find_in_directories<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
             listings += 1;
 
             let entries = list_share_dir(session, pwd_id, stoken, &dir.fid)?;
-            let found = select(&entries, Some(episode), &[]);
+            let found = select(&entries, season, Some(episode), &[]);
             if !found.is_empty() {
                 return Ok(found);
             }
@@ -499,8 +798,8 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     request: TransferRequest,
 ) -> Result<Vec<String>, QuarkError> {
     log_info(&format!(
-        "transfer-quark:转存 {} 集数:{:?}",
-        request.title, request.episodes
+        "transfer-quark:转存 {} 第 {} 季，集数:{:?}",
+        request.title, request.season, request.episodes
     ));
 
     let (pwd_id, passcode) = parse_share(&request.share_url)
@@ -534,11 +833,16 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     log_info(&format!("transfer-quark:分享内 {} 个条目", share.len()));
 
     let mut selection = if request.episodes.is_empty() {
-        select(&share, None, &request.files)
+        select(&share, request.season, None, &request.files)
     } else if request.episodes.len() == 1 {
-        select(&share, Some(request.episodes[0]), &request.files)
+        select(
+            &share,
+            request.season,
+            Some(request.episodes[0]),
+            &request.files,
+        )
     } else {
-        select_episodes(&share, &request.episodes)
+        select_episodes(&share, request.season, &request.episodes)
     };
     if selection.is_empty() {
         for episode in &request.episodes {
@@ -547,6 +851,7 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
                 &pwd_id,
                 &stoken,
                 &share,
+                request.season,
                 *episode,
             )?);
         }
@@ -567,7 +872,8 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
         .copied()
         .filter(|episode| {
             !selection.iter().any(|file| {
-                episode_number(&file.name) == Some(*episode) || request.files.contains(&file.name)
+                matches_target(&file.name, request.season, *episode)
+                    || request.files.contains(&file.name)
             })
         })
         .collect();
@@ -679,6 +985,7 @@ impl guyu::Extension for Component {
         let request = TransferRequest {
             share_url: chosen.candidate.share_url,
             title,
+            season: chosen.query.season.unwrap_or(1),
             files: chosen.candidate.files,
             episodes,
             kind,

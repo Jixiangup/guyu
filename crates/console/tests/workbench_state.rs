@@ -3,14 +3,62 @@
 use console::workbench::state::{
     TabId, TabSet, TaskFilter, accept_catalog_snapshot, can_cancel, can_delete, can_retry,
     context_targets, filter_tasks, format_bytes, format_host_time, parse_episodes_input,
+    should_log_event, transfer_percent,
 };
-use guyu_api::{CatalogVersion, MediaKind, RunStatus, TaskRow};
+use guyu_api::{
+    CatalogVersion, MediaKind, RunStatus, TaskEvent, TaskRow, TransferDirection, TransferInfo,
+    TransferPhase,
+};
+use serde_json::json;
+
+fn transfer(phase: TransferPhase, bytes: u64, total: Option<u64>) -> TransferInfo {
+    TransferInfo {
+        direction: TransferDirection::Download,
+        file_id: "guyu-staging/武动乾坤/武动乾坤 S07E01.mkv".into(),
+        file_name: "武动乾坤 S07E01.mkv".into(),
+        episode: Some(1),
+        bytes,
+        total,
+        rate: Some(17.0 * 1024.0 * 1024.0),
+        phase,
+    }
+}
+
+fn event(transfer: Option<TransferInfo>) -> TaskEvent {
+    let mut value = json!({"task_id": "1", "status": "running", "progress": 42, "at": 1});
+    if let Some(info) = transfer {
+        value["transfer"] = serde_json::to_value(info).expect("序列化传输信息");
+    }
+    serde_json::from_value(value).expect("事件反序列化")
+}
+
+#[test]
+fn transfer_samples_feed_the_progress_bar_instead_of_the_log() {
+    let sending = transfer(TransferPhase::Sending, 512, Some(1024));
+    assert_eq!(transfer_percent(&sending), 50);
+    assert!(
+        !should_log_event(&event(Some(sending))),
+        "逐秒采样只更新进度条"
+    );
+
+    let done = transfer(TransferPhase::Done, 1024, Some(1024));
+    assert_eq!(transfer_percent(&done), 100);
+    assert!(should_log_event(&event(Some(done))), "完成要留一条日志");
+    assert!(
+        should_log_event(&event(None)),
+        "没有传输信息的普通事件照常进日志"
+    );
+
+    let unknown = transfer(TransferPhase::Sending, 300, None);
+    assert_eq!(transfer_percent(&unknown), 0, "总量未知时不瞎猜百分比");
+}
 
 fn task(id: &str, status: RunStatus) -> TaskRow {
     TaskRow {
         id: id.to_owned(),
         title: format!("任务 {id}"),
         episodes: Vec::new(),
+        season: None,
         items: Vec::new(),
         kind: MediaKind::Movie,
         status,

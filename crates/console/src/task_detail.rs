@@ -46,6 +46,7 @@ enum DetailCommand {
 /// 草稿编辑面板的表单状态。
 struct DraftEditor {
     title: Entity<InputState>,
+    season: Entity<InputState>,
     episodes: Entity<InputState>,
     share_url: Entity<InputState>,
     profile: Entity<InputState>,
@@ -226,6 +227,15 @@ impl TaskDetail {
                     .default_value(episodes)
                     .placeholder("选填，如 203 或 1-5,7")
             }),
+            season: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(
+                        row.season
+                            .map(|season| season.to_string())
+                            .unwrap_or_default(),
+                    )
+                    .placeholder("选填，如 7")
+            }),
             share_url: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(row.share_url.clone().unwrap_or_default())
@@ -267,6 +277,15 @@ impl TaskDetail {
                 return;
             }
         };
+        let season =
+            match crate::workbench::state::parse_season_input(&editor.season.read(cx).value()) {
+                Ok(season) => season,
+                Err(error) => {
+                    editor.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            };
         let share_url = editor.share_url.read(cx).value().trim().to_owned();
         let profile = editor.profile.read(cx).value().trim().to_owned();
         let kind = editor.kind;
@@ -274,6 +293,7 @@ impl TaskDetail {
             title: Some(title),
             kind: Some(kind),
             episodes: Some(episodes.clone()),
+            season: Some(season),
             profile: (!profile.is_empty()).then_some(profile),
             decision_strategy: None,
             share_url: Some(share_url),
@@ -393,7 +413,12 @@ impl TaskDetail {
             return div().into_any_element();
         };
         let busy = editor.saving;
-        let kinds = [MediaKind::Tv, MediaKind::Movie, MediaKind::Anime];
+        let kinds = [
+            MediaKind::Tv,
+            MediaKind::Movie,
+            MediaKind::Anime,
+            MediaKind::Variety,
+        ];
         let mut kind_buttons = Vec::new();
         for kind in kinds {
             let selected = editor.kind == kind;
@@ -440,6 +465,7 @@ impl TaskDetail {
                     )
                     .child(h_flex().gap(px(6.)).children(kind_buttons)),
             )
+            .child(Input::new(&editor.season).id("draft-season").small())
             .child(Input::new(&editor.episodes).id("draft-episodes").small())
             .child(Input::new(&editor.share_url).id("draft-share").small())
             .child(Input::new(&editor.profile).id("draft-profile").small())
@@ -874,6 +900,10 @@ impl TaskDetail {
     fn render_meta(&self, row: &TaskRow, theme: WorkbenchTheme) -> impl IntoElement {
         let mut parts: Vec<AnyElement> = Vec::new();
         parts.push(div().child(media_kind_label(row.kind)).into_any_element());
+        if let Some(season) = row.season {
+            parts.push(meta_sep(theme).into_any_element());
+            parts.push(div().child(format!("第 {season} 季")).into_any_element());
+        }
         if !row.episodes.is_empty() {
             parts.push(meta_sep(theme).into_any_element());
             parts.push(
@@ -1481,6 +1511,7 @@ fn media_kind_label(kind: MediaKind) -> &'static str {
         MediaKind::Tv => "剧集",
         MediaKind::Movie => "电影",
         MediaKind::Anime => "动画",
+        MediaKind::Variety => "综艺",
     }
 }
 

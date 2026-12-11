@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ErrorObject;
 
@@ -16,6 +16,8 @@ pub enum MediaKind {
     Movie,
     /// 动画。
     Anime,
+    /// 综艺。
+    Variety,
 }
 
 impl MediaKind {
@@ -25,6 +27,7 @@ impl MediaKind {
             MediaKind::Tv => "tv",
             MediaKind::Movie => "movie",
             MediaKind::Anime => "anime",
+            MediaKind::Variety => "variety",
         }
     }
 
@@ -34,6 +37,7 @@ impl MediaKind {
             "tv" => Some(MediaKind::Tv),
             "movie" => Some(MediaKind::Movie),
             "anime" => Some(MediaKind::Anime),
+            "variety" => Some(MediaKind::Variety),
             _ => None,
         }
     }
@@ -613,6 +617,9 @@ pub struct TaskRow {
     /// 任务目标集号集合。没有指定集号时宿主省略此字段。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,
+    /// 任务目标季；第 1 季与未指定都省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u32>,
     /// 分集状态，缺省时没有分集条目。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<EpisodeItem>,
@@ -712,6 +719,9 @@ pub struct CreateTaskRequest {
     /// 省略或传空数组都表示没有指定集号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub episodes: Vec<u32>,
+    /// 目标季；缺省表示第 1 季。集号是这一季内的集号，媒体库放在 `Season {season}` 下。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u32>,
     /// 指定决策策略扩展名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_strategy: Option<String>,
@@ -741,6 +751,13 @@ pub struct UpdateTaskRequest {
     /// 任务目标集号集合。缺省保持原值；`[]` 表示清空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodes: Option<Vec<u32>>,
+    /// 目标季。缺省保持原值；`null` 表示清空回第 1 季。
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub season: Option<Option<u32>>,
     /// 方案名；缺省保持创建时的快照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -756,6 +773,16 @@ pub struct UpdateTaskRequest {
     /// 强制重新下载。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
+}
+
+/// 区分「字段缺省」与「显式传 null」：`Option<Option<T>>` 默认把 null 当成缺省，
+/// 这里保留 null，让补丁可以用 `null` 表达清空。
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
 /// 批量修改元素允许写入的字段。状态机字段必须走 `/retry`、`/cancel` 等命令。

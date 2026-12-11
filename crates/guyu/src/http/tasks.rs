@@ -19,7 +19,7 @@ use guyu_api::{
 pub use guyu_api::{Page, TaskRow as TaskView};
 use guyu_core::{
     Candidate, EpisodeItem, ItemStatus, MediaKind, RunStatus, ScheduleStatus, TaskRequest,
-    run_status,
+    run_status, split_season_suffix,
 };
 
 use crate::{
@@ -39,6 +39,7 @@ const MAX_LIMIT: usize = 100;
 const MAX_BATCH_ITEMS: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_EPISODE: u32 = 9999;
+const MAX_SEASON: u32 = 99;
 
 fn task_status(record: &TaskRecord) -> RunStatus {
     let items = if record.items.is_empty() {
@@ -78,6 +79,7 @@ impl From<&TaskRecord> for TaskView {
             id: record.id.clone(),
             title: record.req.title.clone(),
             episodes: record.req.episodes.clone(),
+            season: record.req.season,
             items: if record.items.is_empty() {
                 episode_items(record)
             } else {
@@ -231,6 +233,8 @@ struct TaskCreate {
     /// 任务目标集号集合；省略或空数组表示未指定。
     #[serde(default)]
     episodes: Vec<u32>,
+    /// 任务目标季；省略时按标题里的季后缀推断，再缺省为第 1 季。
+    season: Option<u32>,
     decision_strategy: Option<String>,
     share_url: Option<String>,
     decision_params: Option<String>,
@@ -333,6 +337,7 @@ fn validate_create(
         TaskRequest {
             title,
             episodes,
+            season: create.season,
             kind,
             decision_strategy: create.decision_strategy,
             share_url: create.share_url,
@@ -344,8 +349,24 @@ fn validate_create(
 }
 
 /// 校验一份完整执行参数。创建、草稿编辑和开始前都走同一份校验。
+///
+/// 标题末尾的「第 X 季」在这里拆成季号并从标题里去掉：媒体库按 `Season 07` 分层，
+/// 剧名里再带季后缀会让目录重复表达同一件事。
 fn validate_request(mut req: TaskRequest) -> Result<TaskRequest, ApiError> {
-    req.title = validate_title(&req.title)?;
+    let (title, parsed_season) = split_season_suffix(&req.title);
+    req.title = validate_title(&title)?;
+    if req.season.is_none() {
+        req.season = parsed_season;
+    }
+    if let Some(season) = req.season
+        && !(1..=MAX_SEASON).contains(&season)
+    {
+        return Err(ApiError::unprocessable(
+            ErrorCode::InvalidField,
+            format!("season 必须在 1 到 {MAX_SEASON} 之间"),
+        )
+        .with_details(field_details("season", "超出有效范围")));
+    }
     req.episodes = normalize_episodes(std::mem::take(&mut req.episodes))?;
     if let Some(url) = req
         .share_url
@@ -404,6 +425,9 @@ fn merge_update(
     }
     if let Some(episodes) = patch.episodes {
         req.episodes = episodes;
+    }
+    if let Some(season) = patch.season {
+        req.season = season;
     }
     if let Some(strategy) = patch.decision_strategy {
         req.decision_strategy = strategy.filter(|value| !value.trim().is_empty());

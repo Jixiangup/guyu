@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use guyu_api::{RunStatus, TaskRow, TransferDirection, TransferInfo, TransferPhase};
+use guyu_api::{RunStatus, TaskEvent, TaskRow, TransferDirection, TransferInfo, TransferPhase};
 use time::{OffsetDateTime, UtcOffset};
 
 /// 左侧任务列表的状态筛选。
@@ -96,6 +96,21 @@ pub fn parse_episodes_input(raw: &str) -> Result<Vec<u32>, String> {
         return Err("一次最多输入 100 集".to_string());
     }
     Ok(episodes)
+}
+
+/// 解析草稿表单里的季输入：留空表示不指定，宿主按第 1 季处理。
+pub fn parse_season_input(raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("季 {trimmed:?} 不是整数"))?;
+    if !(1..=99).contains(&value) {
+        return Err(format!("季号 {value} 超出 1 到 99"));
+    }
+    Ok(Some(value))
 }
 
 fn parse_episode(raw: &str) -> Result<u32, String> {
@@ -772,6 +787,28 @@ pub fn format_transfer(info: &TransferInfo) -> String {
 impl LogRecord for TaskLogEntry {
     fn id(&self) -> u64 {
         self.id
+    }
+}
+
+/// 这条事件是否值得写进日志。
+///
+/// 传输采样每秒一条，只更新底部进度条；开始传输、数据发完、完成与失败仍然留痕。
+pub fn should_log_event(event: &TaskEvent) -> bool {
+    event
+        .transfer
+        .as_ref()
+        .is_none_or(|info| info.phase != TransferPhase::Sending)
+}
+
+/// 传输百分比：总量未知时按 0 显示，收尾阶段按 100 显示。
+pub fn transfer_percent(info: &TransferInfo) -> u8 {
+    match info.phase {
+        TransferPhase::Sent | TransferPhase::Done => 100,
+        TransferPhase::Sending => info
+            .total
+            .filter(|total| *total > 0)
+            .map(|total| (info.bytes.min(total) * 100 / total) as u8)
+            .unwrap_or(0),
     }
 }
 
