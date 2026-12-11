@@ -97,7 +97,8 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 201 --strategy auto
 flowchart TD
   A[补全任务] --> B[metadata-tmdb<br/>查已播出的集]
   B --> C[对比媒体库<br/>算出缺集]
-  C -->|没有缺集| D[done：已是最新]
+  C -->|没有缺集且方案里没有发布步骤| D[done：已是最新]
+  C -->|没有缺集、方案里有发布步骤| D2[从本机已有文件续跑发布<br/>补齐媒体库缺集后 done]
   C --> E[取前 N 个缺集<br/>N = GUYU_COMPLETE_LIMIT]
   E --> F[按方案处理本批缺集]
   F --> G[按各集结果汇总任务状态]
@@ -110,6 +111,7 @@ flowchart TD
 2. **算缺集**：已播出的集号，减去 `MEDIA_ROOT` 下 `tv/<title>/Season 01` 里已经有的集号（按文件名识别，不看扩展名）。
 3. **限量**：缺集按集号升序，**只取前 `GUYU_COMPLETE_LIMIT` 个**（默认 10，每集约 1 到 2 GB）。缺得更多就再提交一次。
 4. **处理本批缺集**。扩展接收同一任务中的集号列表。部分集成功又有失败时，任务为 `partial`。
+5. **本机没有缺集时**：方案里没有发布步骤（宿主本机就是媒体库）直接 `done`，消息是「已是最新」；有发布步骤时还要把本机已整理的文件重新走一遍发布与索引，远端媒体库里缺失或没传完的集会被补齐，确认全部索引后才 `done`。这样远端媒体库和本机副本能重新对齐，不会因为本机文件还在就误报「已是最新」。
 
 没有安装 metadata 扩展时，不带集号的 `tv`/`anime` 任务会被直接拒绝（HTTP 返回 422 `episode_required`，命令行报错）。装了扩展但没配 `TMDB_API_KEY` 时，任务以 `failed` 结束，`error` 是 `未配置 TMDB_API_KEY`，不会转存任何东西。
 
@@ -209,7 +211,7 @@ flowchart TD
 
 `open-api-drive.quark.cn` 上的请求带 `x-pan-client-id`、`x-pan-tm`、`x-pan-token`（`sha256("METHOD&path&毫秒时间戳&sign_key")`）和 `Authorization: Bearer <access_token>`；分享详情走 `drive-pc.quark.cn` 的网盘接口，不签名，只带 `Authorization`。两类请求的查询参数里都有 `req_id`、`access_token`、`device_id`。签名用的客户端标识是官方 Skill 1.0.26 里分发的第三方 agent 身份，不是用户凭据。
 
-分类目录名：`tv` 是 `电视剧`，`anime` 是 `动画`，`movie` 是 `电影`。配置了 `QUARK_STAGE_FID` 时，返回给下载端的路径前缀不是写死的 `staging`，而是先用 `GET /open/v1/file/info` 读出该 fid 的真实目录名，再逐级向上拼到根目录，所以像 `/guyu-staging/电视剧/…` 或嵌套目录都能对上 OpenList 里的实际路径。
+分类目录名：`tv` 是 `电视剧`，`anime` 是 `动画`，`movie` 是 `电影`，`variety` 是 `综艺`。配置了 `QUARK_STAGE_FID` 时，返回给下载端的路径前缀不是写死的 `staging`，而是先用 `GET /open/v1/file/info` 读出该 fid 的真实目录名，再逐级向上拼到根目录，所以像 `/guyu-staging/电视剧/…` 或嵌套目录都能对上 OpenList 里的实际路径。
 
 **选文件的规则**（这是最关键的一步）：
 
@@ -274,6 +276,8 @@ flowchart TD
 
 `PUBLISH_OPENLIST_ROOT` 指向的必须是 OpenList 里**可写**的 Local 存储，且它的根目录就是 Jellyfin 的媒体库根。上传的总超时是 4 小时。
 
+发布步骤是幂等的：远端已存在且大小一致的文件直接跳过，大小不一致（上次没传完）或缺失的才重新上传。任务在整理/发布阶段被打断后重试、或补全任务发现本机已齐全时，宿主会把 `MEDIA_ROOT` 里已整理的文件链接回暂存目录，从发布步骤续跑，不重新下载。
+
 ## 10. 通知 Jellyfin
 
 - **扩展**：`notifier-jellyfin`，需要 `JELLYFIN_URL`、`JELLYFIN_API_KEY`，可选 `JELLYFIN_MEDIA_ROOT`。
@@ -294,7 +298,7 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 
 - 全部成功时，任务 `status` 为 `done`。部分集成功、部分集失败时为 `partial`，可在 `items` 中查看失败集和原因。
 - 整步失败时，任务为 `failed`，未完成的集记录该步的失败原因。
-- `POST /api/v1/tasks/{id}/retry` 接受 `failed` 和已结束的 `partial` 任务。重试只处理失败集，保留已完成集的结果。
+- `POST /api/v1/tasks/{id}/retry` 接受 `failed` 和已结束的 `partial` 任务。重试只处理失败集，保留已完成集的结果。任务在整理/发布阶段被打断时，重试会从本机 `MEDIA_ROOT` 里已整理的文件续跑发布，不重新转存或下载。
 - `POST /api/v1/tasks/{id}/cancel`：未结束的任务会变成 `cancelled`，工作线程发现后停止；已结束的返回 `409`；对已取消的任务重复调用是幂等的。
 - `DELETE /api/v1/tasks/{id}`：软删除，未结束的会先取消；任务不存在也返回 `204`。
 
@@ -314,7 +318,7 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 - 转存失败时不会自动换下一个候选，可查看失败原因并重试失败集，或指定分享创建新任务。
 - 不做季换算，只认第一季的 `S01E…` 编号和累计集号。
 - 补全任务的元数据只用于算缺集，不参与「选哪个分享」；同批缺集共享任务的搜索与决策。
-- 缺集只对照 `MEDIA_ROOT` 这台机器上的媒体库；如果 Jellyfin 里有、但宿主本机的 `MEDIA_ROOT` 里没有，会被当成缺集重新补。
+- 缺集只对照 `MEDIA_ROOT` 这台机器上的本机副本；如果 Jellyfin 里有、但宿主本机的 `MEDIA_ROOT` 里没有，会被当成缺集重新补。配了发布步骤时，发布步骤会再核对远端文件大小并补齐缺失或没传完的集，但「哪些集算缺」仍按本机文件判断。
 - 元数据只看 TMDb 第一季的累计集号，多季编号的剧还没处理。
 - 查看分享内容有次数上限（15 个分享、命中 4 个就停），候选特别多时靠后的不会被检查。
 - 经 HTTP 提交后走完整流水线，重构后还没用真实凭据重跑（提交、4xx 与失败传播已验证）；本页的接口与参数是按代码和 2026-12-10 的协议核对整理的。

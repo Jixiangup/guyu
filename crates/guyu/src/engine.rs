@@ -560,12 +560,23 @@ impl Engine {
             return Ok(());
         }
         if is_completion(&record.req) {
-            if !self.run_completion(id, &record.req, snapshot)? {
+            if !self.run_completion(id, &record, snapshot)? {
                 return Ok(());
             }
             record = self.reload(id)?;
             if record.schedule.is_terminal() || record.schedule == ScheduleStatus::Parked {
                 return Ok(());
+            }
+        }
+        // 分集都转存完了，任务却在入库/发布前被重试或重启打断：整理结果还留在本机媒体库，
+        // 直接续跑发布和索引，不要因为「没有待处理分集」把整个任务判失败。
+        if record.published_files.is_empty()
+            && record.completed_step.is_none()
+            && remaining_episodes(&record, &record.req).is_empty()
+        {
+            let episodes = task_episodes(&record.req);
+            if !episodes.is_empty() && self.prepare_republish(id, &record, snapshot, &episodes)? {
+                record = self.reload(id)?;
             }
         }
         let profile = record.profile.clone();
@@ -1335,16 +1346,76 @@ impl Engine {
         Ok(output)
     }
 
+    /// 从本机媒体库重建待发布文件，供「本机已有、只差发布」的任务续跑。
+    ///
+    /// 分集在被打断前已经下载并整理进 `MEDIA_ROOT`；发布步骤本身幂等（远端大小一致就跳过），
+    /// 所以把完成位置前移到下载步骤，只重跑整理、发布和索引，不必重新下载几个 GB。
+    /// 上传能力只能读暂存目录，这里把媒体库文件硬链接回暂存目录（同一文件系统零拷贝）。
+    ///
+    /// 返回 `false` 表示方案里没有可续跑的发布步骤，或本机文件不足以重建全部目标集。
+    fn prepare_republish(
+        &self,
+        id: &str,
+        record: &TaskRecord,
+        snapshot: &ExtensionSnapshot,
+        episodes: &[u32],
+    ) -> Result<bool> {
+        if episodes.is_empty() {
+            return Ok(false);
+        }
+        let Some((download_index, download_step)) = republish_anchor(&record.profile, snapshot)
+        else {
+            return Ok(false);
+        };
+        let season = record.req.effective_season();
+        let have = local_episodes(&self.config().media_root, &record.req.title, season)?;
+        let staging = self.config().staging_dir.clone();
+        let mut files = Vec::with_capacity(episodes.len());
+        for episode in episodes {
+            let Ok(number) = u16::try_from(*episode) else {
+                return Ok(false);
+            };
+            let Some(source) = have.get(&number) else {
+                return Ok(false);
+            };
+            let size = std::fs::metadata(source)
+                .with_context(|| format!("无法读取媒体库文件 {}", source.display()))?
+                .len();
+            let name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .with_context(|| format!("媒体库文件名无效:{}", source.display()))?;
+            let relative = Path::new(".republish").join(&record.req.title).join(name);
+            stage_republish_source(&staging, source, &relative, size)?;
+            files.push(DownloadedFile {
+                path: relative_artifact_path(&staging.join(&relative), &staging)?,
+                size,
+            });
+        }
+        self.state.set_local_files(id, &files)?;
+        self.state
+            .checkpoint_step(id, download_index, &download_step)?;
+        info!(
+            "任务 {id} 续跑发布：本机已有 {} 集，跳过下载与转存",
+            files.len()
+        );
+        Ok(true)
+    }
+
     /// 补全任务：查元数据算出缺哪些集，写进这一个任务，然后走同一条方案。
     ///
     /// 不再为每一集建子任务。一次最多处理 [`Config::complete_limit`] 集，剩下的留在完成消息里。
     /// 返回 `true` 表示缺集已写好，调用方应继续执行同一份快照里的方案步骤。
+    ///
+    /// 本机没有缺集时不再直接判完成：配了发布步骤的部署里，媒体库在另一台机器上，
+    /// 本机齐全只说明副本还在，「已是最新」必须经过发布步骤的远端核对与索引验证。
     fn run_completion(
         &self,
         id: &str,
-        req: &TaskRequest,
+        record: &TaskRecord,
         snapshot: &ExtensionSnapshot,
     ) -> Result<bool> {
+        let req = &record.req;
         self.update(
             id,
             ScheduleStatus::Running,
@@ -1389,6 +1460,24 @@ impl Engine {
             missing.len()
         );
         if missing.is_empty() {
+            // 本机文件齐全只说明整理完的副本还在；发布步骤的远端核对能发现媒体库里
+            // 缺失或没传完的集，所以有发布步骤时仍要再走一遍发布与索引。
+            if !info.aired.is_empty()
+                && self.prepare_republish(id, record, snapshot, &info.aired)?
+            {
+                let msg = format!("本机已有全部 {} 集，核对媒体库并补齐缺集", info.aired.len());
+                self.update(
+                    id,
+                    ScheduleStatus::Running,
+                    10,
+                    Some(&msg),
+                    None,
+                    None,
+                    None,
+                )?;
+                info!("任务 {id} 补全《{}》:本机已齐全，核对发布与索引", req.title);
+                return Ok(true);
+            }
             let msg = if info.aired.is_empty() {
                 "元数据里还没有已播出的集".to_string()
             } else {
@@ -1662,6 +1751,53 @@ fn step_progress(index: usize, total: usize) -> (u8, u8) {
     let start = (index * 100 / total) as u8;
     let end = (((index + 1) * 100 / total) as u8).saturating_sub(1);
     (start, end.max(start))
+}
+
+/// 可以续跑发布的位置：把本机文件发到媒体库的发布步骤，以及紧挨在它前面的下载步骤。
+///
+/// 标准方案的 `publisher-*`（`local-files` → `library-files`）紧跟在下载步骤后面；
+/// 只有这种相邻关系才能用本机媒体库文件补回下载步骤的产物，方案自定义成别的顺序时不猜。
+fn republish_anchor(profile: &Profile, snapshot: &ExtensionSnapshot) -> Option<(usize, String)> {
+    let publish_index = profile.steps.iter().position(|step| {
+        step_names(step).iter().any(|name| {
+            snapshot.get(name).is_some_and(|extension| {
+                let declaration = &extension.manifest.declaration;
+                (declaration.input, declaration.output)
+                    == (ArtifactKind::LocalFiles, ArtifactKind::LibraryFiles)
+            })
+        })
+    })?;
+    let download_index = publish_index.checked_sub(1)?;
+    let download_step = profile.steps.get(download_index)?;
+    let name = step_names(download_step).first().copied()?;
+    let extension = snapshot.get(name)?;
+    if extension.manifest.declaration.output != ArtifactKind::LocalFiles {
+        return None;
+    }
+    Some((download_index, name.to_string()))
+}
+
+/// 把媒体库里的成品链接回暂存目录：发布扩展只能读暂存目录。
+///
+/// 优先硬链接，跨文件系统或文件系统不支持时退化为复制；同名暂存文件大小一致时直接复用。
+fn stage_republish_source(staging: &Path, source: &Path, relative: &Path, size: u64) -> Result<()> {
+    let target = staging.join(relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建发布暂存目录 {}", parent.display()))?;
+    }
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        if metadata.len() == size {
+            return Ok(());
+        }
+        std::fs::remove_file(&target).context("无法替换发布暂存文件")?;
+    }
+    match std::fs::hard_link(source, &target) {
+        Ok(()) => Ok(()),
+        Err(_) => std::fs::copy(source, &target)
+            .with_context(|| format!("无法把 {} 复制回暂存目录", source.display()))
+            .map(|_| ()),
+    }
 }
 
 fn direct_candidate(request: &TaskRequest) -> Option<Candidate> {

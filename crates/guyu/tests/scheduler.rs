@@ -1,4 +1,4 @@
-use std::{fs, sync::Arc, time::Duration};
+use std::{collections::HashMap, fs, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use guyu_core::{
@@ -179,6 +179,149 @@ fn retry_resume_does_not_organize_an_already_finished_episode() -> Result<()> {
             .iter()
             .all(|item| item.status == ItemStatus::Done)
     );
+    Ok(())
+}
+
+/// 一套带发布步骤的测试方案：搜索/下载/发布/通知四步都用可加载但不执行的测试组件。
+fn publish_engine(directory: &std::path::Path) -> Result<Engine> {
+    let extensions = directory.join("extensions");
+    for (name, kind, input, output, accepts) in [
+        ("find-fixture", "search", "query", "candidates", ""),
+        (
+            "load-fixture",
+            "downloader",
+            "remote-files",
+            "local-files",
+            "\naccepts: [quark]\n",
+        ),
+        (
+            "deliver-fixture",
+            "publisher",
+            "local-files",
+            "library-files",
+            "",
+        ),
+        ("notify-fixture", "notifier", "library-files", "indexed", ""),
+    ] {
+        let folder = extensions.join(name);
+        fs::create_dir_all(&folder)?;
+        fs::write(
+            folder.join("manifest.yaml"),
+            format!(
+                "name: {name}\nlabel: 测试扩展\nabi: {}\nkind: {kind}\ninput: {input}\noutput: {output}\n{accepts}",
+                guyu_core::ABI
+            ),
+        )?;
+        fs::write(
+            folder.join("test.wasm"),
+            include_str!("fixtures/extension-http.wat"),
+        )?;
+    }
+    let mut config = Config::from_envs(HashMap::from([(
+        "EXTENSIONS_DIR".into(),
+        extensions.to_string_lossy().into_owned(),
+    )]))?;
+    config.staging_dir = directory.join("staging");
+    config.media_root = directory.join("library");
+    fs::create_dir_all(&config.staging_dir)?;
+    let state = Arc::new(State::open_in_memory()?);
+    let registry = Arc::new(ExtensionRegistry::load(&config, state.clone())?);
+    let engine = Engine::new(config, state, registry);
+    let saved = Profile::parse(
+        "name: 发布续跑\nsteps: [find-fixture, load-fixture, deliver-fixture, notify-fixture]\n",
+    )?;
+    engine.state.save_profile(&saved, true)?;
+    Ok(engine)
+}
+
+#[test]
+fn retry_resumes_publishing_from_the_local_library() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = publish_engine(directory.path())?;
+    let request = series();
+    let library = season_dir(
+        &directory.path().join("library"),
+        &request.title,
+        request.effective_season(),
+    );
+    fs::create_dir_all(&library)?;
+    for episode in [1u16, 2] {
+        fs::write(
+            library.join(format!("雨季 S01E{episode:02}.mp4")),
+            b"episode",
+        )?;
+    }
+    let id = create_queued(&engine.state, &request)?;
+    // 模拟发布前被打断后重试：分集都转存完成，步骤位置与本机文件都被重试清空。
+    for episode in [1, 2] {
+        engine.state.set_episode_result(&id, episode, false, None)?;
+    }
+    engine.mark_failed(&id, "发布时进程退出")?;
+    let retried = engine.retry_task(&id)?;
+    assert!(retried.local_files.is_empty());
+
+    let error = engine.run_task(&id).expect_err("测试组件在发布时 trap");
+    let message = format!("{error:#}");
+    assert!(message.contains("deliver-fixture"), "{message}");
+    assert!(!message.contains("无法执行的端口"), "{message}");
+
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert_eq!(
+        record.completed_step,
+        Some(1),
+        "应从发布步骤续跑，而不是重新搜索"
+    );
+    assert_eq!(record.local_files.len(), 2);
+    assert_eq!(
+        record
+            .local_files
+            .iter()
+            .map(|file| file.size)
+            .collect::<Vec<_>>(),
+        vec![7, 7]
+    );
+    assert!(
+        record
+            .local_files
+            .iter()
+            .all(|file| file.path.starts_with(".republish/")),
+        "{:?}",
+        record.local_files
+    );
+    assert!(record.published_files.is_empty());
+    assert!(directory.path().join("staging").join(".republish").is_dir());
+    Ok(())
+}
+
+#[test]
+fn retry_does_not_republish_when_the_local_library_is_incomplete() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = publish_engine(directory.path())?;
+    let request = series();
+    let library = season_dir(
+        &directory.path().join("library"),
+        &request.title,
+        request.effective_season(),
+    );
+    fs::create_dir_all(&library)?;
+    fs::write(library.join("雨季 S01E01.mp4"), b"episode")?;
+    let id = create_queued(&engine.state, &request)?;
+    for episode in [1, 2] {
+        engine.state.set_episode_result(&id, episode, false, None)?;
+    }
+    engine.mark_failed(&id, "发布时进程退出")?;
+    engine.retry_task(&id)?;
+
+    let error = engine
+        .run_task(&id)
+        .expect_err("缺少第 2 集时不能假装能续跑");
+    assert!(
+        format!("{error:#}").contains("没有可继续处理的分集"),
+        "{error:#}"
+    );
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert!(record.local_files.is_empty());
+    assert_eq!(record.completed_step, None);
     Ok(())
 }
 

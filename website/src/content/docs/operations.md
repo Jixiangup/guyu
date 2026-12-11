@@ -42,6 +42,12 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
 
 ## 常见问题
 
+### 补全任务说「已是最新」，但 Jellyfin 里缺集或某集明显偏小
+
+本机 `MEDIA_ROOT` 里的副本和 Jellyfin 的媒体库是两份数据：补全任务只按本机副本判断「有没有这一集」，不核对远端。发布步骤结束前如果进程被打断（关掉控制台、宿主重启、上传连接断开），远端可能只传了一半或最后一集没传，而本机副本是完整的。
+
+处理：再提交一次同一个补全任务，或对失败的任务点重试。方案里有发布步骤时，宿主会把本机已整理的文件重新核对远端：大小一致就跳过，没传完或缺失的会重新上传，再通知 Jellyfin 扫描并等索引确认；远端大小不一致也会在这一步被发现。如果本机副本本身也缺，带 `force` 重新下载。
+
 ### `doctor` 报告 0 个扩展
 
 `dist/extensions/` 是空的。先跑 `./scripts/build-extensions.sh`。如果脚本报 `wasm-tools: command not found`，`cargo install wasm-tools`；如果报 target 不存在，`rustup target add wasm32-unknown-unknown`。

@@ -1344,6 +1344,34 @@ impl State {
         }
     }
 
+    /// 把完成位置前移到 `index`：`index` 这一步的产物由本机已有文件补齐，
+    /// 后续步骤从 `index + 1` 继续。
+    ///
+    /// 用于任务在整理/发布阶段被打断后的重试：分集已经下载并入库，重做下载没有意义。
+    ///
+    /// # Errors
+    ///
+    /// 任务不存在返回 [`TaskError::NotFound`]；任务已结束或已取消返回 [`TaskError::Finished`]。
+    pub fn checkpoint_step(&self, id: &str, index: usize, step: &str) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE tasks SET completed_step = ?2, step_index = ?2, step = ?3,
+             step_label = NULL, updated_at = ?4
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND schedule NOT IN ('done', 'failed', 'cancelled')",
+            params![id_num, index, step, now_ms()],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            match Self::schedule_of(&conn, id_num)? {
+                Some(_) => Err(TaskError::Finished),
+                None => Err(TaskError::NotFound),
+            }
+        }
+    }
+
     /// 原子记录当前步骤的产物和完成位置，后续步骤直接从这批产物续跑。
     ///
     /// # Errors
