@@ -2643,6 +2643,7 @@ impl Render for WorkbenchApp {
             .on_action(
                 cx.listener(|view, _: &NewTaskShortcut, window, cx| view.new_task(window, cx)),
             )
+            .on_action(cx.listener(|view, _: &OpenSettings, _window, cx| view.open_settings(cx)))
             .on_action(
                 cx.listener(|view, _: &DismissOverlay, window, cx| {
                     view.dismiss_overlay(window, cx)
@@ -2742,29 +2743,39 @@ impl WorkbenchApp {
                 )
                 .child(div().flex_1())
                 .child(
-                    div().w(px(420.)).min_w(px(160.)).flex_shrink(1.0).child(
-                        Button::new("palette-trigger")
-                            .ghost()
-                            .w_full()
-                            .h(px(24.))
-                            .px(px(8.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.surface)
-                            .text_color(theme.muted)
-                            .text_size(FONT_META)
-                            .icon(IconName::Search)
-                            .label("搜索任务、扩展或运行命令")
-                            .tooltip("命令面板  ⌘K")
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.toggle_palette(window, cx)),
-                            ),
-                    ),
+                    // 标题栏整条是窗口拖动区（Windows 上是 HTCAPTION），鼠标事件到不了里面
+                    // 的按钮；occlude 把按钮占的这片区域从拖动区里挖出来。
+                    div()
+                        .id("titlebar-palette")
+                        .occlude()
+                        .w(px(420.))
+                        .min_w(px(160.))
+                        .flex_shrink(1.0)
+                        .child(
+                            Button::new("palette-trigger")
+                                .ghost()
+                                .w_full()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.surface)
+                                .text_color(theme.muted)
+                                .text_size(FONT_META)
+                                .icon(IconName::Search)
+                                .label("搜索任务、扩展或运行命令")
+                                .tooltip("命令面板  ⌘K")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.toggle_palette(window, cx)
+                                })),
+                        ),
                 )
                 .child(div().flex_1())
                 .child(
                     h_flex()
+                        .id("titlebar-actions")
+                        .occlude()
                         .flex_shrink_0()
                         .gap(px(2.))
                         .child(
