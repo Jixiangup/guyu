@@ -117,7 +117,7 @@ pub struct XzRequest {
 
 /// 用法提示，解析失败与 `/help` 共用。
 pub const USAGE: &str =
-    "用法：/xz 剧名 [集数或区间] [tv|movie|anime] [force] [分享链接]\n例如：/xz 凡人修仙传 1-5";
+    "用法：/xz 剧名 [集数或区间] [tv|movie|anime|variety] [force] [分享链接]\n例如：/xz 凡人修仙传 1-5";
 
 /// 解析 `/xz 剧名 [集数或区间] [tv|movie|anime] [force] [分享链接]`。
 ///
@@ -309,7 +309,7 @@ async fn show_help(context: Context<AppState>) -> anyhow::Result<()> {
 pub const HELP_TEXT: &str = "\
 谷雨点播机器人
 
-/xz 剧名 [集数或区间] [tv|movie|anime] [force] [分享链接] —— 下载
+/xz 剧名 [集数或区间] [tv|movie|anime|variety] [force] [分享链接] —— 下载
     例如 /xz 凡人修仙传 1-5（一次最多 100 集）
     不带集数 = 补全缺集
     末尾加 force = 强制重新下载替换已有集

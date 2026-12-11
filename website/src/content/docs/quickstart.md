@@ -108,7 +108,7 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto
 on-demand <剧名> [集号或区间，如 203 / 1-5]
   --strategy <user-choice|auto|ai>   覆盖方案中的决策步骤
   --link <分享链接>                  跳过搜索，直接处理这个链接
-  --kind <tv|movie|anime>            媒体类型，缺省由 server 按 ANIME_TITLES 判断
+  --kind <tv|movie|anime|variety>    媒体类型，缺省由 server 按 ANIME_TITLES 判断
   --url <server 地址>                缺省用 GUYU_LISTEN_ADDR
 ```
 
