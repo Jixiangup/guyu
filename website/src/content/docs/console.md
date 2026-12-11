@@ -36,14 +36,15 @@ export GUYU_API_KEY="$(openssl rand -hex 16)"
 docker compose -f packaging/compose.yaml --profile console up -d
 ```
 
-若只需要生成静态文件，使用 Rust 1.100 或更新版本，并安装与锁文件一致的 `wasm-bindgen-cli`。从仓库根目录执行以下命令。产物在 `dist/console/`，静态服务器需要以 `application/wasm` 提供 WASM 文件，并同源转发 `/api/v1/` 给 Guyu。
+若只需要生成静态文件，使用 Rust 1.100 或更新版本，并安装与锁文件一致的 `wasm-bindgen-cli`。从仓库根目录执行以下命令，产物在 `dist/console/`，可以交给自己的静态服务器；该服务器需要以 `application/wasm` 提供 WASM 文件，并同源转发 `/api/v1/` 给 Guyu。
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.130
-cargo build --release -p console --lib --target wasm32-unknown-unknown
-./scripts/build-console-web.sh
+cargo xtask build-console-web
 ```
+
+日常本地预览不需要 Docker：`cargo xtask console-web` 先完成上面的构建，再在 `http://127.0.0.1:8080` 托管页面并把 `/api/v1/` 代理到 `http://127.0.0.1:5266`。用 `--server` 指向其它宿主，用 `--port` 换本地端口，用 `--no-build` 复用已有产物。浏览器版从页面所在源请求宿主，所以本地预览必须走这条同源代理，直接打开 `index.html` 无法连接宿主。
 
 原始 WASM 直接产出 `target/wasm32-unknown-unknown/release/console.wasm`（控制台包的库目标名是 `console`，不发布到 crates.io）；`wasm-bindgen` 生成的浏览器产物在 `dist/console/wasm/console.js` 与 `console_bg.wasm`。
 

@@ -11,6 +11,8 @@ members = [
     "crates/cli",
     "crates/console",
     "crates/telegram-bot",
+    # 仓库的构建与本地开发命令（cargo xtask），不随默认构建编译。
+    "xtask",
     "extensions/search-pansou",
     "extensions/validator-pansou",
     "extensions/decider-user-choice",

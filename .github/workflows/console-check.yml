@@ -6,6 +6,8 @@ on:
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'crates/**'
+      - 'xtask/**'
+      - '.cargo/**'
       - 'scripts/check-crate-boundaries.py'
       - 'scripts/check-api-contract.py'
       - 'scripts/api-contract-allowlist.json'
@@ -17,6 +19,8 @@ on:
       - 'Cargo.*'
       - 'rust-toolchain.toml'
       - 'crates/**'
+      - 'xtask/**'
+      - '.cargo/**'
       - 'scripts/check-crate-boundaries.py'
       - 'scripts/check-api-contract.py'
       - 'scripts/api-contract-allowlist.json'
@@ -63,3 +67,5 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check --locked -p console --lib --target wasm32-unknown-unknown
+      - name: 测试本地开发命令
+        run: cargo test --locked -p xtask

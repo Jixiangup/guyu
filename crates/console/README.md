@@ -19,6 +19,6 @@
 - 连接记录（名称、地址、API Key）只保存在当前进程内存，不写入偏好文件或日志；设置窗口与磁盘偏好里只有界面外观。
 - 需要时给 `cargo run -p console` 设置 `GUYU_CONSOLE_ORIGIN` 与 `GUYU_CONSOLE_API_KEY`，启动后直接进工作台并自动连接；不设置则先走首次连接窗口。
 
-控制台包不发布到 crates.io（`publish = false`），WASM 库目标名是 `console`。原始 WASM 直接用 `cargo build --release -p console --lib --target wasm32-unknown-unknown` 生成 `target/wasm32-unknown-unknown/release/console.wasm`；浏览器产物仍由 `./scripts/build-console-web.sh` 经 `wasm-bindgen` 生成到 `dist/console/wasm/`。
+控制台包不发布到 crates.io（`publish = false`），WASM 库目标名是 `console`。原始 WASM 直接用 `cargo build --release -p console --lib --target wasm32-unknown-unknown` 生成 `target/wasm32-unknown-unknown/release/console.wasm`；浏览器产物由 `cargo xtask build-console-web` 经 `wasm-bindgen` 生成到 `dist/console/wasm/`（`./scripts/build-console-web.sh` 是同一命令的入口）。想在本地直接看浏览器版，从仓库根运行 `cargo xtask console-web`：先完成构建，再在 `http://127.0.0.1:8080` 托管页面，并把 `/api/v1/` 同源代理到 `http://127.0.0.1:5266`；用 `--server` 指向其它宿主，用 `--port` 换端口，用 `--no-build` 复用已有产物。命令细节见 `xtask/README.md`。
 
 控制台连接宿主后订阅扩展目录事件流，每次收到完整快照并按 `(instance_id, revision)` 去重；安装或本地发布扩展成功后扩展列表与侧栏入口自动更新，无需刷新页面。目录事件流断开时扩展页显示自动重连状态，重连后恢复实时目录。扩展页把「刷新列表」与「重新加载扩展」分开：前者只按当前目录版本重读列表，后者调用 `POST /api/v1/extensions/reload` 并复核目录版本。
