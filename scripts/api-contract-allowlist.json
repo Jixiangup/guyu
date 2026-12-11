@@ -2,51 +2,6 @@
   "_说明": "契约检查的放行清单，见 .agents/rules/api-contract.md。debt 是临时欠账：必须有 reason 和 issue，只减不增；exempt 是设计例外：必须写清为何检查不适用。条目按「检查名:定位键」精确匹配，修复后要删掉对应条目，脚本会报失效。",
   "debt": [
     {
-      "id": "schema-types:components.schemas.BatchUpdateItem",
-      "reason": "批量更新元素尚无共享类型，宿主在 handler 里用 serde_json::Value 解析",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.BatchItemResult",
-      "reason": "批量响应元素是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.BatchSummary",
-      "reason": "批量摘要计数是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.BatchResult",
-      "reason": "批量响应外层是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.WebhookCreate",
-      "reason": "webhook 创建请求是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.Webhook",
-      "reason": "webhook 视图是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.ConfigTestRequest",
-      "reason": "配置连通性测试请求是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.ConfigTestResponse",
-      "reason": "配置连通性测试响应是宿主私有 struct，尚未进 guyu-api",
-      "issue": "#13"
-    },
-    {
-      "id": "schema-types:components.schemas.ErrorCode",
-      "reason": "错误 code 在宿主仍用 &'static str 构造，没有共享枚举；按类型建模应补 enum",
-      "issue": "#13"
-    },
-    {
       "id": "dto-fields:components.schemas.TaskCreate.profile",
       "reason": "文档和宿主都接受 profile，但 guyu_api::CreateTaskRequest 还没有该字段，客户端无法指定方案",
       "issue": "#14"

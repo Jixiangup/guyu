@@ -21,8 +21,8 @@ use gpui_kit::{
     px,
 };
 use guyu_api::{
-    CAP_HTTP_FETCH, CapabilityRequest, ConfigField, ConfigValueType, ExtensionDeclaration, Grant,
-    validate_grant,
+    CAP_HTTP_FETCH, CapabilityRequest, ConfigField, ConfigValueType, ErrorCode,
+    ExtensionDeclaration, Grant, validate_grant,
 };
 use serde_json::{Map, Number, Value};
 
@@ -1870,7 +1870,7 @@ fn is_catalog_changed(error: &ClientError) -> bool {
             status: 409,
             error: Some(body),
             ..
-        } if body.code == "extension_catalog_changed"
+        } if body.code == ErrorCode::ExtensionCatalogChanged
     )
 }
 

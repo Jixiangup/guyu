@@ -13,8 +13,8 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use guyu_api::ErrorEnvelope;
 pub use guyu_api::ErrorObject;
+use guyu_api::{ErrorCode, ErrorEnvelope};
 use serde_json::{Map, Value};
 use tracing::error;
 
@@ -32,11 +32,11 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    fn new(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             status,
             object: ErrorObject {
-                code: code.to_owned(),
+                code,
                 message: message.into(),
                 details: None,
                 trace_id: crate::http::current_trace_id(),
@@ -53,66 +53,66 @@ impl ApiError {
 
     /// 400：请求体不是合法 JSON。
     pub fn invalid_json(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_json", message)
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::InvalidJson, message)
     }
 
     /// 400：字段类型错误、取值不合法或查询参数无法解析。
     pub fn invalid_field(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_field", message)
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::InvalidField, message)
     }
 
     /// 400：必填字段缺失。
     pub fn missing_field(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "missing_field", message)
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::MissingField, message)
     }
 
     /// 400：游标不是本服务签发的，或与当前排序不匹配。
     pub fn invalid_cursor() -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
-            "invalid_cursor",
+            ErrorCode::InvalidCursor,
             "cursor 无效，请使用上一页响应里的 next_cursor 原样回传",
         )
     }
 
     /// 401：缺少或无效的凭据，带 `WWW-Authenticate: Bearer`。
     pub fn unauthorized(message: impl Into<String>) -> Self {
-        let mut error = Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message);
+        let mut error = Self::new(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, message);
         error.challenge = true;
         error
     }
 
     /// 403：已认证但无权限。
     pub fn forbidden(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+        Self::new(StatusCode::FORBIDDEN, ErrorCode::Forbidden, message)
     }
 
     /// 404：指定资源不存在，`code` 形如 `task_not_found`。
-    pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn not_found(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, code, message)
     }
 
     /// 404：未知路径。消息由兜底 handler 带上请求行与入口提示。
     pub fn route_not_found(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, "route_not_found", message)
+        Self::new(StatusCode::NOT_FOUND, ErrorCode::RouteNotFound, message)
     }
 
     /// 405：路径存在但方法不支持。`Allow` 头由 axum 的路由层补上。
     pub fn method_not_allowed(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
+            ErrorCode::MethodNotAllowed,
             message,
         )
     }
 
     /// 400 / 426：WebSocket 握手不合法。`status` 取自 axum 的握手 rejection。
     pub fn invalid_handshake(status: StatusCode, message: impl Into<String>) -> Self {
-        Self::new(status, "invalid_websocket_handshake", message)
+        Self::new(status, ErrorCode::InvalidWebsocketHandshake, message)
     }
 
     /// 409：与资源当前状态冲突。
-    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn conflict(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, message)
     }
 
@@ -120,13 +120,13 @@ impl ApiError {
     pub fn payload_too_large(limit: usize) -> Self {
         Self::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
+            ErrorCode::PayloadTooLarge,
             format!("请求体超过 {} 上限", human_body_limit(limit)),
         )
     }
 
     /// 422：格式正确但违反业务规则。
-    pub fn unprocessable(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn unprocessable(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
     }
 
@@ -134,7 +134,7 @@ impl ApiError {
     pub fn too_many_requests(retry_after: u64) -> Self {
         let mut error = Self::new(
             StatusCode::TOO_MANY_REQUESTS,
-            "too_many_requests",
+            ErrorCode::TooManyRequests,
             "请求过于频繁",
         );
         error.retry_after = Some(retry_after);
@@ -152,7 +152,7 @@ impl ApiError {
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         };
-        let mut error = Self::new(status, "upstream_unavailable", message);
+        let mut error = Self::new(status, ErrorCode::UpstreamUnavailable, message);
         error.retry_after = retry_after;
         error
     }
@@ -166,7 +166,7 @@ impl ApiError {
         );
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
+            ErrorCode::InternalError,
             "服务端处理失败",
         )
     }
@@ -175,50 +175,50 @@ impl ApiError {
     pub fn from_task(error: TaskError, task_id: &str) -> Self {
         match error {
             TaskError::NotFound => {
-                Self::not_found("task_not_found", format!("任务 {task_id} 不存在"))
+                Self::not_found(ErrorCode::TaskNotFound, format!("任务 {task_id} 不存在"))
             }
             TaskError::Running => Self::conflict(
-                "task_running",
+                ErrorCode::TaskRunning,
                 format!("任务 {task_id} 正在执行，当前不允许该操作"),
             ),
             TaskError::Finished => Self::conflict(
-                "task_finished",
+                ErrorCode::TaskFinished,
                 format!("任务 {task_id} 已结束，不能执行该操作"),
             ),
             TaskError::NotFailed => Self::conflict(
-                "task_not_failed",
+                ErrorCode::TaskNotFailed,
                 format!("任务 {task_id} 只有在失败或部分成功后才能重试"),
             ),
             TaskError::NotDeciding => Self::conflict(
-                "task_not_deciding",
+                ErrorCode::TaskNotDeciding,
                 format!("任务 {task_id} 不在 deciding 阶段，不能确认候选"),
             ),
             TaskError::AlreadyChosen => Self::conflict(
-                "candidate_already_chosen",
+                ErrorCode::CandidateAlreadyChosen,
                 format!("任务 {task_id} 已经选定候选"),
             ),
             TaskError::CandidateNotFound => Self::not_found(
-                "candidate_not_found",
+                ErrorCode::CandidateNotFound,
                 format!("候选不在任务 {task_id} 的候选列表里"),
             ),
             TaskError::NotDraft => Self::conflict(
-                "task_not_draft",
+                ErrorCode::TaskNotDraft,
                 format!("任务 {task_id} 不是草稿，执行参数已锁定；需要改参请复制成新草稿"),
             ),
             TaskError::NotQueued => Self::conflict(
-                "task_not_queued",
+                ErrorCode::TaskNotQueued,
                 format!("任务 {task_id} 不在排队中，不能取消排队"),
             ),
             TaskError::Claimed => Self::conflict(
-                "task_claimed",
+                ErrorCode::TaskClaimed,
                 format!("任务 {task_id} 已经被 worker 领取，不能取消排队"),
             ),
             TaskError::NotRevertible => Self::conflict(
-                "task_not_revertible",
+                ErrorCode::TaskNotRevertible,
                 format!("任务 {task_id} 只有取消排队且从未执行过才能转回草稿"),
             ),
             TaskError::ProfileNotFound(name) => Self::conflict(
-                "profile_not_found",
+                ErrorCode::ProfileNotFound,
                 format!("方案「{name}」不存在，请选择已保存的方案"),
             ),
             TaskError::Storage(cause) => Self::internal(format!("{cause:#}")),
@@ -229,8 +229,8 @@ impl ApiError {
         self.status
     }
 
-    pub fn code(&self) -> &str {
-        &self.object.code
+    pub fn code(&self) -> ErrorCode {
+        self.object.code
     }
 
     pub fn retry_after(&self) -> Option<u64> {

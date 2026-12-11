@@ -725,7 +725,8 @@ paths:
       description: |
         上限 100 条，元素必须带 `id`（缺失返回 400 `missing_field`）。每个元素可以给不同的 `fields`。
         `fields` 只允许 `title` 与 `episodes`，其它字段返回 422 `field_not_batchable`；
-        同一请求内 `id` 重复返回 422 `duplicate_id`。这几类错误让整个请求失败，不返回 `results`。
+        同一请求内 `id` 重复返回 422 `duplicate_id`；元素结构不合法（`fields` 不是对象，
+        `title` 或 `episodes` 类型不对）返回 400 `invalid_field`。这几类错误让整个请求失败，不返回 `results`。
 
         只允许修改处于 `queued` 或 `failed` 的任务。其余还没结束的任务
         该条返回 409 `task_running`；`done`、`cancelled` 的任务该条返回 409 `task_finished`。
@@ -1785,7 +1786,8 @@ paths:
       description: |
         用表单当前填写的值（`values`，不落库）对指定服务做一次轻量请求，测试请求由宿主代发
         （浏览器直接调外部服务会被 CORS 拦住）。结果永远以 200 返回，`ok` / `message` 表达
-        连不上、凭据错误等失败；未知服务 422 `unknown_service`，必填键缺失 422 `invalid_field`。
+        连不上、凭据错误等失败；`service` 不在声明列表内时请求体解析失败返回 400 `invalid_field`，
+        必填键缺失返回 422 `invalid_field`。
 
         支持的服务与检查方式：
 
@@ -2656,6 +2658,7 @@ components:
           type: boolean
 
     BatchUpdateItem:
+      x-rust-type: guyu_api::BatchUpdateItem
       type: object
       required: [id, fields]
       additionalProperties: false
@@ -3018,6 +3021,7 @@ components:
           const: pong
 
     WebhookCreate:
+      x-rust-type: guyu_api::WebhookCreate
       type: object
       required: [url, secret]
       additionalProperties: false
@@ -3034,6 +3038,7 @@ components:
           description: 签名密钥，至少 16 个字符。宿主明文存放并用它对请求体做 HMAC-SHA256，响应不会回显。
 
     Webhook:
+      x-rust-type: guyu_api::Webhook
       type: object
       required: [id, url, created_at]
       properties:
@@ -3084,21 +3089,23 @@ components:
           description: 内置默认值（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`、`TMDB_BASE_URL`、`TMDB_LANGUAGE`）。
 
     ConfigTestRequest:
+      x-rust-type: guyu_api::ConfigTestRequest
       type: object
-      required: [service, values]
+      required: [service]
       additionalProperties: false
       properties:
         service:
           type: string
           enum: [pansou, openlist, tmdb, jellyfin, quark]
-          description: 要测试的服务；其它值返回 422 `unknown_service`。
+          description: 要测试的服务；其它值在请求体解析时被拒绝，返回 400 `invalid_field`。
         values:
           type: object
           additionalProperties:
             type: string
-          description: 表单当前填写的值（不落库），缺的键回退到生效配置。
+          description: 表单当前填写的值（不落库），缺的键回退到生效配置；省略等同于空对象。
 
     ConfigTestResponse:
+      x-rust-type: guyu_api::ConfigTestResponse
       type: object
       required: [ok, message]
       properties:
@@ -3492,6 +3499,7 @@ components:
           $ref: '#/components/schemas/ErrorObject'
 
     ErrorCode:
+      x-rust-type: guyu_api::ErrorCode
       type: string
       description: |
         错误码。调用方按它分支，不解析 `message`；发布后不改名、不复用。
@@ -3531,6 +3539,11 @@ components:
         - task_finished
         - task_not_failed
         - task_not_deciding
+        - task_not_draft
+        - task_not_queued
+        - task_claimed
+        - task_not_revertible
+        - profile_not_found
         - candidate_not_found
         - candidate_already_chosen
         - webhook_not_found
@@ -3538,10 +3551,12 @@ components:
         - idempotency_key_reused
         - episode_out_of_range
         - episode_required
+        - episode_exists
         - duplicate_id
         - id_not_allowed
         - field_not_batchable
         - batch_too_large
+        - unknown_config_key
         - too_many_requests
         - internal_error
         - upstream_unavailable
@@ -3578,6 +3593,11 @@ components:
         task_finished: 任务已进入不允许该操作的终态（409）。cancel 接口里指 done / failed，重复取消 cancelled 不报错；batch-update 里指 done / cancelled
         task_not_failed: 只有 failed 或 partial 的任务可以重试（409）
         task_not_deciding: 任务不在等待选择（`parked`），不能确认候选（409）
+        task_not_draft: 任务不是草稿，执行参数已锁定；需要改参请复制成新草稿（409）
+        task_not_queued: 任务不在排队中，不能取消排队（409）
+        task_claimed: 任务已经被 worker 领取，不能取消排队（409）
+        task_not_revertible: 任务只有取消排队且从未执行过才能转回草稿（409）
+        profile_not_found: 指定的方案不存在，请选择已保存的方案（409）
         candidate_not_found: 指定的候选不存在（404）
         candidate_already_chosen: 任务已经有选定的候选。多个客户端同时确认时后到者得到它，任务已推进到后续阶段时也是它（409）
         webhook_not_found: 指定的 Webhook 不存在（404）
@@ -3585,10 +3605,12 @@ components:
         idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
         episode_out_of_range: 集数超出 0 到 9999（422）
         episode_required: tv/anime 没有指定 episodes，且没有安装 metadata 扩展，无法补全（422）
+        episode_exists: 目标集号都已在媒体库中，无需下载；带 force 可强制替换（422）
         duplicate_id: 同一批量请求内出现重复的 id（422）
         id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）
         field_not_batchable: fields 里出现不在批量白名单（title、episodes）内的字段（422）
         batch_too_large: 批量请求的元素数量超过上限 100（422）
+        unknown_config_key: 配置键不在可配置清单内（422）
         too_many_requests: 触发限流，配合 Retry-After（429）
         internal_error: 服务端自身故障，未预期异常（500）
         upstream_unavailable: 下游依赖不可用，例如网盘或搜索服务（502 / 503）
@@ -3619,6 +3641,7 @@ components:
           examples: ['6f1c0d2a9b7e4a51']
 
     BatchItemResult:
+      x-rust-type: guyu_api::BatchItemResult
       type: object
       required: [index, status]
       properties:
@@ -3641,6 +3664,7 @@ components:
           description: 该条失败时的错误对象，与单条接口 `error` 字段的形状完全相同。
 
     BatchSummary:
+      x-rust-type: guyu_api::BatchSummary
       type: object
       required: [succeeded, failed, skipped]
       properties:
@@ -3655,6 +3679,7 @@ components:
           minimum: 0
 
     BatchResult:
+      x-rust-type: guyu_api::BatchResult
       type: object
       required: [results, summary]
       additionalProperties: false

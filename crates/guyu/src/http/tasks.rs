@@ -9,11 +9,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tracing::info;
 
-use guyu_api::UpdateTaskRequest;
+use guyu_api::{
+    BatchItemResult, BatchResult, BatchSummary, BatchUpdateItem, ErrorCode, UpdateTaskRequest,
+};
 pub use guyu_api::{Page, TaskRow as TaskView};
 use guyu_core::{
     Candidate, EpisodeItem, ItemStatus, MediaKind, RunStatus, ScheduleStatus, TaskRequest,
@@ -28,7 +30,7 @@ use crate::{
 
 use super::{
     ApiPath, AppState, QueryParams, RawBody,
-    error::{ApiError, ErrorObject, field_details},
+    error::{ApiError, field_details, json_error},
     idempotency_key, parse_json,
 };
 
@@ -188,7 +190,7 @@ where
     if let Some(previous) = lookup {
         if previous.fingerprint != fingerprint {
             return Err(ApiError::conflict(
-                "idempotency_key_reused",
+                ErrorCode::IdempotencyKeyReused,
                 "该 Idempotency-Key 已用于另一个请求",
             ));
         }
@@ -241,15 +243,16 @@ struct TaskCreate {
 fn validate_title(title: &str) -> Result<String, ApiError> {
     let title = title.trim();
     if title.is_empty() {
-        return Err(ApiError::unprocessable("invalid_field", "title 不能为空")
-            .with_details(field_details("title", "不能为空")));
+        return Err(
+            ApiError::unprocessable(ErrorCode::InvalidField, "title 不能为空")
+                .with_details(field_details("title", "不能为空")),
+        );
     }
     if title.chars().count() > MAX_TITLE_CHARS {
         return Err(
-            ApiError::unprocessable("invalid_field", "title 过长").with_details(field_details(
-                "title",
-                &format!("最多 {MAX_TITLE_CHARS} 个字符"),
-            )),
+            ApiError::unprocessable(ErrorCode::InvalidField, "title 过长").with_details(
+                field_details("title", &format!("最多 {MAX_TITLE_CHARS} 个字符")),
+            ),
         );
     }
     Ok(title.to_string())
@@ -258,7 +261,7 @@ fn validate_title(title: &str) -> Result<String, ApiError> {
 fn validate_episode(episode: u32) -> Result<u32, ApiError> {
     if episode > MAX_EPISODE {
         return Err(ApiError::unprocessable(
-            "episode_out_of_range",
+            ErrorCode::EpisodeOutOfRange,
             format!("episodes 里的集号必须在 0 到 {MAX_EPISODE} 之间"),
         )
         .with_details(field_details("episodes", "超出有效范围")));
@@ -270,7 +273,7 @@ fn validate_episode(episode: u32) -> Result<u32, ApiError> {
 fn normalize_episodes(episodes: Vec<u32>) -> Result<Vec<u32>, ApiError> {
     if episodes.len() > MAX_BATCH_ITEMS {
         return Err(ApiError::unprocessable(
-            "invalid_field",
+            ErrorCode::InvalidField,
             format!("episodes 最多 {MAX_BATCH_ITEMS} 集"),
         )
         .with_details(field_details("episodes", "超出单次上限")));
@@ -299,7 +302,7 @@ fn validate_create(
             .unwrap_or(false);
         if !valid {
             return Err(ApiError::unprocessable(
-                "invalid_field",
+                ErrorCode::InvalidField,
                 "share_url 必须是 http 或 https 链接",
             )
             .with_details(field_details("share_url", "不是合法的 http(s) 链接")));
@@ -308,20 +311,22 @@ fn validate_create(
     if let Some(params) = &create.decision_params
         && serde_json::from_str::<Value>(params).is_err()
     {
-        return Err(
-            ApiError::unprocessable("invalid_field", "decision_params 必须是 JSON 字符串")
-                .with_details(field_details("decision_params", "不是合法的 JSON")),
-        );
+        return Err(ApiError::unprocessable(
+            ErrorCode::InvalidField,
+            "decision_params 必须是 JSON 字符串",
+        )
+        .with_details(field_details("decision_params", "不是合法的 JSON")));
     }
     if create
         .decision_strategy
         .as_deref()
         .is_some_and(|strategy| strategy.trim().is_empty())
     {
-        return Err(
-            ApiError::unprocessable("invalid_field", "decision_strategy 不能为空字符串")
-                .with_details(field_details("decision_strategy", "不能为空")),
-        );
+        return Err(ApiError::unprocessable(
+            ErrorCode::InvalidField,
+            "decision_strategy 不能为空字符串",
+        )
+        .with_details(field_details("decision_strategy", "不能为空")));
     }
 
     Ok((
@@ -352,7 +357,7 @@ fn validate_request(mut req: TaskRequest) -> Result<TaskRequest, ApiError> {
             .unwrap_or(false);
         if !valid {
             return Err(ApiError::unprocessable(
-                "invalid_field",
+                ErrorCode::InvalidField,
                 "share_url 必须是 http 或 https 链接",
             )
             .with_details(field_details("share_url", "不是合法的 http(s) 链接")));
@@ -370,7 +375,7 @@ fn validate_request(mut req: TaskRequest) -> Result<TaskRequest, ApiError> {
             req.decision_params = None;
         } else {
             crate::metadata::explicit_media_id(params).map_err(|error| {
-                ApiError::unprocessable("invalid_field", format!("{error:#}"))
+                ApiError::unprocessable(ErrorCode::InvalidField, format!("{error:#}"))
                     .with_details(field_details("decision_params", "不是合法的参数 JSON"))
             })?;
         }
@@ -689,7 +694,7 @@ pub async fn start_task(
             engine.start_task(&id).map_err(|failure| match failure {
                 StartFailure::Rejected(rejected) => match rejected.code {
                     // 「这些集已在媒体库」是状态冲突，不是字段错误。
-                    "episode_exists" => ApiError::conflict(rejected.code, rejected.message),
+                    ErrorCode::EpisodeExists => ApiError::conflict(rejected.code, rejected.message),
                     _ => ApiError::unprocessable(rejected.code, rejected.message),
                 },
                 StartFailure::Task(error) => ApiError::from_task(error, &id),
@@ -842,53 +847,28 @@ pub async fn confirm_candidate(
 
 // ---------- 批量 ----------
 
-#[derive(Debug, Serialize)]
-struct BatchItemResult {
-    index: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<ErrorObject>,
-}
-
-#[derive(Debug, Default, Serialize)]
-struct BatchSummary {
-    succeeded: usize,
-    failed: usize,
-    skipped: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct BatchResponse {
-    results: Vec<BatchItemResult>,
-    summary: BatchSummary,
-}
-
-impl BatchItemResult {
-    fn success(index: usize, id: Option<String>, status: StatusCode) -> Self {
-        Self {
-            index,
-            id,
-            status: status.as_u16(),
-            error: None,
-        }
+fn batch_success(index: usize, id: Option<String>, status: StatusCode) -> BatchItemResult {
+    BatchItemResult {
+        index,
+        id,
+        status: status.as_u16(),
+        error: None,
     }
+}
 
-    fn failure(index: usize, id: Option<String>, error: ApiError) -> Self {
-        let status = error.status().as_u16();
-        let retry_after = error.retry_after();
-        let mut object = error.into_object();
-        // 批量结果里没有响应头可放 Retry-After，改放进 details。
-        if let Some(seconds) = retry_after {
-            object.details = Some(serde_json::json!({ "retry_after": seconds }));
-        }
-        Self {
-            index,
-            id,
-            status,
-            error: Some(object),
-        }
+fn batch_failure(index: usize, id: Option<String>, error: ApiError) -> BatchItemResult {
+    let status = error.status().as_u16();
+    let retry_after = error.retry_after();
+    let mut object = error.into_object();
+    // 批量结果里没有响应头可放 Retry-After，改放进 details。
+    if let Some(seconds) = retry_after {
+        object.details = Some(serde_json::json!({ "retry_after": seconds }));
+    }
+    BatchItemResult {
+        index,
+        id,
+        status,
+        error: Some(object),
     }
 }
 
@@ -901,7 +881,7 @@ fn finish_batch(results: Vec<BatchItemResult>) -> Result<Reply, ApiError> {
             _ => summary.failed += 1,
         }
     }
-    Reply::json(StatusCode::OK, None, &BatchResponse { results, summary })
+    Reply::json(StatusCode::OK, None, &BatchResult { results, summary })
 }
 
 #[derive(Debug, Deserialize)]
@@ -913,12 +893,14 @@ struct BatchEnvelope {
 fn parse_envelope(body: &[u8]) -> Result<Vec<Value>, ApiError> {
     let envelope: BatchEnvelope = parse_json(body)?;
     if envelope.items.is_empty() {
-        return Err(ApiError::unprocessable("invalid_field", "items 不能为空")
-            .with_details(field_details("items", "至少需要 1 条")));
+        return Err(
+            ApiError::unprocessable(ErrorCode::InvalidField, "items 不能为空")
+                .with_details(field_details("items", "至少需要 1 条")),
+        );
     }
     if envelope.items.len() > MAX_BATCH_ITEMS {
         return Err(ApiError::unprocessable(
-            "batch_too_large",
+            ErrorCode::BatchTooLarge,
             format!(
                 "一次最多 {MAX_BATCH_ITEMS} 条，请求包含 {} 条",
                 envelope.items.len()
@@ -947,7 +929,7 @@ fn collect_ids(items: &[Value]) -> Result<Vec<String>, ApiError> {
         };
         if !seen.insert(id.clone()) {
             return Err(ApiError::unprocessable(
-                "duplicate_id",
+                ErrorCode::DuplicateId,
                 format!("id {id} 在同一请求里重复出现"),
             )
             .with_details(field_details(&format!("items[{index}].id"), "重复")));
@@ -979,7 +961,7 @@ pub async fn batch_create(
             let items = parse_envelope(&body)?;
             if let Some(index) = items.iter().position(|item| item.get("id").is_some()) {
                 return Err(ApiError::unprocessable(
-                    "id_not_allowed",
+                    ErrorCode::IdNotAllowed,
                     "批量创建不允许客户端指定 id，id 由服务端生成",
                 )
                 .with_details(field_details(&format!("items[{index}].id"), "不允许")));
@@ -1004,7 +986,7 @@ pub async fn batch_create(
 fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> BatchItemResult {
     let outcome = charge_element(app).and_then(|()| {
         let create: TaskCreate = serde_json::from_value(item)
-            .map_err(|error| ApiError::unprocessable("invalid_field", error.to_string()))?;
+            .map_err(|error| ApiError::unprocessable(ErrorCode::InvalidField, error.to_string()))?;
         let config = engine
             .config
             .read()
@@ -1016,8 +998,8 @@ fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> Bat
             .map_err(ApiError::from)
     });
     match outcome {
-        Ok(record) => BatchItemResult::success(index, Some(record.id), StatusCode::CREATED),
-        Err(error) => BatchItemResult::failure(index, None, error),
+        Ok(record) => batch_success(index, Some(record.id), StatusCode::CREATED),
+        Err(error) => batch_failure(index, None, error),
     }
 }
 
@@ -1037,23 +1019,21 @@ pub async fn batch_update(
         key,
         &body,
         || async {
-            let items = parse_envelope(&body)?;
-            let ids = collect_ids(&items)?;
-            let mut fields = Vec::with_capacity(items.len());
-            for (index, item) in items.iter().enumerate() {
-                fields.push(batch_fields(index, item)?);
-            }
+            let raw_items = parse_envelope(&body)?;
+            collect_ids(&raw_items)?;
+            let items = raw_items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| batch_update_item(index, item))
+                .collect::<Result<Vec<_>, _>>()?;
 
             let limiter_app = app.clone();
             let results = app
                 .blocking(move |engine| {
-                    Ok(ids
+                    Ok(items
                         .into_iter()
-                        .zip(fields)
                         .enumerate()
-                        .map(|(index, (id, fields))| {
-                            update_one(engine, &limiter_app, index, id, &fields)
-                        })
+                        .map(|(index, item)| update_one(engine, &limiter_app, index, item))
                         .collect::<Vec<_>>())
                 })
                 .await?;
@@ -1063,7 +1043,19 @@ pub async fn batch_update(
     .await
 }
 
-fn batch_fields(index: usize, item: &Value) -> Result<Map<String, Value>, ApiError> {
+/// 把原始元素转成共享的 [`BatchUpdateItem`]。结构错误整请求失败，
+/// 业务校验（片名为空、集号越界）留给逐条处理。
+fn batch_update_item(index: usize, item: &Value) -> Result<BatchUpdateItem, ApiError> {
+    validate_batch_fields(index, item)?;
+    serde_json::from_value(item.clone()).map_err(|error| {
+        json_error(&error).with_details(field_details(
+            &format!("items[{index}]"),
+            &error.to_string(),
+        ))
+    })
+}
+
+fn validate_batch_fields(index: usize, item: &Value) -> Result<(), ApiError> {
     let path = format!("items[{index}].fields");
     let fields = match item.get("fields") {
         None => {
@@ -1077,63 +1069,44 @@ fn batch_fields(index: usize, item: &Value) -> Result<Map<String, Value>, ApiErr
         }
     };
     if fields.is_empty() {
-        return Err(ApiError::unprocessable("invalid_field", "fields 不能为空")
-            .with_details(field_details(&path, "至少包含一个字段")));
+        return Err(
+            ApiError::unprocessable(ErrorCode::InvalidField, "fields 不能为空")
+                .with_details(field_details(&path, "至少包含一个字段")),
+        );
     }
     if let Some(name) = fields
         .keys()
         .find(|name| !BATCHABLE_FIELDS.contains(&name.as_str()))
     {
         return Err(ApiError::unprocessable(
-            "field_not_batchable",
+            ErrorCode::FieldNotBatchable,
             format!("字段 {name} 不允许批量修改，可修改的字段:{BATCHABLE_FIELDS:?}"),
         )
         .with_details(field_details(&format!("{path}.{name}"), "不在批量白名单内")));
     }
-    Ok(fields.clone())
+    Ok(())
 }
 
 fn update_one(
     engine: &Engine,
     app: &AppState,
     index: usize,
-    id: String,
-    fields: &Map<String, Value>,
+    item: BatchUpdateItem,
 ) -> BatchItemResult {
+    let id = item.id;
     let outcome = charge_element(app).and_then(|()| {
+        let episodes = match item.fields.episodes {
+            Some(numbers) => Some(
+                numbers
+                    .into_iter()
+                    .map(validate_episode)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
         let patch = UpdateTaskRequest {
-            title: match fields.get("title") {
-                None => None,
-                Some(Value::String(title)) => Some(title.clone()),
-                Some(_) => {
-                    return Err(ApiError::unprocessable(
-                        "invalid_field",
-                        "title 必须是字符串",
-                    ));
-                }
-            },
-            episodes: match fields.get("episodes") {
-                None => None,
-                Some(value) => {
-                    let items = value.as_array().ok_or_else(|| {
-                        ApiError::unprocessable("invalid_field", "episodes 必须是整数数组")
-                    })?;
-                    let mut episodes = Vec::with_capacity(items.len());
-                    for item in items {
-                        let number = item
-                            .as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .ok_or_else(|| {
-                                ApiError::unprocessable(
-                                    "invalid_field",
-                                    "episodes 里的集号必须是非负整数",
-                                )
-                            })?;
-                        episodes.push(validate_episode(number)?);
-                    }
-                    Some(episodes)
-                }
-            },
+            title: item.fields.title,
+            episodes,
             ..UpdateTaskRequest::default()
         };
         let record = engine
@@ -1147,8 +1120,8 @@ fn update_one(
             .map_err(|error| ApiError::from_task(error, &id))
     });
     match outcome {
-        Ok(_) => BatchItemResult::success(index, Some(id), StatusCode::OK),
-        Err(error) => BatchItemResult::failure(index, Some(id), error),
+        Ok(_) => batch_success(index, Some(id), StatusCode::OK),
+        Err(error) => batch_failure(index, Some(id), error),
     }
 }
 
@@ -1186,11 +1159,11 @@ pub async fn batch_delete(
 
 fn delete_one(engine: &Engine, app: &AppState, index: usize, id: String) -> BatchItemResult {
     match charge_element(app).and_then(|()| engine.delete_task(&id).map_err(ApiError::from)) {
-        Ok(true) => BatchItemResult::success(index, Some(id), StatusCode::NO_CONTENT),
+        Ok(true) => batch_success(index, Some(id), StatusCode::NO_CONTENT),
         Ok(false) => {
             let error = ApiError::from_task(crate::state::TaskError::NotFound, &id);
-            BatchItemResult::failure(index, Some(id), error)
+            batch_failure(index, Some(id), error)
         }
-        Err(error) => BatchItemResult::failure(index, Some(id), error),
+        Err(error) => batch_failure(index, Some(id), error),
     }
 }

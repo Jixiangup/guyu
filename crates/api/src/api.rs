@@ -30,13 +30,15 @@ pub use extension::{
     ManifestError, Profile, ProfileError, ProfileStep, authorize, resolve_config, validate_grant,
 };
 pub use response::{
-    ActionResult, ConfigPatch, ConfigView, ErrorEnvelope, ErrorObject, ExtensionConfigStatus,
-    ExtensionGrants, Page,
+    ActionResult, ConfigPatch, ConfigService, ConfigTestRequest, ConfigTestResponse, ConfigView,
+    ErrorCode, ErrorEnvelope, ErrorObject, ExtensionConfigStatus, ExtensionGrants, Page, Webhook,
+    WebhookCreate,
 };
 pub use store::{InstallRequest, InstallResult, StoreArtifact, StoreExtension, StoreVersion};
 pub use task::{
-    Candidate, CandidateAttempt, CreateTaskRequest, EpisodeItem, ItemStatus, MediaKind,
-    MetadataStatus, RunStatus, ScheduleStatus, StatusParseError, TaskActions, TaskDocument,
-    TaskEvent, TaskMetadata, TaskRow, TaskStepView, TransferDirection, TransferInfo, TransferPhase,
+    BatchItemResult, BatchResult, BatchSummary, BatchUpdateFields, BatchUpdateItem, Candidate,
+    CandidateAttempt, CreateTaskRequest, EpisodeItem, ItemStatus, MediaKind, MetadataStatus,
+    RunStatus, ScheduleStatus, StatusParseError, TaskActions, TaskDocument, TaskEvent,
+    TaskMetadata, TaskRow, TaskStepView, TransferDirection, TransferInfo, TransferPhase,
     UpdateTaskRequest,
 };

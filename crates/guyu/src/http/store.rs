@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use guyu_api::{InstallRequest, StoreExtension};
+use guyu_api::{ErrorCode, InstallRequest, StoreExtension};
 
 use crate::{
     config::Config,
@@ -25,13 +25,13 @@ fn store_error(error: InstallerError) -> ApiError {
     match error {
         InstallerError::InvalidSelection(message) => ApiError::invalid_field(message),
         InstallerError::NotFound(message) => {
-            ApiError::not_found("store_extension_not_found", message)
+            ApiError::not_found(ErrorCode::StoreExtensionNotFound, message)
         }
         InstallerError::Incompatible(message) => {
-            ApiError::unprocessable("incompatible_extension", message)
+            ApiError::unprocessable(ErrorCode::IncompatibleExtension, message)
         }
         InstallerError::AlreadyInstalled(message) => {
-            ApiError::conflict("extension_already_installed", message)
+            ApiError::conflict(ErrorCode::ExtensionAlreadyInstalled, message)
         }
         InstallerError::Source(_)
         | InstallerError::InvalidIndex(_)
@@ -134,7 +134,7 @@ pub(super) async fn get_extension(
             .find(|entry| entry.name == extension_id)
             .ok_or_else(|| {
                 ApiError::not_found(
-                    "store_extension_not_found",
+                    ErrorCode::StoreExtensionNotFound,
                     format!("官方目录中没有扩展 {extension_id}"),
                 )
             })?;

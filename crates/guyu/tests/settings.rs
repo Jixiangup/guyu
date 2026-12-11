@@ -551,8 +551,8 @@ async fn config_test_rejects_unknown_service() {
     let harness = harness();
 
     let reply = support::send(&harness.app, test_request("unknown", serde_json::json!({}))).await;
-    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(reply.error_code(), "unknown_service");
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.error_code(), "invalid_field");
 }
 
 #[tokio::test]

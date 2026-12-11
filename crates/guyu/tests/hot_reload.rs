@@ -65,7 +65,7 @@ fn query() -> SearchQuery {
 
 fn rejected(error: PublishError) -> (&'static str, String) {
     match error {
-        PublishError::Rejected { code, message } => (code, message),
+        PublishError::Rejected { code, message } => (code.as_str(), message),
         other => panic!("预期预检拒绝，实际是 {other:?}"),
     }
 }
@@ -564,7 +564,7 @@ fn failed_publish_rolls_back_disk_and_restart_keeps_previous_version() -> Result
             Some(&stale),
         )
         .expect_err("过期目录版本应被拒绝");
-    assert_eq!(error.code(), "extension_catalog_changed");
+    assert_eq!(error.code().as_str(), "extension_catalog_changed");
     assert_eq!(registry.snapshot().revision(), version.revision);
 
     // 当前进程仍使用上一版，磁盘也已回滚。
@@ -615,7 +615,7 @@ fn concurrent_publishes_with_same_expected_version_reject_the_loser() -> Result<
         .iter()
         .find_map(|outcome| outcome.as_ref().err())
         .expect("应有一个失败结果");
-    assert_eq!(failure.code(), "extension_catalog_changed");
+    assert_eq!(failure.code().as_str(), "extension_catalog_changed");
 
     // 磁盘与内存一致：重载没有变化，拒绝方的包没有留在磁盘上。
     let reload = registry.reload_from_disk(None)?;

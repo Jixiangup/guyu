@@ -436,7 +436,7 @@ fn distinguishes_auth_failure_from_an_invalid_response() -> TestResult {
     else {
         panic!("expected Guyu error envelope, got {error:?}");
     };
-    assert_eq!(error.code, "unauthorized");
+    assert_eq!(error.code.as_str(), "unauthorized");
     assert_eq!(error.trace_id.as_deref(), Some("request-42"));
     server.join().expect("fixture panicked")?;
 

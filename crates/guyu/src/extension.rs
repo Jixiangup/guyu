@@ -16,7 +16,7 @@ use wasmtime::{Config as WasmConfig, Engine as WasmEngine, Store};
 
 use guyu_api as api_transfer;
 use guyu_api::{
-    CatalogVersion, ExtensionCatalogSnapshot, ExtensionSummary, InstallResult,
+    CatalogVersion, ErrorCode, ExtensionCatalogSnapshot, ExtensionSummary, InstallResult,
     PublishExtensionResult, ReloadExtensionsResult,
 };
 use guyu_core::{
@@ -762,7 +762,7 @@ pub struct ActivationReport {
 #[derive(Debug)]
 pub enum PublishError {
     /// 预检或提交失败；磁盘与内存都已经回滚到调用前的版本。
-    Rejected { code: &'static str, message: String },
+    Rejected { code: ErrorCode, message: String },
     /// 调用方声明的目录版本已变化；HTTP 层返回 409 并带上当前实例号与修订号。
     CatalogChanged {
         /// 当前宿主进程实例号。
@@ -776,11 +776,11 @@ pub enum PublishError {
 
 impl PublishError {
     /// 稳定的错误码，HTTP 层据此决定状态码。
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> ErrorCode {
         match self {
-            Self::Rejected { code, .. } => code,
-            Self::CatalogChanged { .. } => "extension_catalog_changed",
-            Self::Storage(_) => "extension_storage_error",
+            Self::Rejected { code, .. } => *code,
+            Self::CatalogChanged { .. } => ErrorCode::ExtensionCatalogChanged,
+            Self::Storage(_) => ErrorCode::InternalError,
         }
     }
 
@@ -792,7 +792,7 @@ impl PublishError {
         }
     }
 
-    fn rejected(code: &'static str, message: impl Into<String>) -> Self {
+    fn rejected(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::Rejected {
             code,
             message: message.into(),
@@ -1560,7 +1560,7 @@ impl ExtensionRegistry {
         check_catalog_version(expected, &current)?;
         if current.extensions.contains_key(&prepared.name) {
             return Err(PublishError::rejected(
-                "duplicate_extension",
+                ErrorCode::DuplicateExtension,
                 format!("扩展 {} 已激活，商店安装不覆盖已有版本", prepared.name),
             ));
         }
@@ -1762,7 +1762,7 @@ impl ExtensionRegistry {
         let name = manifest.declaration.name.clone();
         validate_component(&package.wasm).map_err(|error| {
             PublishError::rejected(
-                "invalid_package",
+                ErrorCode::InvalidPackage,
                 format!("扩展 {name} 的组件无效：{error:#}"),
             )
         })?;
@@ -1777,7 +1777,7 @@ impl ExtensionRegistry {
         )
         .map_err(|error| {
             PublishError::rejected(
-                "invalid_package",
+                ErrorCode::InvalidPackage,
                 format!("扩展 {name} 无法加载：{error:#}"),
             )
         })?;
@@ -1818,7 +1818,7 @@ impl ExtensionRegistry {
             }
             if !changed.is_empty() {
                 return Err(PublishError::rejected(
-                    "extension_contract_changed",
+                    ErrorCode::ExtensionContractChanged,
                     format!(
                         "扩展 {name} 的 {} 与已激活版本不一致；同名替换只允许改实现，不能改调度契约",
                         changed.join("、")
@@ -1832,7 +1832,7 @@ impl ExtensionRegistry {
             && default != name
         {
             return Err(PublishError::rejected(
-                "default_conflict",
+                ErrorCode::DefaultConflict,
                 format!(
                     "{} 已经有默认扩展 {default}，不能再把 {name} 设为默认",
                     candidate.kind.as_str()
@@ -1854,14 +1854,14 @@ impl ExtensionRegistry {
             let values =
                 configured_values(&config, &candidate.declaration, &saved).map_err(|error| {
                     PublishError::rejected(
-                        "incompatible_config",
+                        ErrorCode::IncompatibleConfig,
                         format!("扩展 {name} 的已保存配置无法按新声明解析：{error:#}"),
                     )
                 })?;
             let capabilities = effective_capabilities(&candidate.declaration, &values);
             validate_grants(&capabilities, &grants).map_err(|error| {
                 PublishError::rejected(
-                    "incompatible_grant",
+                    ErrorCode::IncompatibleGrant,
                     format!("扩展 {name} 的既有能力批准不再适用（不能扩大已批准范围）：{error}"),
                 )
             })?;
@@ -1877,7 +1877,7 @@ impl ExtensionRegistry {
             }
             profile.check(&declarations).map_err(|error| {
                 PublishError::rejected(
-                    "incompatible_profile",
+                    ErrorCode::IncompatibleProfile,
                     format!("方案「{profile_name}」与扩展 {name} 的新版本不兼容：{error}"),
                 )
             })?;
@@ -2030,19 +2030,25 @@ fn build_next_snapshot(
 /// 解析候选包的清单字节，并把 ABI 不匹配与其它清单错误区分开。
 fn parse_manifest_bytes(bytes: &[u8]) -> Result<ExtensionManifest, PublishError> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
-        PublishError::rejected("invalid_package", format!("扩展清单不是 UTF-8：{error}"))
+        PublishError::rejected(
+            ErrorCode::InvalidPackage,
+            format!("扩展清单不是 UTF-8：{error}"),
+        )
     })?;
     if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(text)
         && let Some(abi) = value.get("abi").and_then(serde_yaml::Value::as_str)
         && abi != ABI
     {
         return Err(PublishError::rejected(
-            "incompatible_abi",
+            ErrorCode::IncompatibleAbi,
             format!("扩展要求 ABI {abi}，当前宿主支持 {ABI}"),
         ));
     }
     ExtensionManifest::parse(text).map_err(|error| {
-        PublishError::rejected("invalid_package", format!("扩展清单无效：{error:#}"))
+        PublishError::rejected(
+            ErrorCode::InvalidPackage,
+            format!("扩展清单无效：{error:#}"),
+        )
     })
 }
 
@@ -2085,7 +2091,7 @@ fn check_saved_config(
         return Ok(());
     }
     Err(PublishError::rejected(
-        "incompatible_config",
+        ErrorCode::IncompatibleConfig,
         format!(
             "扩展 {} 的已保存配置与新版本不兼容：{}",
             declaration.name,
@@ -2182,16 +2188,16 @@ fn recover_pending_publications(
 fn map_installer_error(error: InstallerError) -> PublishError {
     match error {
         InstallerError::AlreadyInstalled(message) => {
-            PublishError::rejected("duplicate_extension", message)
+            PublishError::rejected(ErrorCode::DuplicateExtension, message)
         }
         InstallerError::Incompatible(message) => {
-            PublishError::rejected("incompatible_abi", message)
+            PublishError::rejected(ErrorCode::IncompatibleAbi, message)
         }
         InstallerError::InvalidPackage(message) | InstallerError::InvalidIndex(message) => {
-            PublishError::rejected("invalid_package", message)
+            PublishError::rejected(ErrorCode::InvalidPackage, message)
         }
         InstallerError::InvalidSelection(message) | InstallerError::NotFound(message) => {
-            PublishError::rejected("invalid_package", message)
+            PublishError::rejected(ErrorCode::InvalidPackage, message)
         }
         InstallerError::Source(message) | InstallerError::Storage(message) => {
             PublishError::Storage(message)

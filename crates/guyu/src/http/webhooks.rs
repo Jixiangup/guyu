@@ -8,7 +8,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
+use guyu_api::{ErrorCode, Webhook, WebhookCreate};
 use tracing::info;
 
 use crate::state::WebhookRecord;
@@ -23,28 +23,12 @@ use super::{
 /// 密钥最短长度。太短的密钥让 HMAC 形同虚设。
 const MIN_SECRET_CHARS: usize = 16;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WebhookCreate {
-    url: String,
-    secret: String,
-}
-
 /// 注册结果。没有 `secret` 字段：密钥提交后不再回显。
-#[derive(Debug, Serialize)]
-pub struct WebhookView {
-    pub id: String,
-    pub url: String,
-    pub created_at: i64,
-}
-
-impl From<&WebhookRecord> for WebhookView {
-    fn from(record: &WebhookRecord) -> Self {
-        Self {
-            id: record.id.clone(),
-            url: record.url.clone(),
-            created_at: record.created_at,
-        }
+fn webhook_view(record: &WebhookRecord) -> Webhook {
+    Webhook {
+        id: record.id.clone(),
+        url: record.url.clone(),
+        created_at: record.created_at,
     }
 }
 
@@ -53,21 +37,22 @@ fn validate_create(create: &WebhookCreate) -> Result<(), ApiError> {
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some());
     let Some(parsed) = parsed else {
-        return Err(
-            ApiError::unprocessable("invalid_field", "url 必须是 http 或 https 地址")
-                .with_details(field_details("url", "不是合法的 http(s) 地址")),
-        );
+        return Err(ApiError::unprocessable(
+            ErrorCode::InvalidField,
+            "url 必须是 http 或 https 地址",
+        )
+        .with_details(field_details("url", "不是合法的 http(s) 地址")));
     };
     // 注册响应会回显 url，不允许内嵌凭据，免得密码出现在响应与日志里。
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(
-            ApiError::unprocessable("invalid_field", "url 不允许包含用户名或密码")
+            ApiError::unprocessable(ErrorCode::InvalidField, "url 不允许包含用户名或密码")
                 .with_details(field_details("url", "不允许内嵌凭据")),
         );
     }
     if create.secret.chars().count() < MIN_SECRET_CHARS {
         return Err(ApiError::unprocessable(
-            "invalid_field",
+            ErrorCode::InvalidField,
             format!("secret 至少 {MIN_SECRET_CHARS} 个字符"),
         )
         .with_details(field_details("secret", "太短")));
@@ -76,7 +61,7 @@ fn validate_create(create: &WebhookCreate) -> Result<(), ApiError> {
 }
 
 fn webhook_not_found(id: &str) -> ApiError {
-    ApiError::not_found("webhook_not_found", format!("webhook {id} 不存在"))
+    ApiError::not_found(ErrorCode::WebhookNotFound, format!("webhook {id} 不存在"))
 }
 
 /// `POST /api/v1/webhooks`
@@ -100,7 +85,7 @@ pub async fn create_webhook(
     Reply::json(
         StatusCode::CREATED,
         Some(format!("/api/v1/webhooks/{}", record.id)),
-        &WebhookView::from(&record),
+        &webhook_view(&record),
     )
     .map(IntoResponse::into_response)
 }
@@ -109,13 +94,13 @@ pub async fn create_webhook(
 pub async fn get_webhook(
     State(app): State<AppState>,
     ApiPath(webhook_id): ApiPath<String>,
-) -> Result<Json<WebhookView>, ApiError> {
+) -> Result<Json<Webhook>, ApiError> {
     let id = webhook_id.clone();
     let record = app
         .blocking(move |engine| engine.state.webhook_get(&id).map_err(ApiError::from))
         .await?
         .ok_or_else(|| webhook_not_found(&webhook_id))?;
-    Ok(Json(WebhookView::from(&record)))
+    Ok(Json(webhook_view(&record)))
 }
 
 /// `DELETE /api/v1/webhooks/{webhook_id}`：不存在也返回 204。

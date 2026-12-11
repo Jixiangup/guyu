@@ -260,7 +260,7 @@ fn catalog_listing_sends_instance_and_revision_and_passes_409_through() -> TestR
     else {
         panic!("expected a 409 Guyu error envelope, got {error:?}");
     };
-    assert_eq!(error.code, "extension_catalog_changed");
+    assert_eq!(error.code.as_str(), "extension_catalog_changed");
     let details = error.details.as_ref().expect("expected catalog details");
     assert_eq!(details.get("instance_id"), Some(&json!(INSTANCE)));
     assert_eq!(details.get("revision"), Some(&json!(9)));
@@ -507,7 +507,7 @@ fn catalog_versioned_writes_send_both_headers_and_pass_409_through() -> TestResu
     else {
         panic!("expected a 409 Guyu error envelope, got {error:?}");
     };
-    assert_eq!(error.code, "extension_catalog_changed");
+    assert_eq!(error.code.as_str(), "extension_catalog_changed");
     let details = error.details.as_ref().expect("expected catalog details");
     assert_eq!(details.get("instance_id"), Some(&json!(INSTANCE)));
     assert_eq!(details.get("revision"), Some(&json!(11)));

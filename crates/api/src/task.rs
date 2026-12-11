@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ErrorObject;
+
 /// 媒体类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -754,4 +756,62 @@ pub struct UpdateTaskRequest {
     /// 强制重新下载。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
+}
+
+/// 批量修改元素允许写入的字段。状态机字段必须走 `/retry`、`/cancel` 等命令。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchUpdateFields {
+    /// 片名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 任务目标集号集合；`[]` 表示清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episodes: Option<Vec<u32>>,
+}
+
+/// 批量修改的一个元素。`batch-create` 的元素是 [`CreateTaskRequest`]，
+/// `batch-delete` 的元素只带 `id`。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchUpdateItem {
+    /// 要修改的任务标识。
+    pub id: String,
+    /// 要写入的字段集合。
+    pub fields: BatchUpdateFields,
+}
+
+/// 批量请求中单条操作的结果。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BatchItemResult {
+    /// 对应请求 `items` 的下标。
+    pub index: usize,
+    /// 该条操作的资源标识；批量创建成功时是服务端新生成的 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 该条作为单条请求时会返回的 HTTP 状态码。
+    pub status: u16,
+    /// 该条失败时的错误对象。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+/// 批量结果的汇总计数。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct BatchSummary {
+    /// 成功的元素数量。
+    pub succeeded: usize,
+    /// 失败的元素数量。
+    pub failed: usize,
+    /// 跳过（资源不存在）的元素数量。
+    pub skipped: usize,
+}
+
+/// 批量操作的成功响应。部分失败仍是 200，调用方必须读 `summary` 或 `results`。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BatchResult {
+    /// 与请求的 `items` 一一对应且顺序一致。
+    pub results: Vec<BatchItemResult>,
+    /// 汇总计数。
+    pub summary: BatchSummary,
 }

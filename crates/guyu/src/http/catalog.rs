@@ -17,7 +17,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::stream;
-use guyu_api::{CatalogVersion, ExtensionCatalogSnapshot, PublishExtensionRequest};
+use guyu_api::{CatalogVersion, ErrorCode, ExtensionCatalogSnapshot, PublishExtensionRequest};
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -107,13 +107,13 @@ pub(super) async fn publish_extension(
         .map_err(|error| ApiError::invalid_field(format!("wasm 不是合法的标准 base64：{error}")))?;
     if request.manifest.len() as u64 > MANIFEST_LIMIT {
         return Err(ApiError::unprocessable(
-            "invalid_package",
+            ErrorCode::InvalidPackage,
             format!("manifest 超过 {MANIFEST_LIMIT} 字节上限"),
         ));
     }
     if wasm.is_empty() || wasm.len() as u64 > WASM_LIMIT {
         return Err(ApiError::unprocessable(
-            "invalid_package",
+            ErrorCode::InvalidPackage,
             format!("wasm 大小必须在 1 到 {WASM_LIMIT} 字节之间"),
         ));
     }
@@ -181,7 +181,7 @@ pub(crate) fn publish_error(error: PublishError) -> ApiError {
             instance_id,
             revision,
         } => ApiError::conflict(
-            "extension_catalog_changed",
+            ErrorCode::ExtensionCatalogChanged,
             format!(
                 "扩展目录已变化（当前实例 {instance_id} 修订 {revision}），请重新读取目录后重试"
             ),
@@ -191,9 +191,11 @@ pub(crate) fn publish_error(error: PublishError) -> ApiError {
     }
 }
 
-fn rejected_error(code: &'static str, message: String) -> ApiError {
+fn rejected_error(code: ErrorCode, message: String) -> ApiError {
     match code {
-        "duplicate_extension" | "extension_catalog_changed" => ApiError::conflict(code, message),
+        ErrorCode::DuplicateExtension | ErrorCode::ExtensionCatalogChanged => {
+            ApiError::conflict(code, message)
+        }
         _ => ApiError::unprocessable(code, message),
     }
 }
@@ -273,7 +275,7 @@ pub(crate) fn ensure_catalog_version(
 ) -> Result<(), ApiError> {
     if provided.is_some_and(|provided| provided != current) {
         return Err(ApiError::conflict(
-            "extension_catalog_changed",
+            ErrorCode::ExtensionCatalogChanged,
             format!(
                 "扩展目录已变化（当前实例 {} 修订 {}），请重新读取扩展列表后重试",
                 current.instance_id, current.revision

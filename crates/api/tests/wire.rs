@@ -1,4 +1,8 @@
-use guyu_api::{ErrorEnvelope, ExtensionConfigStatus, Page, RunStatus, TaskEvent, TaskRow};
+use guyu_api::{
+    BatchItemResult, BatchResult, BatchSummary, BatchUpdateFields, BatchUpdateItem, ConfigService,
+    ConfigTestRequest, ConfigTestResponse, ErrorCode, ErrorEnvelope, ExtensionConfigStatus, Page,
+    RunStatus, TaskEvent, TaskRow, Webhook, WebhookCreate,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -36,7 +40,7 @@ fn response_types_preserve_cursor_and_error_fields() -> serde_json::Result<()> {
     let page: Page<Value> = serde_json::from_str(page_json)?;
     assert_eq!(serde_json::to_string(&page)?, page_json);
 
-    let failure_json = json!({ "error": { "code": "not_found", "message": "未找到" } });
+    let failure_json = json!({ "error": { "code": "route_not_found", "message": "未找到" } });
     let failure: ErrorEnvelope = serde_json::from_value(failure_json.clone())?;
     assert_eq!(serde_json::to_value(failure)?, failure_json);
 
@@ -231,5 +235,118 @@ fn task_rows_and_requests_have_no_single_episode_field() -> serde_json::Result<(
     let parsed: TaskRow = serde_json::from_value(row.clone())?;
     assert_eq!(parsed.episodes, [163, 164]);
     assert_eq!(serde_json::to_value(&parsed)?, row);
+    Ok(())
+}
+
+#[test]
+fn error_codes_round_trip_and_match_their_wire_names() -> serde_json::Result<()> {
+    for code in ErrorCode::ALL {
+        let wire = serde_json::to_value(code)?;
+        assert_eq!(wire, Value::String(code.as_str().to_string()));
+        assert_eq!(ErrorCode::parse(code.as_str()), Some(code));
+        let parsed: ErrorCode = serde_json::from_value(wire)?;
+        assert_eq!(parsed, code);
+    }
+    Ok(())
+}
+
+#[test]
+fn config_services_round_trip_and_match_their_wire_names() -> serde_json::Result<()> {
+    for service in ConfigService::ALL {
+        let wire = serde_json::to_value(service)?;
+        assert_eq!(wire, Value::String(service.as_str().to_string()));
+        assert_eq!(ConfigService::parse(service.as_str()), Some(service));
+        let parsed: ConfigService = serde_json::from_value(wire)?;
+        assert_eq!(parsed, service);
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_types_round_trip_and_omit_optional_fields() -> serde_json::Result<()> {
+    let item_json = json!({ "id": "42", "fields": { "title": "新名" } });
+    let item: BatchUpdateItem = serde_json::from_value(item_json.clone())?;
+    assert_eq!(item.fields.title.as_deref(), Some("新名"));
+    assert_eq!(item.fields.episodes, None);
+    assert_eq!(serde_json::to_value(&item)?, item_json);
+
+    let cleared = BatchUpdateItem {
+        id: "42".to_string(),
+        fields: BatchUpdateFields {
+            title: None,
+            episodes: Some(Vec::new()),
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&cleared)?,
+        json!({ "id": "42", "fields": { "episodes": [] } })
+    );
+
+    let result_json = json!({
+        "results": [
+            { "index": 0, "id": "42", "status": 200 },
+            { "index": 1, "status": 429, "error": { "code": "too_many_requests", "message": "请求过于频繁" } }
+        ],
+        "summary": { "succeeded": 1, "failed": 1, "skipped": 0 }
+    });
+    let result: BatchResult = serde_json::from_value(result_json.clone())?;
+    assert_eq!(serde_json::to_value(&result)?, result_json);
+    assert_eq!(
+        result.summary,
+        BatchSummary {
+            succeeded: 1,
+            failed: 1,
+            skipped: 0
+        }
+    );
+    let failed: &BatchItemResult = result.results.get(1).expect("第二条结果");
+    assert_eq!(
+        failed.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::TooManyRequests)
+    );
+    Ok(())
+}
+
+#[test]
+fn webhook_types_round_trip_and_never_echo_the_secret() -> serde_json::Result<()> {
+    let create_json = json!({ "url": "https://example.com/hook", "secret": "0123456789abcdef" });
+    let create: WebhookCreate = serde_json::from_value(create_json.clone())?;
+    assert_eq!(serde_json::to_value(&create)?, create_json);
+
+    let webhook_json =
+        json!({ "id": "w1", "url": "https://example.com/hook", "created_at": 1796630700000_i64 });
+    let webhook: Webhook = serde_json::from_value(webhook_json.clone())?;
+    assert_eq!(serde_json::to_value(&webhook)?, webhook_json);
+    Ok(())
+}
+
+#[test]
+fn config_test_types_round_trip_and_omit_empty_suggestions() -> serde_json::Result<()> {
+    let request_json =
+        json!({ "service": "jellyfin", "values": { "JELLYFIN_URL": "http://media.local" } });
+    let request: ConfigTestRequest = serde_json::from_value(request_json.clone())?;
+    assert_eq!(request.service, ConfigService::Jellyfin);
+    assert_eq!(serde_json::to_value(&request)?, request_json);
+
+    let response_json = json!({ "ok": true, "message": "连接成功（12ms）" });
+    let response: ConfigTestResponse = serde_json::from_value(response_json.clone())?;
+    assert!(response.suggestions.is_empty());
+    assert_eq!(serde_json::to_value(&response)?, response_json);
+
+    let suggested = ConfigTestResponse {
+        ok: true,
+        message: "连接成功（12ms）".to_string(),
+        suggestions: [("JELLYFIN_MEDIA_ROOT".to_string(), "/media".to_string())]
+            .into_iter()
+            .collect(),
+    };
+    assert_eq!(
+        serde_json::to_value(&suggested)?,
+        json!({
+            "ok": true,
+            "message": "连接成功（12ms）",
+            "suggestions": { "JELLYFIN_MEDIA_ROOT": "/media" }
+        })
+    );
     Ok(())
 }

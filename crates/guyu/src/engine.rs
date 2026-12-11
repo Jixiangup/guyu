@@ -27,12 +27,12 @@ use crate::extension::{
 };
 use crate::metadata;
 use crate::state::{State, TaskError, TaskRecord, TaskStepOutput, now_ms};
-use guyu_api::{TransferDirection, TransferInfo, TransferPhase};
+use guyu_api::{ErrorCode, TransferDirection, TransferInfo, TransferPhase};
 
 /// 提交前就被拒绝的任务：请求本身不合法或当前环境没法安全地执行它。
 #[derive(Debug)]
 pub struct RequestRejected {
-    pub code: &'static str,
+    pub code: ErrorCode,
     pub message: String,
 }
 
@@ -283,7 +283,7 @@ impl Engine {
     ) -> Result<(), RequestRejected> {
         if is_completion(req) && snapshot.by_kind(ExtensionKind::Metadata).is_empty() {
             return Err(RequestRejected {
-                code: "episode_required",
+                code: ErrorCode::EpisodeRequired,
                 message: "tv/anime 任务需要指定 episodes；不指定就是补全任务，要求安装 metadata 扩展（如 metadata-tmdb）来查出缺哪几集".to_string(),
             });
         }
@@ -352,7 +352,7 @@ impl Engine {
             metadata::explicit_media_id(req.decision_params.as_deref().unwrap_or("{}")).map_err(
                 |error| {
                     StartFailure::Rejected(RequestRejected {
-                        code: "invalid_field",
+                        code: ErrorCode::InvalidField,
                         message: format!("{error:#}"),
                     })
                 },
@@ -371,7 +371,7 @@ impl Engine {
                     .collect();
                 if remaining.is_empty() {
                     return Err(StartFailure::Rejected(RequestRejected {
-                        code: "episode_exists",
+                        code: ErrorCode::EpisodeExists,
                         message: "这些集已在媒体库，跳过下载（要替换请带 force）".to_string(),
                     }));
                 }

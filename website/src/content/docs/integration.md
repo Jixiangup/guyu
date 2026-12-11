@@ -571,7 +571,7 @@ curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" \
 # {"ok":true,"message":"Jellyfin 连接成功（10.10.0）（12ms）","suggestions":{"JELLYFIN_MEDIA_ROOT":"/media"}}
 ```
 
-- 支持 `pansou` / `openlist` / `tmdb` / `jellyfin` / `quark`；未知服务 422 `unknown_service`，必填键缺失 422 `invalid_field`；
+- 支持 `pansou` / `openlist` / `tmdb` / `jellyfin` / `quark`；未知服务在请求体解析时被拒绝（400 `invalid_field`），必填键缺失 422 `invalid_field`；
 - `values` 是表单当前值、**不落库**，缺的键回退到生效配置；
 - 结果永远以 200 返回，`ok` / `message` 表达成败；Jellyfin 测试附带的 `suggestions` 是媒体根的回填建议。
 

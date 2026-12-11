@@ -11,10 +11,12 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use guyu_api::{ActionResult, ConfigPatch, ExtensionCatalogPage, ExtensionGrants};
+use guyu_api::{
+    ActionResult, ConfigPatch, ConfigService, ConfigTestRequest, ConfigTestResponse, ErrorCode,
+    ExtensionCatalogPage, ExtensionGrants,
+};
 pub use guyu_api::{ConfigView, ExtensionConfigStatus};
 use guyu_core::{ConfigValueType, Profile};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -90,7 +92,10 @@ fn require_extension(
     extension_id: &str,
 ) -> Result<Arc<LoadedExtension>, ApiError> {
     snapshot.get(extension_id).ok_or_else(|| {
-        ApiError::not_found("extension_not_found", format!("扩展 {extension_id} 未加载"))
+        ApiError::not_found(
+            ErrorCode::ExtensionNotFound,
+            format!("扩展 {extension_id} 未加载"),
+        )
     })
 }
 
@@ -277,7 +282,7 @@ pub async fn put_extension_config(
                     continue;
                 }
                 field.matches(&value).map_err(|error| {
-                    ApiError::unprocessable("invalid_config", error.to_string())
+                    ApiError::unprocessable(ErrorCode::InvalidConfig, error.to_string())
                 })?;
                 let raw = value
                     .as_str()
@@ -333,7 +338,7 @@ pub async fn patch_extension_config(
                     .find(|field| field.key == key)
                     .ok_or_else(|| {
                         ApiError::unprocessable(
-                            "unknown_config_key",
+                            ErrorCode::UnknownConfigKey,
                             format!("未声明的配置项:{key}"),
                         )
                     })?;
@@ -353,7 +358,7 @@ pub async fn patch_extension_config(
                 field.matches(&value).map_err(|error| {
                     let message = error.to_string();
                     let error = if has_declared_type {
-                        ApiError::unprocessable("invalid_config", &message)
+                        ApiError::unprocessable(ErrorCode::InvalidConfig, &message)
                     } else {
                         ApiError::invalid_field(&message)
                     };
@@ -413,8 +418,9 @@ pub async fn put_extension_grants(
             ensure_catalog_version(requested_version.as_ref(), &snapshot.catalog_version())?;
             let extension = require_extension(&snapshot, &extension_id)?;
             let capabilities = extension.capabilities().map_err(ApiError::from)?;
-            validate_grants(&capabilities, &grants)
-                .map_err(|error| ApiError::unprocessable("invalid_grant", error.to_string()))?;
+            validate_grants(&capabilities, &grants).map_err(|error| {
+                ApiError::unprocessable(ErrorCode::InvalidGrant, error.to_string())
+            })?;
             engine
                 .state
                 .grants_replace(&extension_id, &grants)
@@ -446,13 +452,13 @@ pub async fn run_extension_action(
                 .any(|action| action.id == action_id)
             {
                 return Err(ApiError::not_found(
-                    "action_not_found",
+                    ErrorCode::ActionNotFound,
                     format!("扩展 {extension_id} 未声明动作 {action_id}"),
                 ));
             }
-            let result = extension
-                .call_action(&action_id)
-                .map_err(|error| ApiError::unprocessable("action_failed", error.to_string()))?;
+            let result = extension.call_action(&action_id).map_err(|error| {
+                ApiError::unprocessable(ErrorCode::ActionFailed, error.to_string())
+            })?;
             Ok((snapshot.catalog_version(), result))
         })
         .await?;
@@ -483,15 +489,15 @@ pub async fn put_profile(
 ) -> Result<Json<Profile>, ApiError> {
     let value = parse_json::<serde_json::Value>(&body)?;
     let yaml = serde_yaml::to_string(&value).map_err(|error| {
-        ApiError::unprocessable("invalid_field", format!("方案无法解析:{error}"))
+        ApiError::unprocessable(ErrorCode::InvalidField, format!("方案无法解析:{error}"))
     })?;
     let profile = Profile::parse(&yaml)
-        .map_err(|error| ApiError::unprocessable("invalid_field", error.to_string()))?;
+        .map_err(|error| ApiError::unprocessable(ErrorCode::InvalidField, error.to_string()))?;
     app.blocking(move |engine| {
         let snapshot = engine.registry.snapshot();
-        profile
-            .check(&snapshot.declarations())
-            .map_err(|error| ApiError::unprocessable("invalid_profile", error.to_string()))?;
+        profile.check(&snapshot.declarations()).map_err(|error| {
+            ApiError::unprocessable(ErrorCode::InvalidProfile, error.to_string())
+        })?;
         engine
             .state
             .save_profile(&profile, true)
@@ -527,13 +533,14 @@ pub async fn patch_config(
         .keys()
         .find(|key| !SETTABLE_KEYS.contains(&key.as_str()))
     {
-        return Err(
-            ApiError::unprocessable("unknown_config_key", format!("未知配置键:{unknown}"))
-                .with_details(field_details(
-                    "values",
-                    &format!("{unknown} 不在可配置清单里"),
-                )),
-        );
+        return Err(ApiError::unprocessable(
+            ErrorCode::UnknownConfigKey,
+            format!("未知配置键:{unknown}"),
+        )
+        .with_details(field_details(
+            "values",
+            &format!("{unknown} 不在可配置清单里"),
+        )));
     }
 
     let prospective = app
@@ -557,11 +564,14 @@ pub async fn patch_config(
                     .read()
                     .map_err(|_| ApiError::internal("读取生效配置失败"))?;
                 let prospective = current.with_stored(&next_stored).map_err(|error| {
-                    ApiError::unprocessable("invalid_config", format!("配置校验失败：{error:#}"))
+                    ApiError::unprocessable(
+                        ErrorCode::InvalidConfig,
+                        format!("配置校验失败：{error:#}"),
+                    )
                 })?;
                 if let Err(error) = prospective.webhook_target() {
                     return Err(ApiError::unprocessable(
-                        "invalid_config",
+                        ErrorCode::InvalidConfig,
                         format!("配置校验失败：{error:#}"),
                     ));
                 }
@@ -609,32 +619,14 @@ pub async fn patch_config(
 
 // ---------- 连通性测试 ----------
 
-/// 连通性测试请求：`service` 是服务名，`values` 是本次测试的字段覆盖值（不落库）。
-#[derive(Deserialize)]
-struct TestRequest {
-    service: String,
-    #[serde(default)]
-    values: HashMap<String, String>,
-}
-
-/// 连通性测试结果：`suggestions` 是可选的回填建议（例如 Jellyfin 的媒体根）。
-#[derive(Debug, Serialize)]
-pub struct TestResponse {
-    ok: bool,
-    message: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    suggestions: HashMap<String, String>,
-}
-
 /// 每个服务测试时必填的键；缺了直接 422，不发起请求。
-fn required_keys(service: &str) -> Option<&'static [&'static str]> {
+fn required_keys(service: ConfigService) -> &'static [&'static str] {
     match service {
-        "pansou" => Some(&["PANSOU_BASE_URL", "PANSOU_USER", "PANSOU_PASSWORD"]),
-        "openlist" => Some(&["OPENLIST_URL"]),
-        "tmdb" => Some(&["TMDB_API_KEY"]),
-        "jellyfin" => Some(&["JELLYFIN_URL", "JELLYFIN_API_KEY"]),
-        "quark" => Some(&["QUARK_COOKIE"]),
-        _ => None,
+        ConfigService::Pansou => &["PANSOU_BASE_URL", "PANSOU_USER", "PANSOU_PASSWORD"],
+        ConfigService::Openlist => &["OPENLIST_URL"],
+        ConfigService::Tmdb => &["TMDB_API_KEY"],
+        ConfigService::Jellyfin => &["JELLYFIN_URL", "JELLYFIN_API_KEY"],
+        ConfigService::Quark => &["QUARK_COOKIE"],
     }
 }
 
@@ -642,19 +634,19 @@ fn value_of<'a>(config: &'a HashMap<String, String>, key: &str) -> &'a str {
     config.get(key).map(String::as_str).unwrap_or_default()
 }
 
-fn ok(message: impl Into<String>) -> TestResponse {
-    TestResponse {
+fn ok(message: impl Into<String>) -> ConfigTestResponse {
+    ConfigTestResponse {
         ok: true,
         message: message.into(),
-        suggestions: HashMap::new(),
+        suggestions: BTreeMap::new(),
     }
 }
 
-fn failed(message: impl Into<String>) -> TestResponse {
-    TestResponse {
+fn failed(message: impl Into<String>) -> ConfigTestResponse {
+    ConfigTestResponse {
         ok: false,
         message: message.into(),
-        suggestions: HashMap::new(),
+        suggestions: BTreeMap::new(),
     }
 }
 
@@ -669,21 +661,14 @@ fn network_error(error: &reqwest::Error) -> String {
 /// `POST /api/v1/config/test`：用表单当前值（合并到生效配置之上）做一次连通性测试。
 ///
 /// 测试请求由宿主代发：浏览器直接调外部服务会被 CORS 拦住。结果永远以 200 返回，
-/// 连不上、凭据错误等都在 `ok` / `message` 里表达，未知服务才用 422。
+/// 连不上、凭据错误等都在 `ok` / `message` 里表达；`service` 不是声明过的服务时
+/// 请求体解析失败，返回 400 `invalid_field`。
 pub async fn test_config(
     State(app): State<AppState>,
     RawBody(body): RawBody,
-) -> Result<Json<TestResponse>, ApiError> {
-    let request: TestRequest = parse_json(&body)?;
-    let required = required_keys(&request.service).ok_or_else(|| {
-        ApiError::unprocessable(
-            "unknown_service",
-            format!(
-                "未知服务:{}（可选 pansou / openlist / tmdb / jellyfin / quark）",
-                request.service
-            ),
-        )
-    })?;
+) -> Result<Json<ConfigTestResponse>, ApiError> {
+    let request: ConfigTestRequest = parse_json(&body)?;
+    let required = required_keys(request.service);
 
     // 生效配置 = 当前 envs（已合并 SQLite 保存值与 .env）+ 请求提供的值。
     let mut effective = app
@@ -706,7 +691,7 @@ pub async fn test_config(
         .collect();
     if !missing.is_empty() {
         return Err(ApiError::unprocessable(
-            "invalid_field",
+            ErrorCode::InvalidField,
             format!("缺少必填配置:{}", missing.join("、")),
         )
         .with_details(field_details(
@@ -720,20 +705,22 @@ pub async fn test_config(
         .build()
         .unwrap_or_default();
     let started = std::time::Instant::now();
-    let mut result = match request.service.as_str() {
-        "pansou" => test_pansou(&client, &effective).await,
-        "openlist" => test_openlist(&client, &effective).await,
-        "tmdb" => test_tmdb(&client, &effective).await,
-        "jellyfin" => test_jellyfin(&client, &effective).await,
-        "quark" => test_quark(&client, &effective).await,
-        _ => failed("未知服务"),
+    let mut result = match request.service {
+        ConfigService::Pansou => test_pansou(&client, &effective).await,
+        ConfigService::Openlist => test_openlist(&client, &effective).await,
+        ConfigService::Tmdb => test_tmdb(&client, &effective).await,
+        ConfigService::Jellyfin => test_jellyfin(&client, &effective).await,
+        ConfigService::Quark => test_quark(&client, &effective).await,
     };
     result.message = format!("{}（{}ms）", result.message, started.elapsed().as_millis());
     Ok(Json(result))
 }
 
 /// PanSou：试一次登录（与 search-pansou 扩展同一接口），响应带 `token` 才算通过。
-async fn test_pansou(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
+async fn test_pansou(
+    client: &reqwest::Client,
+    config: &HashMap<String, String>,
+) -> ConfigTestResponse {
     let base = value_of(config, "PANSOU_BASE_URL").trim_end_matches('/');
     let body = serde_json::json!({
         "username": value_of(config, "PANSOU_USER"),
@@ -762,7 +749,10 @@ async fn test_pansou(client: &reqwest::Client, config: &HashMap<String, String>)
 }
 
 /// OpenList：列根目录一次（与 downloader-openlist 扩展同一接口）。令牌可留空（未开认证的实例）。
-async fn test_openlist(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
+async fn test_openlist(
+    client: &reqwest::Client,
+    config: &HashMap<String, String>,
+) -> ConfigTestResponse {
     let base = value_of(config, "OPENLIST_URL").trim_end_matches('/');
     let body = serde_json::json!({ "path": "/", "page": 1, "per_page": 1, "refresh": false });
     let mut request = client.post(format!("{base}/api/fs/list")).json(&body);
@@ -785,7 +775,10 @@ async fn test_openlist(client: &reqwest::Client, config: &HashMap<String, String
 }
 
 /// TMDb：查一次配置接口；v3 Key 放查询参数，v4 读取令牌（eyJ 开头）放 Bearer 头。
-async fn test_tmdb(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
+async fn test_tmdb(
+    client: &reqwest::Client,
+    config: &HashMap<String, String>,
+) -> ConfigTestResponse {
     let base = value_of(config, "TMDB_BASE_URL");
     let base = if base.is_empty() {
         DEFAULT_TMDB_BASE_URL
@@ -819,7 +812,10 @@ async fn test_tmdb(client: &reqwest::Client, config: &HashMap<String, String>) -
 /// 作为 `JELLYFIN_MEDIA_ROOT` 的回填建议。
 ///
 /// Jellyfin 12 起不再接受 `X-Emby-Token` 头，认证统一用 `Authorization: MediaBrowser Token="…"`。
-async fn test_jellyfin(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
+async fn test_jellyfin(
+    client: &reqwest::Client,
+    config: &HashMap<String, String>,
+) -> ConfigTestResponse {
     let base = value_of(config, "JELLYFIN_URL").trim_end_matches('/');
     let key = value_of(config, "JELLYFIN_API_KEY");
     let auth = format!(r#"MediaBrowser Token="{key}""#);
@@ -889,7 +885,10 @@ async fn test_jellyfin(client: &reqwest::Client, config: &HashMap<String, String
 }
 
 /// 夸克：查一次账户信息，Cookie 无效时接口返回非 200 的 status。
-async fn test_quark(client: &reqwest::Client, config: &HashMap<String, String>) -> TestResponse {
+async fn test_quark(
+    client: &reqwest::Client,
+    config: &HashMap<String, String>,
+) -> ConfigTestResponse {
     let response = match client
         .get("https://pan.quark.cn/account/info")
         .header("Cookie", value_of(config, "QUARK_COOKIE"))
