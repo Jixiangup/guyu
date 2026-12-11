@@ -2519,6 +2519,7 @@ components:
 
   schemas:
     Profile:
+      x-rust-type: guyu_api::Profile
       type: object
       required: [name, steps]
       properties:
@@ -2539,6 +2540,7 @@ components:
                     items: { type: string }
 
     ExtensionGrants:
+      x-rust-type: guyu_api::ExtensionGrants
       type: object
       additionalProperties:
         type: object
@@ -2556,6 +2558,7 @@ components:
       examples: ['42']
 
     MediaKind:
+      x-rust-type: guyu_api::MediaKind
       type: string
       description: |
         媒体类型，影响转存时的网盘分类目录与整理时的命名规则。
@@ -2570,6 +2573,7 @@ components:
         anime: 动画类作品的统称，包含日番、国漫与国产动画；转存到「动画」目录
 
     TaskCreate:
+      x-rust-type: guyu_api::CreateTaskRequest
       type: object
       required: [title]
       additionalProperties: false
@@ -2621,6 +2625,7 @@ components:
           description: 保存草稿时使用的方案名；省略时使用当前默认方案。方案快照随任务保存。
 
     TaskUpdate:
+      x-rust-type: guyu_api::UpdateTaskRequest
       type: object
       additionalProperties: false
       description: 草稿编辑补丁。缺省字段保持原值；可清空字段传空字符串。
@@ -2676,6 +2681,7 @@ components:
               items: { type: integer, minimum: 0, maximum: 9999 }
 
     Task:
+      x-rust-type: guyu_api::TaskRow
       type: object
       required: [id, title, kind, status, progress, created_at, updated_at]
       properties:
@@ -2765,6 +2771,7 @@ components:
           $ref: '#/components/schemas/TaskActions'
 
     CandidateAttempt:
+      x-rust-type: guyu_api::CandidateAttempt
       type: object
       required: [candidate_id, reason, at, round]
       description: 一次候选尝试记录。诊断信息使用脱敏候选 ID 与错误码，不含完整分享链接、提取码或凭据。
@@ -2788,17 +2795,20 @@ components:
           description: 第几轮执行；重试会递增。
 
     TransferDirection:
+      x-rust-type: guyu_api::TransferDirection
       type: string
       enum: [download, upload]
 
     TransferPhase:
+      x-rust-type: guyu_api::TransferPhase
       type: string
       description: 传输阶段。`sending` 正在传字节，`sent` 字节已发完等待远端确认，`done` 该文件完成。
       enum: [sending, sent, done]
 
     TransferInfo:
+      x-rust-type: guyu_api::TransferInfo
       type: object
-      required: [direction, file_id, file_name, phase]
+      required: [direction, file_id, file_name, bytes, phase]
       description: |
         当前文件的结构化传输信息。桌面与 Web 按这些字段显示「第几集、已传多少、多少速率」，
         不从任务文案反解析。当前文件进度独立于任务总进度。
@@ -2829,6 +2839,7 @@ components:
           $ref: '#/components/schemas/TransferPhase'
 
     TaskMetadata:
+      x-rust-type: guyu_api::TaskMetadata
       type: object
       description: |
         保存草稿后由宿主异步查询的真实媒体元数据，只用于展示。查询状态可区分
@@ -2871,8 +2882,10 @@ components:
           description: "可恢复失败的原因，配合 `status: failed` 展示。"
 
     TaskActions:
+      x-rust-type: guyu_api::TaskActions
       type: object
       description: 宿主允许在任务上执行的操作。界面按这里的判断展示按钮，不自行推导状态。
+      required: [edit, start, copy, unqueue, revert_to_draft]
       properties:
         edit: { type: boolean, description: 可以编辑执行参数（仅草稿）。 }
         start: { type: boolean, description: 可以开始任务（仅草稿）。 }
@@ -2881,6 +2894,7 @@ components:
         revert_to_draft: { type: boolean, description: 可以转回草稿（仅取消排队的任务）。 }
 
     EpisodeItem:
+      x-rust-type: guyu_api::EpisodeItem
       type: object
       required: [episode, status]
       properties:
@@ -2893,8 +2907,9 @@ components:
           description: 失败分集的原因。
 
     Candidate:
+      x-rust-type: guyu_api::Candidate
       type: object
-      required: [id, title, share_url, source]
+      required: [id, title, share_url, source, files, meta]
       properties:
         id:
           type: string
@@ -2919,6 +2934,7 @@ components:
           description: 附加元数据，JSON 字符串。
 
     TaskEvent:
+      x-rust-type: guyu_api::TaskEvent
       type: object
       description: |
         统一的任务事件。WebSocket 的每个 text 帧、SSE 的 `data`、Webhook 的请求体都是这个结构。
@@ -2980,6 +2996,8 @@ components:
           examples: [1796630760000]
 
     WebSocketPing:
+      x-rust-type: none
+      x-rust-reason: WebSocket 控制帧由宿主内部维护，不进入 guyu_api。
       type: object
       description: 客户端发给服务端的文本帧，用于浏览器类客户端无法发协议层 Ping 帧的场景。服务端回 `WebSocketPong`。
       required: [type]
@@ -2989,6 +3007,8 @@ components:
           const: ping
 
     WebSocketPong:
+      x-rust-type: none
+      x-rust-reason: WebSocket 控制帧由宿主内部维护，不进入 guyu_api。
       type: object
       description: 服务端对 `WebSocketPing` 的回复。协议层 Ping 帧则回协议层 Pong 帧。
       required: [type]
@@ -3030,6 +3050,7 @@ components:
           examples: [1796630700000]
 
     ConfigPatch:
+      x-rust-type: guyu_api::ConfigPatch
       type: object
       required: [values]
       additionalProperties: false
@@ -3042,6 +3063,7 @@ components:
           description: 要保存的键值对；键必须在配置目录内（如 `QUARK_STAGE_FID`），空字符串删除该键。
 
     ConfigView:
+      x-rust-type: guyu_api::ConfigView
       type: object
       required: [stored, env_overrides, defaults]
       properties:
@@ -3093,6 +3115,7 @@ components:
           description: 可选的回填建议，例如 Jellyfin 测试附带的媒体根路径。
 
     ExtensionDeclaration:
+      x-rust-type: guyu_api::ExtensionDeclaration
       type: object
       required: [name, label, abi, input, output]
       properties:
@@ -3158,6 +3181,7 @@ components:
             page: { type: boolean }
 
     ExtensionConfigStatus:
+      x-rust-type: guyu_api::ExtensionConfigStatus
       type: object
       required: [values, configured_secrets]
       properties:
@@ -3173,6 +3197,8 @@ components:
             type: boolean
 
     ExtensionList:
+      x-rust-type: none
+      x-rust-reason: 分页包装，由 guyu_api::Page<ExtensionSummary> 生成，没有独立 Rust 类型。
       type: object
       required: [items, limit, cursor, next_cursor, instance_id, revision]
       properties:
@@ -3202,6 +3228,7 @@ components:
             查询参数原样传回；不能跨宿主实例或跨重启比较修订号。
 
     ExtensionSummary:
+      x-rust-type: guyu_api::ExtensionSummary
       type: object
       description: 扩展目录中的一项，只含列表与侧栏需要的公开字段。
       required: [name, label, page]
@@ -3224,6 +3251,7 @@ components:
           examples: ['0.1.0']
 
     ExtensionCatalogSnapshot:
+      x-rust-type: guyu_api::ExtensionCatalogSnapshot
       type: object
       description: |
         一份完整目录快照。SSE 首连、断线重连与每次目录变化都下发该结构，客户端按
@@ -3247,6 +3275,7 @@ components:
             $ref: '#/components/schemas/ExtensionSummary'
 
     PublishExtensionRequest:
+      x-rust-type: guyu_api::PublishExtensionRequest
       type: object
       description: 本地发布请求。调用方先在本机构建并校验完整包，再把清单与组件提交给宿主。
       required: [manifest, wasm]
@@ -3273,6 +3302,7 @@ components:
           examples: ['0.1.0']
 
     PublishExtensionResult:
+      x-rust-type: guyu_api::PublishExtensionResult
       type: object
       description: |
         本地发布或重载中一个扩展的激活结果。成功返回意味着磁盘与内存都已提交；失败通过
@@ -3307,6 +3337,7 @@ components:
           examples: [true]
 
     ReloadExtensionsResult:
+      x-rust-type: guyu_api::ReloadExtensionsResult
       type: object
       description: 重新扫描安装目录并激活磁盘版本的结果。
       required: [instance_id, revision, extensions]
@@ -3328,6 +3359,8 @@ components:
             $ref: '#/components/schemas/PublishExtensionResult'
 
     StoreExtensionList:
+      x-rust-type: none
+      x-rust-reason: 分页包装，由 guyu_api::Page<StoreExtension> 生成，没有独立 Rust 类型。
       type: object
       required: [items, limit, cursor, next_cursor]
       properties:
@@ -3346,6 +3379,7 @@ components:
           description: 下一页游标，末页为 `null`。
 
     StoreExtension:
+      x-rust-type: guyu_api::StoreExtension
       type: object
       required: [name, label, versions, installed]
       properties:
@@ -3358,6 +3392,7 @@ components:
         installed: { type: boolean }
 
     StoreExtensionVersion:
+      x-rust-type: guyu_api::StoreVersion
       type: object
       required: [version, abi, compatible, manifest, wasm]
       properties:
@@ -3370,6 +3405,7 @@ components:
           $ref: '#/components/schemas/StoreArtifact'
 
     StoreArtifact:
+      x-rust-type: guyu_api::StoreArtifact
       type: object
       required: [size, sha256]
       properties:
@@ -3382,6 +3418,7 @@ components:
           description: 产物的 SHA-256 摘要。
 
     StoreExtensionInstallResult:
+      x-rust-type: guyu_api::InstallResult
       type: object
       description: 商店安装结果。成功返回时包已经落盘并在内存中激活，不需要重启宿主。
       required: [name, version, instance_id, revision]
@@ -3404,6 +3441,8 @@ components:
           examples: [8]
 
     TaskList:
+      x-rust-type: none
+      x-rust-reason: 分页包装，由 guyu_api::Page<TaskRow> 生成，没有独立 Rust 类型。
       type: object
       required: [items, limit, cursor, next_cursor]
       properties:
@@ -3423,6 +3462,8 @@ components:
           description: 翻下一页用的游标；没有下一页时为 `null`。
 
     CandidateList:
+      x-rust-type: none
+      x-rust-reason: 分页包装，由 guyu_api::Page<Candidate> 生成，没有独立 Rust 类型。
       type: object
       required: [items, limit, cursor, next_cursor]
       properties:
@@ -3442,6 +3483,7 @@ components:
           description: 翻下一页用的游标；没有下一页时为 `null`。
 
     Error:
+      x-rust-type: guyu_api::ErrorEnvelope
       type: object
       required: [error]
       additionalProperties: false
@@ -3552,6 +3594,7 @@ components:
         upstream_unavailable: 下游依赖不可用，例如网盘或搜索服务（502 / 503）
 
     ErrorObject:
+      x-rust-type: guyu_api::ErrorObject
       type: object
       required: [code, message]
       additionalProperties: false

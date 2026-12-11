@@ -10,11 +10,14 @@
 | `guyu-ui` | 控制台共享界面组件与页面骨架，保持社区界面风格统一；已发布 | 无（`gpui-kit`） |
 | 宿主核心和宿主 | 领域编排、持久化、文件操作、Wasmtime 服务 | `guyu-api` 和宿主专用实现 |
 | `console` | GPUI UI、会话生命周期、操作系统和浏览器集成 | `guyu-client`、`guyu-api`、`guyu-ui`、`gpui-kit` |
+| `cli` | 命令行客户端：点播提交、跟踪、`doctor` 自检 | `guyu-client`、`guyu-api`、`guyu-core`、宿主（`doctor` 本地自检） |
+| `telegram-bot` | Telegram 入口，业务全部走宿主 HTTP | `guyu-client`、`guyu-api`、`guyu-core` |
 
-- HTTP、SSE 对外模型由 API 层拥有，宿主在边界把内部记录转换成公共 DTO。客户端直接使用同一类型。宿主领域代码需要同一语义类型时引用或显式重导出。通用共享类型的归属由使用场景决定，核对[类型建模](type-modeling.md)和[HTTP 约定](http-api-conventions.md)。
+- HTTP、SSE 对外模型由 API 层拥有，宿主在边界把内部记录转换成公共 DTO。客户端直接使用同一类型。宿主领域代码需要同一语义类型时引用或显式重导出。通用共享类型的归属由使用场景决定，核对[类型建模](type-modeling.md)、[HTTP 约定](http-api-conventions.md)和[HTTP 契约与客户端同步](api-contract.md)。
 - 公开模型依赖可移植的序列化和数据类型。鉴权、请求超时和重连属于客户端或应用的传输策略。GPUI、Wasmtime、SQLite 和媒体文件操作曾被带入客户端依赖图时，将用到的公共契约移到其独立 owner。
 - 扩展与宿主的 ABI 只有一份：WIT 在 `crates/extension-api/wit/`。宿主侧绑定（`guyu-wasm-abi`，不发布）和扩展侧（`guyu-extension-api`）都读这一份，禁止在别处复制 WIT。
 - 控制台的共享控件放 `guyu-ui`，控制台只组合它和 GPUI Kit；`guyu-ui` 不得依赖 `guyu-api`、`guyu-client` 或宿主 crate。控制台壳、功能和共享控件的具体分层见 [GPUI 控制台约定](gpui-console.md)。
+- 仓库内客户端访问宿主的唯一通道是 `guyu-client`：`console`、`cli`、`telegram-bot` 都复用它的 `Client` 和 `guyu-api` 的 DTO，不硬编码 `/api/v1` 路径、不复制同名结构。CLI 的同步调用由 `guyu-client` 的 blocking 入口提供。存量例外只登记在 `scripts/api-contract-allowlist.json`，见 [HTTP 契约与客户端同步](api-contract.md)。
 - 提议拆 crate 时说明生命周期、至少一个真实调用方、测试或发布目的以及依赖方向。
 
 ## crates.io 与兼容

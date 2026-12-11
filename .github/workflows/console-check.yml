@@ -7,6 +7,9 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'scripts/check-crate-boundaries.py'
+      - 'scripts/check-api-contract.py'
+      - 'scripts/api-contract-allowlist.json'
+      - 'website/src/openapi/**'
       - '.github/workflows/console-check.yml'
   push:
     branches: [main]
@@ -15,6 +18,9 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'scripts/check-crate-boundaries.py'
+      - 'scripts/check-api-contract.py'
+      - 'scripts/api-contract-allowlist.json'
+      - 'website/src/openapi/**'
       - '.github/workflows/console-check.yml'
 
 permissions:
@@ -24,11 +30,23 @@ jobs:
   contracts:
     runs-on: ubuntu-24.04
     steps:
+      # 取完整历史：--forbid-new-debt 要读基线分支上的放行清单做对比。
       - uses: actions/checkout@v6
-      - name: 检查依赖边界并测试公开契约
+        with:
+          fetch-depth: 0
+      - name: 安装契约检查依赖
+        run: python3 -m pip install --break-system-packages pyyaml
+      - name: 检查依赖边界与 HTTP 契约
         run: |
           python3 scripts/check-crate-boundaries.py
-          cargo test --locked -p guyu-api -p guyu-client -p guyu-extension-api
+          python3 scripts/check-api-contract.py
+      - name: 确认放行清单只减不增
+        run: |
+          python3 scripts/check-api-contract.py \
+            --forbid-new-debt \
+            --base-ref=origin/${{ github.base_ref || 'main' }}
+      - name: 测试公开契约
+        run: cargo test --locked -p guyu-api -p guyu-client -p guyu-extension-api
   desktop:
     runs-on: macos-15
     steps:

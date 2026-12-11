@@ -262,7 +262,8 @@ job 资源按需定义，不写进默认的批量结构；结果过大时以可�
   - `/api/` 页面：人读的 API 参考；
   - `/openapi.json`：标准 OpenAPI JSON，喂给 Swagger UI、Redoc、Postman、SDK 生成器；
   - `/openapi.yaml`：原始 YAML 原样下发。
-- 改接口先改 `openapi.yaml`，`bun run check && bun run build` 会一并校验。Redocly 都能过才算有效：`npx @redocly/cli lint website/src/openapi/openapi.yaml`。
-- 本文件负责团队约定（为什么这样设计、哪些做法禁止）；`openapi.yaml` 负责单接口的字段与状态码。两者冲突时以 `openapi.yaml` 为准，并回头修正本文件。
-- 接口变更与代码变更在同一次提交里改文档；`openapi.yaml` 里的 `info.version` 在草案期为 `0.1.0-draft`，首版实现落地后改为正式版本号。
+- 接口形状以实现为准：宿主 handler 是行为的事实来源，`openapi.yaml` 是它的机器可读投影。两者冲突时先确认实现是否符合本意，符合就修 `openapi.yaml`，不符合就修实现，不允许只改一边。
+- 允许先改 `openapi.yaml` 确定接口形状，但合并前必须以实现校准，且与代码在同一次提交里完成。`bun run check && bun run build` 会一并校验，Redocly 都能过才算有效：`npx @redocly/cli lint website/src/openapi/openapi.yaml`。
+- 本文件负责团队约定（为什么这样设计、哪些做法禁止）；`openapi.yaml` 负责单接口的字段与状态码。两者的同步义务、变更扇出清单、客户端约束与自检命令见 [HTTP 契约与客户端同步](api-contract.md)。
+- `openapi.yaml` 里的 `info.version` 在草案期为 `0.1.0-draft`，首版实现落地后改为正式版本号。
 - 示例数据用虚构值：ID 用 `42`、公网 IP 用 `203.0.113.x`、时间用固定值，不出现真实凭据与真实资源。
