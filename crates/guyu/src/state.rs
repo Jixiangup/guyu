@@ -419,6 +419,36 @@ fn settle_items(
     Ok(())
 }
 
+/// 把本步产出的文件并入已保存的清单。
+///
+/// 续跑时下载/发布只处理剩下的分集，若用本步结果整列覆盖，已完成分集的产物就会丢掉，
+/// 后面的 `scope_files` 会因为「没有目标集」失败。按主键去重后追加即可。
+fn merge_artifacts<T, F>(
+    conn: &Connection,
+    id: i64,
+    column: &str,
+    incoming: &[T],
+    key: F,
+) -> Result<String, TaskError>
+where
+    T: Clone + serde::Serialize + serde::de::DeserializeOwned,
+    F: Fn(&T) -> &str,
+{
+    let raw: String = conn.query_row(
+        &format!("SELECT {column} FROM tasks WHERE id = ?1"),
+        [id],
+        |row| row.get(0),
+    )?;
+    let mut merged: Vec<T> = serde_json::from_str(&raw).unwrap_or_default();
+    for item in incoming {
+        let item_key = key(item);
+        merged.retain(|existing| key(existing) != item_key);
+        merged.push(item.clone());
+    }
+    let encoded = serde_json::to_string(&merged).context("产物序列化失败")?;
+    Ok(encoded)
+}
+
 fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
     let row_id: i64 = row.get(0)?;
     let req_json: String = row.get(1)?;
@@ -1384,6 +1414,7 @@ impl State {
         output: TaskStepOutput,
     ) -> Result<(), TaskError> {
         let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
         let (column, value) = match output {
             TaskStepOutput::Candidates(candidates) => (
                 "candidates_json",
@@ -1392,15 +1423,19 @@ impl State {
             TaskStepOutput::Choice(choice) => ("chosen", choice),
             TaskStepOutput::RemoteFiles(files) => (
                 "files_json",
-                serde_json::to_string(&files).context("云端文件序列化失败")?,
+                merge_artifacts(&conn, id_num, "files_json", &files, |file| file.id.as_str())?,
             ),
             TaskStepOutput::LocalFiles(files) => (
                 "local_json",
-                serde_json::to_string(&files).context("本机文件序列化失败")?,
+                merge_artifacts(&conn, id_num, "local_json", &files, |file| {
+                    file.path.as_str()
+                })?,
             ),
             TaskStepOutput::LibraryFiles(files) | TaskStepOutput::Indexed(files) => (
                 "published_json",
-                serde_json::to_string(&files).context("已发布文件序列化失败")?,
+                merge_artifacts(&conn, id_num, "published_json", &files, |file| {
+                    file.target.as_str()
+                })?,
             ),
         };
         let source = format!("{column} = ?4");
@@ -1414,7 +1449,6 @@ impl State {
              WHERE id = ?1 AND deleted_at IS NULL AND step_index = ?2
                AND schedule NOT IN ('done', 'failed', 'cancelled')"
         );
-        let conn = self.conn();
         let changed = conn.execute(&sql, params![id_num, index, now_ms(), value])?;
         if changed == 1 {
             Ok(())
@@ -1654,7 +1688,10 @@ impl State {
     }
 
     /// 将 failed 或已结束的 partial 任务放回队列，并返回重新入队时的快照。
-    /// partial 只把失败分集恢复成待处理，保留已完成分集和任务原有的集数范围。
+    ///
+    /// 失败任务按「续跑」处理：保留已完成步骤的产物（候选、云端文件、暂存文件、已发布文件）
+    /// 和步骤断点，引擎从失败的那一步继续。只有「已完成但还有分集失败」的任务不能续跑
+    /// （它没有失败步骤可回退），改为从第一步重跑，已完成的分集靠分集状态跳过。
     ///
     /// # Errors
     /// 任务不存在返回 [`TaskError::NotFound`]，状态不允许重试返回 [`TaskError::NotFailed`]。
@@ -1665,11 +1702,11 @@ impl State {
         let mut record = get_task_record(&transaction, id_num)?.ok_or(TaskError::NotFound)?;
 
         let partial = run_status(record.schedule, &record.items) == RunStatus::Partial;
-        match record.schedule {
-            ScheduleStatus::Failed => {}
-            ScheduleStatus::Done if partial => {}
+        let resume_from_failed_step = match record.schedule {
+            ScheduleStatus::Failed => true,
+            ScheduleStatus::Done if partial => false,
             _ => return Err(TaskError::NotFailed),
-        }
+        };
 
         // 这次改动之前建的任务可能只在片名里写季；重试时补一次拆分，
         // 否则媒体库会把第七季的集放进 Season 01。
@@ -1684,9 +1721,7 @@ impl State {
             record.items = pending_items(&record.req.episodes);
         } else {
             for item in &mut record.items {
-                if item.status == ItemStatus::Failed
-                    || (!partial && item.status != ItemStatus::Done)
-                {
+                if item.status != ItemStatus::Done {
                     item.status = ItemStatus::Pending;
                     item.error = None;
                 }
@@ -1695,16 +1730,29 @@ impl State {
         let items_json = serde_json::to_string(&record.items).context("分集状态序列化失败")?;
         let req_json = serde_json::to_string(&record.req).context("任务请求序列化失败")?;
         let now = now_ms();
+        // 续跑保留断点；重跑清空断点，让引擎从第一步开始。
+        let (completed_step, step, step_index, step_label) = if resume_from_failed_step {
+            (
+                record.completed_step,
+                record.step.clone(),
+                record.step_index,
+                record.step_label.clone(),
+            )
+        } else {
+            (None, None, None, None)
+        };
         transaction.execute(
             "UPDATE tasks SET stage = ?2, schedule = ?2, progress = 0, message = NULL,
-             candidates_json = '[]', chosen = NULL, chosen_source = NULL, error = NULL,
-             step = NULL, step_index = NULL, step_label = NULL,
-             completed_step = NULL, files_json = '[]', local_json = '[]', published_json = '[]',
-             items_json = ?3, req_json = ?4, attempt_round = attempt_round + 1,
-             updated_at = ?5 WHERE id = ?1",
+             error = NULL, step = ?3, step_index = ?4, step_label = ?5, completed_step = ?6,
+             items_json = ?7, req_json = ?8, attempt_round = attempt_round + 1,
+             updated_at = ?9 WHERE id = ?1",
             params![
                 id_num,
                 ScheduleStatus::Queued.as_str(),
+                step,
+                step_index,
+                step_label,
+                completed_step,
                 items_json,
                 req_json,
                 now

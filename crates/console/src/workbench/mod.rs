@@ -19,3 +19,6 @@ pub(crate) mod settings_window;
 pub mod state;
 #[allow(dead_code)]
 pub(crate) mod theme;
+/// 底部面板与任务详情页共用的实时传输条。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod transfer;

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use crate::workbench::{
     state::parse_episodes_input,
     theme::{FONT_BODY, FONT_META, FONT_SMALL, FONT_TINY, WorkbenchTheme},
+    transfer::transfer_strip,
 };
 use gpui_kit::{
     AnyElement, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, IntoElement,
@@ -26,7 +27,8 @@ use gpui_kit::{
     px,
 };
 use guyu_api::{
-    Candidate, ItemStatus, MediaKind, MetadataStatus, RunStatus, TaskRow, UpdateTaskRequest,
+    Candidate, ItemStatus, MediaKind, MetadataStatus, RunStatus, TaskRow, TransferInfo,
+    UpdateTaskRequest,
 };
 use guyu_client::Client;
 use time::{OffsetDateTime, UtcOffset};
@@ -64,6 +66,8 @@ pub(crate) struct TaskDetail {
     client: Client,
     task_id: String,
     row: Option<TaskRow>,
+    /// 最近一条属于本任务的传输采样；任务结束后清空，进度条只在传输时出现。
+    transfer: Option<TransferInfo>,
     loading: bool,
     load_error: Option<String>,
     action_error: Option<String>,
@@ -94,6 +98,7 @@ impl TaskDetail {
             client,
             task_id,
             row: None,
+            transfer: None,
             loading: false,
             load_error: None,
             action_error: None,
@@ -130,11 +135,27 @@ impl TaskDetail {
         self.load_error = None;
         if row.status.is_terminal() {
             self.confirming_cancel = false;
+            self.transfer = None;
         }
         if !row.actions.edit {
             self.draft_editor = None;
         }
         self.row = Some(row);
+        cx.notify();
+    }
+
+    /// 合入本任务最近一次传输采样；`None` 表示任务当前不在传输。
+    ///
+    /// 采样只用于详情页实时进度条，不写入任务行，也不改任务状态。
+    pub(crate) fn apply_transfer(
+        &mut self,
+        transfer: Option<TransferInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transfer == transfer {
+            return;
+        }
+        self.transfer = transfer;
         cx.notify();
     }
 
@@ -624,10 +645,32 @@ impl TaskDetail {
             return self.render_unavailable(cx);
         };
         let theme = WorkbenchTheme::get(cx);
+        let transfer = self
+            .transfer
+            .as_ref()
+            .filter(|_| !row.status.is_terminal())
+            .map(|info| {
+                div().w_full().min_w_0().pt(px(12.)).child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .overflow_hidden()
+                        .child(transfer_strip(
+                            info,
+                            theme,
+                            mono_font(cx),
+                            "task-detail-transfer",
+                        )),
+                )
+            });
         let mut content = v_flex()
             .w_full()
             .min_w_0()
             .child(self.render_header(row, theme, cx))
+            .children(transfer)
             .children(self.render_status(theme))
             .child(self.render_summary(row, theme, cx))
             .children(self.notice.clone().map(|notice| {

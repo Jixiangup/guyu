@@ -3,7 +3,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -369,6 +372,30 @@ macro_rules! impl_host_traits {
                     Err(e) => Err(HttpError::Transport(e.to_string())),
                 }
             }
+
+            fn digest(
+                &mut self,
+                url: String,
+                headers: Vec<(String, String)>,
+                algorithm: String,
+                label: String,
+            ) -> Result<String, abi::$m::guyu::abi::http::HttpError> {
+                use abi::$m::guyu::abi::http::HttpError;
+                let parsed = url::Url::parse(&url)
+                    .map_err(|error| HttpError::Transport(format!("地址无效:{error}")))?;
+                if let Err(reason) = self.check_allowlist(&parsed) {
+                    return Err(HttpError::Denied(reason));
+                }
+                digest_url(
+                    &self.http,
+                    &self.upload_progress,
+                    &parsed,
+                    &headers,
+                    &algorithm,
+                    &label,
+                )
+                .map_err(HttpError::Transport)
+            }
         }
 
         impl abi::$m::guyu::abi::lock::Host for HostState {
@@ -400,6 +427,11 @@ macro_rules! impl_host_traits {
                     .duration_since(UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_millis() as u64)
                     .unwrap_or_default()
+            }
+
+            fn sleep_ms(&mut self, ms: u64) {
+                // 分块上传的流控退避：按服务端一次窗口的量级给个上限，免得扩展把工作线程睡死。
+                std::thread::sleep(std::time::Duration::from_millis(ms.min(MAX_EXTENSION_SLEEP_MS)));
             }
         }
 
@@ -451,46 +483,29 @@ macro_rules! define_fs_host {
                 headers: Vec<(String, String)>,
                 dest: String,
             ) -> Result<u64, String> {
+                self.download_range(url, headers, dest, 0)
+            }
+
+            fn download_range(
+                &mut self,
+                url: String,
+                headers: Vec<(String, String)>,
+                dest: String,
+                offset: u64,
+            ) -> Result<u64, String> {
                 self.require(CAP_FS_STAGE_DOWNLOAD, None)?;
-                let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
+                let parsed = url::Url::parse(&url).map_err(|e| format!("下载地址无效:{e}"))?;
                 self.check_allowlist(&parsed)?;
                 let dest_path = self.staging_path(&dest)?;
-                if let Some(parent) = dest_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let mut rb = self.http.get(parsed);
-                for (k, v) in headers {
-                    rb = rb.header(k, v);
-                }
-                let mut resp = rb.send().map_err(|e| e.to_string())?;
-                if !resp.status().is_success() {
-                    return Err(format!("下载失败:HTTP {}", resp.status()));
-                }
-                let mut file = std::fs::File::create(&dest_path).map_err(|e| e.to_string())?;
-                let (file_id, file_name, episode) = transfer_identity(&dest);
-                let total_len = resp.content_length().unwrap_or(0);
-                let mut meter = TransferMeter::new(
-                    self.download_progress.clone(),
-                    api_transfer::TransferDirection::Download,
-                    file_id,
-                    file_name,
-                    episode,
-                    total_len,
-                );
-                let mut buffer = vec![0u8; 256 * 1024];
-                loop {
-                    let read = std::io::Read::read(&mut resp, &mut buffer)
-                        .map_err(|e| e.to_string())?;
-                    if read == 0 {
-                        break;
-                    }
-                    std::io::Write::write_all(&mut file, &buffer[..read])
-                        .map_err(|e| e.to_string())?;
-                    meter.advance(read as u64);
-                }
-                // 收尾上报一次完整进度，避免最后不足 1 秒的片段丢失。
-                meter.finish();
-                Ok(meter.bytes())
+                download_into(
+                    &self.http,
+                    &self.download_progress,
+                    &parsed,
+                    &headers,
+                    &dest_path,
+                    &dest,
+                    offset,
+                )
             }
 
             fn upload(
@@ -500,48 +515,37 @@ macro_rules! define_fs_host {
                 method: String,
                 headers: Vec<(String, String)>,
             ) -> Result<abi::$m::guyu::abi::filesystem::UploadResponse, String> {
+                let length = file_length(&self.staging_path(&src)?, &src)?;
+                self.upload_range(src, url, method, headers, 0, length, length)
+            }
+
+            fn upload_range(
+                &mut self,
+                src: String,
+                url: String,
+                method: String,
+                headers: Vec<(String, String)>,
+                offset: u64,
+                length: u64,
+                total: u64,
+            ) -> Result<abi::$m::guyu::abi::filesystem::UploadResponse, String> {
                 self.require(CAP_FS_STAGE_READ, None)?;
                 self.require(CAP_FS_STAGE_UPLOAD, None)?;
                 let parsed = url::Url::parse(&url).map_err(|e| format!("上传地址无效:{e}"))?;
                 self.check_allowlist(&parsed)?;
                 let src_path = self.staging_path(&src)?;
-                let file = std::fs::File::open(&src_path)
-                    .map_err(|e| format!("无法读取待上传文件 {src}:{e}"))?;
-                let length = file
-                    .metadata()
-                    .map_err(|e| format!("无法获取待上传文件 {src} 的大小:{e}"))?
-                    .len();
-                let method = reqwest::Method::from_bytes(method.as_bytes())
-                    .map_err(|e| format!("上传方法无效:{e}"))?;
-
-                tracing::debug!(extension = %self.extension_name, length, "开始上传");
-                // 大文件上传耗时由网速决定，默认的 30 秒总超时会把正常上传截断。
-                // 请求体边读边计量，宿主据此上报当前文件的已发送字节与速率。
-                let (file_id, file_name, episode) = transfer_identity(&src);
-                let meter = TransferMeter::new(
-                    self.upload_progress.clone(),
-                    api_transfer::TransferDirection::Upload,
-                    file_id,
-                    file_name,
-                    episode,
+                let (status, body) = upload_segment(
+                    &self.http,
+                    &self.upload_progress,
+                    &src_path,
+                    &src,
+                    parsed,
+                    method,
+                    headers,
+                    offset,
                     length,
-                );
-                let body = MeteredReader { file, meter };
-                let mut request = self
-                    .http
-                    .request(method, parsed)
-                    .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS))
-                    .body(reqwest::blocking::Body::sized(body, length));
-                for (key, value) in headers {
-                    request = request.header(key, value);
-                }
-                let response = request.send().map_err(|e| format!("上传请求失败:{e}"))?;
-                let status = response.status().as_u16();
-                let body = response
-                    .bytes()
-                    .map_err(|e| format!("读取上传响应失败:{e}"))?
-                    .to_vec();
-                tracing::debug!(extension = %self.extension_name, %src, status, "上传完成");
+                    total,
+                )?;
                 Ok(abi::$m::guyu::abi::filesystem::UploadResponse { status, body })
             }
 
@@ -552,6 +556,37 @@ macro_rules! define_fs_host {
                 match self.staging_path(&path) {
                     Ok(p) => p.exists(),
                     Err(_) => false,
+                }
+            }
+
+            fn size(&mut self, path: String) -> Result<u64, String> {
+                // 下载能力本身已经隐含“可以看暂存文件有多大”，下载扩展不必额外申请读权限，
+                // 否则升级后旧批准会缺一项，任务要等用户重新批准才能续跑。
+                if self.require(CAP_FS_STAGE_READ, None).is_err() {
+                    self.require(CAP_FS_STAGE_DOWNLOAD, None)?;
+                }
+                let p = self.staging_path(&path)?;
+                match std::fs::metadata(&p) {
+                    Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
+                    Ok(_) => Err(format!("暂存路径不是文件:{path}")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(format!("读取文件大小失败:{error}")),
+                }
+            }
+
+            fn digest(&mut self, path: String, algorithm: String) -> Result<String, String> {
+                self.require(CAP_FS_STAGE_READ, None)?;
+                let p = self.staging_path(&path)?;
+                digest_file(&p, &path, &algorithm)
+            }
+
+            fn remove(&mut self, path: String) -> Result<(), String> {
+                self.require(CAP_FS_STAGE_WRITE, None)?;
+                let p = self.staging_path(&path)?;
+                match std::fs::remove_file(&p) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(format!("删除暂存文件失败:{error}")),
                 }
             }
 
@@ -588,6 +623,279 @@ macro_rules! define_fs_host {
 }
 
 impl_host_traits!(extension, true);
+
+/// 扩展单次 sleep 的毫秒上限，避免扩展把宿主工作线程睡死。
+const MAX_EXTENSION_SLEEP_MS: u64 = 2_000;
+
+/// 计算暂存文件字节数；文件不存在返回 0，其他 IO 失败返回错误。
+pub fn file_length(path: &Path, display: &str) -> Result<u64, String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
+        Ok(_) => Err(format!("暂存路径不是文件:{display}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(format!("读取待上传文件 {display} 的大小失败:{error}")),
+    }
+}
+
+/// 目前只支持 SHA-256：和扩展内容摘要用同一个算法，也便于对应 OpenList 的 X-File-Sha256。
+fn new_hasher(algorithm: &str) -> Result<Sha256, String> {
+    match algorithm {
+        "sha256" => Ok(Sha256::new()),
+        other => Err(format!("不支持的摘要算法 {other}，目前只支持 sha256")),
+    }
+}
+
+/// 流式计算暂存文件的摘要，不把整份文件读进内存。
+pub fn digest_file(path: &Path, display: &str, algorithm: &str) -> Result<String, String> {
+    let mut hasher = new_hasher(algorithm)?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("无法读取待校验文件 {display}:{error}"))?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer)
+            .map_err(|error| format!("读取待校验文件 {display} 失败:{error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// GET 远端 URL 并流式计算响应体摘要，用于核对刚上传的文件。
+///
+/// 边读边按「校验中」上报进度，界面据此显示「校验第 N 集」；`label` 是展示用文件名。
+pub fn digest_url(
+    http: &reqwest::blocking::Client,
+    progress: &Option<Arc<TransferProgressFn>>,
+    url: &url::Url,
+    headers: &[(String, String)],
+    algorithm: &str,
+    label: &str,
+) -> Result<String, String> {
+    let mut hasher = new_hasher(algorithm)?;
+    let mut request = http
+        .get(url.clone())
+        .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS));
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    let mut response = request
+        .send()
+        .map_err(|error| format!("读取远端文件失败:{}", root_cause(&error)))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "读取远端文件失败（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    let total = response.content_length().unwrap_or(0);
+    let episode = guyu_core::episode_number(label).map(u32::from);
+    let mut meter = TransferMeter::new(
+        progress.clone(),
+        api_transfer::TransferDirection::Upload,
+        url.to_string(),
+        label.to_string(),
+        episode,
+        total,
+    );
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut response, &mut buffer)
+            .map_err(|error| format!("读取远端文件失败:{}", root_cause(&error)))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        meter.record(read as u64);
+        if meter.should_report() {
+            meter.report(api_transfer::TransferPhase::Verifying);
+        }
+    }
+    meter.report(api_transfer::TransferPhase::Verifying);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// 拼出最内层的错误原因：`reqwest` 的 Display 只有一句「request or response body error」，
+/// 真正的中断原因（连接被重置、超时）在 source 链里。
+fn root_cause(error: &dyn std::error::Error) -> String {
+    let message = error.to_string();
+    let mut current = error;
+    let mut deepest = String::new();
+    while let Some(source) = current.source() {
+        deepest = source.to_string();
+        current = source;
+    }
+    if deepest.is_empty() || deepest == message {
+        message
+    } else {
+        format!("{message}:{deepest}")
+    }
+}
+
+/// 流式下载到暂存文件；`offset` 是已下载字节数，续传时带 `Range` 头。
+///
+/// 服务端不支持区间（对 Range 请求回 200）时截断文件从头写，宁可重下也不拼出一个坏文件。
+#[allow(clippy::too_many_arguments)]
+pub fn download_into(
+    http: &reqwest::blocking::Client,
+    progress: &Option<Arc<TransferProgressFn>>,
+    url: &url::Url,
+    headers: &[(String, String)],
+    dest_path: &Path,
+    dest_display: &str,
+    offset: u64,
+) -> Result<u64, String> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建暂存目录失败:{error}"))?;
+    }
+
+    let resuming = offset > 0 && dest_path.exists();
+    let mut request = http.get(url.clone());
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    if resuming {
+        request = request.header("Range", format!("bytes={offset}-"));
+    }
+
+    let mut response = request
+        .send()
+        .map_err(|error| format!("下载失败:{}", root_cause(&error)))?;
+    let status = response.status();
+    let (mut start, append) = match (status.as_u16(), resuming) {
+        (206, _) => (offset, true),
+        // 区间越界说明本地已经下满，交给调用方按大小核对。
+        (416, _) => {
+            return Ok(std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0));
+        }
+        (200, true) => (0, false),
+        (200, false) => (0, false),
+        _ => return Err(format!("下载失败:HTTP {}", status.as_u16())),
+    };
+    if !append {
+        start = 0;
+    }
+
+    let (file_id, file_name, episode) = transfer_identity(dest_display);
+    let total = start + response.content_length().unwrap_or(0);
+    let mut meter = TransferMeter::resume(
+        progress.clone(),
+        api_transfer::TransferDirection::Download,
+        file_id,
+        file_name,
+        episode,
+        total,
+        start,
+    );
+    let mut file = if append {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dest_path)
+            .map_err(|error| format!("打开暂存文件 {dest_display} 失败:{error}"))?
+    } else {
+        std::fs::File::create(dest_path)
+            .map_err(|error| format!("创建暂存文件 {dest_display} 失败:{error}"))?
+    };
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        match std::io::Read::read(&mut response, &mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                std::io::Write::write_all(&mut file, &buffer[..read])
+                    .map_err(|error| format!("写入暂存文件 {dest_display} 失败:{error}"))?;
+                meter.advance(read as u64);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "下载中断:{}；已写入 {} 字节",
+                    root_cause(&error),
+                    meter.bytes()
+                ));
+            }
+        }
+    }
+    // 收尾上报一次完整进度，避免最后不足 1 秒的片段丢失。
+    meter.finish();
+    Ok(meter.bytes())
+}
+
+/// 流式上传暂存文件的 `[offset, offset + length)` 这一段；进度按整份文件 `total` 计算。
+#[allow(clippy::too_many_arguments)]
+pub fn upload_segment(
+    http: &reqwest::blocking::Client,
+    progress: &Option<Arc<TransferProgressFn>>,
+    src_path: &Path,
+    src_display: &str,
+    url: url::Url,
+    method: String,
+    headers: Vec<(String, String)>,
+    offset: u64,
+    length: u64,
+    total: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut file = std::fs::File::open(src_path)
+        .map_err(|error| format!("无法读取待上传文件 {src_display}:{error}"))?;
+    let available = file
+        .metadata()
+        .map_err(|error| format!("无法获取待上传文件 {src_display} 的大小:{error}"))?
+        .len();
+    if offset.checked_add(length).is_none_or(|end| end > available) {
+        return Err(format!(
+            "上传区间越界:{src_display} 实际 {available} 字节，需要 {offset}..{}",
+            offset.saturating_add(length)
+        ));
+    }
+    if offset > 0 {
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))
+            .map_err(|error| format!("定位待上传文件 {src_display} 失败:{error}"))?;
+    }
+
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|error| format!("上传方法无效:{error}"))?;
+    let (file_id, file_name, episode) = transfer_identity(src_display);
+    let final_chunk = offset.saturating_add(length) >= total;
+    let meter = TransferMeter::resume(
+        progress.clone(),
+        api_transfer::TransferDirection::Upload,
+        file_id,
+        file_name,
+        episode,
+        total,
+        offset,
+    );
+    let sent = Arc::new(AtomicU64::new(offset));
+    let body = SegmentReader {
+        file,
+        remaining: length,
+        sent: Arc::clone(&sent),
+        meter,
+        final_chunk,
+    };
+    let mut request = http
+        .request(method, url)
+        .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS))
+        .body(reqwest::blocking::Body::sized(body, length));
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+
+    let response = request.send().map_err(|error| {
+        format!(
+            "上传中断:{}；已发送 {} / {} 字节",
+            root_cause(&error),
+            sent.load(Ordering::Relaxed),
+            total
+        )
+    })?;
+    let status = response.status().as_u16();
+    let body = response
+        .bytes()
+        .map_err(|error| format!("读取上传响应失败:{}", root_cause(&error)))?
+        .to_vec();
+    tracing::debug!(status, bytes = length, "上传分段完成");
+    Ok((status, body))
+}
 
 /// 从文件路径推出传输身份：标识、展示名与集号。
 fn transfer_identity(path: &str) -> (String, String, Option<u32>) {
@@ -635,12 +943,37 @@ impl TransferMeter {
         }
     }
 
+    /// 从已传输 `start` 字节处继续计量：断点续传与分块上传共用。
+    pub fn resume(
+        progress: Option<Arc<TransferProgressFn>>,
+        direction: api_transfer::TransferDirection,
+        file_id: String,
+        file_name: String,
+        episode: Option<u32>,
+        total: u64,
+        start: u64,
+    ) -> Self {
+        let mut meter = Self::new(progress, direction, file_id, file_name, episode, total);
+        meter.bytes = start;
+        meter
+    }
+
     /// 累计已处理字节；跨过一秒就上报一次进行中的采样。
     pub fn advance(&mut self, bytes: u64) {
-        self.bytes += bytes;
-        if self.last_report.elapsed().as_secs_f64() >= 1.0 {
+        self.record(bytes);
+        if self.should_report() {
             self.report(api_transfer::TransferPhase::Sending);
         }
+    }
+
+    /// 只累计字节，不触发采样；校验阶段自己决定上报什么阶段。
+    pub fn record(&mut self, bytes: u64) {
+        self.bytes += bytes;
+    }
+
+    /// 距离上次上报是否已经跨过约一秒。
+    pub fn should_report(&self) -> bool {
+        self.last_report.elapsed().as_secs_f64() >= 1.0
     }
 
     /// 收尾：上传在请求体读完时报告「已发送」，下载直接报告完成。
@@ -680,19 +1013,36 @@ impl TransferMeter {
     }
 }
 
-/// 上传请求体：边读边计量，读到 EOF 时报告一次「已发送」。
-pub struct MeteredReader {
+/// 上传请求体：只发送一个字节区间，读满 `length` 才算完成，边读边计量。
+///
+/// 分块上传时每块一个 `SegmentReader`；只有最后一块（`offset + length == total`）在读完时
+/// 回报一次完成，前面的块只推进进度，免得界面把第一块当成整个文件传完。
+pub struct SegmentReader {
     file: std::fs::File,
+    remaining: u64,
+    sent: Arc<AtomicU64>,
     meter: TransferMeter,
+    final_chunk: bool,
 }
 
-impl std::io::Read for MeteredReader {
+impl std::io::Read for SegmentReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = std::io::Read::read(&mut self.file, buf)?;
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let limit = buf.len().min(self.remaining as usize);
+        let read = std::io::Read::read(&mut self.file, &mut buf[..limit])?;
         if read == 0 {
-            self.meter.report(api_transfer::TransferPhase::Sent);
-        } else {
-            self.meter.advance(read as u64);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "待上传文件在预定区间之前就结束了",
+            ));
+        }
+        self.remaining -= read as u64;
+        self.sent.fetch_add(read as u64, Ordering::Relaxed);
+        self.meter.advance(read as u64);
+        if self.final_chunk && self.remaining == 0 {
+            self.meter.finish();
         }
         Ok(read)
     }

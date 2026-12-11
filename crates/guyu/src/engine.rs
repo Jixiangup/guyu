@@ -156,6 +156,18 @@ fn transfer_message(sample: &TransferSample) -> String {
         (TransferDirection::Upload, TransferPhase::Sent) => {
             format!("{label}上传数据已发送，正在核对远端文件")
         }
+        (TransferDirection::Download, TransferPhase::Verifying)
+        | (TransferDirection::Upload, TransferPhase::Verifying) => {
+            if sample.total > 0 {
+                format!(
+                    "校验{label} · {} / {}",
+                    size_text(sample.bytes),
+                    size_text(sample.total)
+                )
+            } else {
+                format!("校验{label} · {}", size_text(sample.bytes))
+            }
+        }
         (TransferDirection::Upload, TransferPhase::Done) => format!("{label}发布完成"),
     }
 }

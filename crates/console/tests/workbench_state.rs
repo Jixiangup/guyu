@@ -150,6 +150,45 @@ fn repeated_documents_reuse_tabs() {
 }
 
 #[test]
+fn verifying_transfer_reports_checked_bytes() {
+    use console::workbench::state::{format_transfer, should_log_event, transfer_percent};
+
+    let verifying = TransferInfo {
+        direction: TransferDirection::Upload,
+        file_id: "163 4K.mp4".into(),
+        file_name: "163 4K.mp4".into(),
+        episode: Some(163),
+        bytes: 640 * 1024 * 1024,
+        total: Some(1024 * 1024 * 1024),
+        rate: Some(22.4 * 1024.0 * 1024.0),
+        phase: TransferPhase::Verifying,
+    };
+    assert_eq!(
+        format_transfer(&verifying),
+        "校验第 163 集 · 已校验 640.0 MiB / 1.00 GiB"
+    );
+    assert_eq!(transfer_percent(&verifying), 62, "校验进度按已校验字节计算");
+    assert!(
+        !should_log_event(&event(Some(verifying.clone()))),
+        "逐秒校验采样只更新进度条"
+    );
+
+    let unknown_total = TransferInfo {
+        total: None,
+        ..verifying
+    };
+    assert_eq!(
+        format_transfer(&unknown_total),
+        "校验第 163 集 · 已校验 640.0 MiB"
+    );
+    assert_eq!(
+        transfer_percent(&unknown_total),
+        0,
+        "总量未知时不瞎猜百分比"
+    );
+}
+
+#[test]
 fn formats_bytes_and_host_time() {
     assert_eq!(format_bytes(512), "512 B");
     assert_eq!(format_bytes(1536), "1.5 KiB");

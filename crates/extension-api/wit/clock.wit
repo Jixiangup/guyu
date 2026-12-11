@@ -1,7 +1,9 @@
 package guyu:abi;
 
-/// 宿主提供的墙上时间。签名请求需要毫秒时间戳，WASM 自身没有时钟。
+/// 宿主提供的墙上时间。签名请求需要毫秒时间戳；WASM 自身没有时钟。
 interface clock {
   /// Unix 纪元以来的毫秒数。
   now-ms: func() -> u64;
+  /// 让出当前调用线程指定毫秒数（分块上传的流控退避用）。
+  sleep-ms: func(ms: u64);
 }

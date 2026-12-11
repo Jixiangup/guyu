@@ -751,6 +751,7 @@ pub fn transfer_rate_text(rate: f64) -> String {
 /// 按结构化字段渲染一条传输日志：方向、集号（或安全文件名）、字节与速率。
 ///
 /// 电影或识别不出集号时显示文件名；总量未知时只显示已处理字节和可用速率。
+/// 校验阶段按字节显示「已校验 X / Y」，不写速率。
 pub fn format_transfer(info: &TransferInfo) -> String {
     let label = match info.episode {
         Some(episode) => format!("第 {episode} 集"),
@@ -777,6 +778,13 @@ pub fn format_transfer(info: &TransferInfo) -> String {
             }
             TransferDirection::Download => format!("{label}下载数据已收完"),
         },
+        TransferPhase::Verifying => {
+            let mut text = format!("校验{label} · 已校验 {}", transfer_size_text(info.bytes));
+            if let Some(total) = info.total {
+                text.push_str(&format!(" / {}", transfer_size_text(total)));
+            }
+            text
+        }
         TransferPhase::Done => match info.direction {
             TransferDirection::Upload => format!("{label}发布完成"),
             TransferDirection::Download => format!("{label}下载完成"),
@@ -792,19 +800,23 @@ impl LogRecord for TaskLogEntry {
 
 /// 这条事件是否值得写进日志。
 ///
-/// 传输采样每秒一条，只更新底部进度条；开始传输、数据发完、完成与失败仍然留痕。
+/// 传输采样每秒一条，只更新底部面板与任务详情页的进度条；开始传输、数据发完、
+/// 完成与失败仍然留痕。
 pub fn should_log_event(event: &TaskEvent) -> bool {
-    event
-        .transfer
-        .as_ref()
-        .is_none_or(|info| info.phase != TransferPhase::Sending)
+    event.transfer.as_ref().is_none_or(|info| {
+        !matches!(
+            info.phase,
+            TransferPhase::Sending | TransferPhase::Verifying
+        )
+    })
 }
 
-/// 传输百分比：总量未知时按 0 显示，收尾阶段按 100 显示。
+/// 传输百分比：总量未知时按 0 显示，收尾阶段按 100 显示；
+/// 校验阶段按已校验字节占总量的比例计算。
 pub fn transfer_percent(info: &TransferInfo) -> u8 {
     match info.phase {
         TransferPhase::Sent | TransferPhase::Done => 100,
-        TransferPhase::Sending => info
+        TransferPhase::Sending | TransferPhase::Verifying => info
             .total
             .filter(|total| *total > 0)
             .map(|total| (info.bytes.min(total) * 100 / total) as u8)

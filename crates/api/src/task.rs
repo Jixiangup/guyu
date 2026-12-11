@@ -395,6 +395,8 @@ pub enum TransferPhase {
     Sending,
     /// 字节已发完，等待远端确认或核对。
     Sent,
+    /// 字节已全部到达，正在核对内容（大小/摘要）。
+    Verifying,
     /// 该文件已完成。
     Done,
 }

@@ -16,6 +16,32 @@ Guyu 官方扩展的 Rust SDK（guest 端）。它把 `wit-bindgen` 生成的 WA
   `episode` 字段。扩展接收完整目标集时使用 `CallContext.episodes`，单集搜索查询仍用
   `SearchQuery.episode`。
 
+## 传输与校验能力
+
+大文件不在扩展内存里搬运：字节由宿主按批准的暂存能力流式读写，扩展只拿到字节数、
+摘要和状态码，因此数百 GB 的文件也不会撑爆 WASM 内存。
+
+| 能力 | 说明 |
+| --- | --- |
+| `filesystem::download(url, headers, dest)` | 从 0 覆盖写整份文件，返回写入字节数 |
+| `filesystem::download-range(url, headers, dest, offset)` | 断点续传：从 `offset` 处继续写 `dest`，宿主带 `Range: bytes=<offset>-`；服务端不支持区间（回 200）时截断后从头写 |
+| `filesystem::upload(src, url, method, headers)` | 整份文件作为请求体上传 |
+| `filesystem::upload-range(src, url, method, headers, offset, length, total)` | 只发文件的 `[offset, offset+length)` 区间，进度按整份 `total` 上报 |
+| `filesystem::size(path)` | 暂存文件字节数，文件不存在返回 0 |
+| `filesystem::digest(path, "sha256")` | 流式计算暂存文件的 SHA-256（小写十六进制） |
+| `filesystem::remove(path)` | 删除暂存文件，本来不存在不算失败 |
+| `http::digest(url, headers, "sha256", label)` | 流式 GET 远端文件并算摘要，按「校验中」上报进度，`label` 用于展示集号 |
+| `clock::sleep-ms(ms)` | 分块上传的流控退避；宿主单次上限 2 秒 |
+
+约定：
+
+- 续传只认字节数：本地大小等于期望值就跳过，介于 0 与期望值之间就续传，大于期望值
+  或期望值未知就清空重下——宁可重下，也不把两份数据拼在一起。
+- 字节传完不算成功：先比远端大小，再用 `http::digest` 与 `filesystem::digest` 比对
+  同一文件的 SHA-256，不一致要报出两个摘要并失败。
+- 这些函数是**增量**加进 `guyu:abi@0.1.0` 的：旧组件按自己的导入子集仍能加载；用到
+  新函数的组件必须用当前 SDK 重新构建。
+
 ## 最小扩展
 
 `Cargo.toml`：

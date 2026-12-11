@@ -12,13 +12,27 @@ interface filesystem {
   join: func(base: string, rel: string) -> string;
   // 创建目录（递归）
   create-dir-all: func(path: string) -> result<_, string>;
-  // 流式下载 URL 到 dest（宿主执行字节搬运，dest 必须位于暂存目录内），返回实际字节数
+  // 流式下载 URL 到 dest（宿主执行字节搬运，dest 必须位于暂存目录内），返回实际字节数。
+  // 从 0 开始覆盖写；需要续传用 download-range。
   download: func(url: string, headers: list<tuple<string, string>>, dest: string) -> result<u64, string>;
+  // 断点续传下载：从 offset 处继续写入 dest，offset 必须等于 dest 已下载的字节数。
+  // 宿主发送 `Range: bytes=<offset>-`；服务端不支持区间（返回 200）时截断 dest 后从头写。
+  // 返回 dest 的最终字节数。
+  download-range: func(url: string, headers: list<tuple<string, string>>, dest: string, offset: u64) -> result<u64, string>;
   // 流式上传：把暂存目录内的 src 文件作为请求体发给 url（宿主执行字节搬运），
   // 返回状态码与响应体。HTTP 状态码本身不会被当成错误，由调用方判断。
   upload: func(src: string, url: string, method: string, headers: list<tuple<string, string>>) -> result<upload-response, string>;
+  // 流式上传 src 的一个字节区间 [offset, offset+length) 作为请求体；total 是整份文件的
+  // 字节数，只用于进度显示（分块上传时进度才不会来回跳）。
+  upload-range: func(src: string, url: string, method: string, headers: list<tuple<string, string>>, offset: u64, length: u64, total: u64) -> result<upload-response, string>;
   // 文件/目录是否存在
   exists: func(path: string) -> bool;
+  // 暂存内文件字节数；文件不存在返回 0，其余 IO 失败返回错误。
+  size: func(path: string) -> result<u64, string>;
+  // 暂存内文件的摘要（小写十六进制）。algorithm 目前支持 "sha256"。
+  digest: func(path: string, algorithm: string) -> result<string, string>;
+  // 删除暂存内文件；文件本来不存在不算失败。
+  remove: func(path: string) -> result<_, string>;
   // 列出目录下的文件名（仅文件名）
   list-dir: func(path: string) -> result<list<string>, string>;
   // 读整个文件（仅限小文件，如清单）

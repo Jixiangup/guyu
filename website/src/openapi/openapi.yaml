@@ -2822,8 +2822,8 @@ components:
     TransferPhase:
       x-rust-type: guyu_api::TransferPhase
       type: string
-      description: 传输阶段。`sending` 正在传字节，`sent` 字节已发完等待远端确认，`done` 该文件完成。
-      enum: [sending, sent, done]
+      description: 传输阶段。`sending` 正在传字节，`sent` 字节已发完等待远端确认，`verifying` 字节已全部到达、正在核对内容（大小/摘要），`done` 该文件完成。
+      enum: [sending, sent, verifying, done]
 
     TransferInfo:
       x-rust-type: guyu_api::TransferInfo

@@ -32,7 +32,7 @@ use gpui_kit::{
 };
 use guyu_api::{
     CatalogVersion, CreateTaskRequest, MediaKind, MetadataStatus, RunStatus, TaskEvent,
-    TaskMetadata, TaskRow, TransferDirection, TransferInfo, TransferPhase, UpdateTaskRequest,
+    TaskMetadata, TaskRow, TransferInfo, UpdateTaskRequest,
 };
 use guyu_client::{Client, ExtensionCatalogSnapshot};
 use std::{
@@ -58,9 +58,9 @@ use crate::{
             AnchorOutcome, BoundedLog, EventLevel, HostLogEntry, LevelFilter, TabId, TabSet,
             TaskFilter, TaskLogEntry, can_cancel, can_delete, can_retry, context_targets,
             format_host_clock, format_host_short, format_transfer, parse_episodes_input,
-            parse_season_input, resolve_anchor, should_log_event, transfer_percent,
-            transfer_rate_text, transfer_size_text,
+            parse_season_input, resolve_anchor, should_log_event,
         },
+        transfer::{thin_progress, transfer_strip},
     },
 };
 
@@ -263,7 +263,7 @@ struct Session {
     tasks: Vec<TaskRow>,
     /// 宿主返回的下一页游标；`None` 表示已经到末尾。
     next_cursor: Option<String>,
-    /// 最近一条带传输信息的任务事件：底部面板用它画实时进度条，不再逐秒写日志。
+    /// 最近一条带传输信息的任务事件：底部面板与任务详情页用它画实时进度条，不再逐秒写日志。
     transfer: Option<LiveTransfer>,
     /// 是否正在加载下一页。
     loading_more: bool,
@@ -368,7 +368,7 @@ impl Session {
     }
 
     fn push_task_event(&mut self, event: &TaskEvent, previous_metadata: Option<&TaskMetadata>) {
-        // 传输采样每秒一条，写进日志只会刷屏；底部面板用进度条展示，日志只留阶段变化。
+        // 传输采样每秒一条，写进日志只会刷屏；底部面板与任务详情页用进度条展示，日志只留阶段变化。
         if let Some(info) = event.transfer.clone() {
             self.transfer = Some(LiveTransfer {
                 task_id: event.task_id.clone(),
@@ -1175,7 +1175,15 @@ impl WorkbenchApp {
             if let Some(doc) = session.task_docs.get(&event.task_id).cloned()
                 && let Some(row) = session.task_by_id(&event.task_id).cloned()
             {
-                doc.update(cx, |doc, cx| doc.apply_row(row, cx));
+                let transfer = if event.status.is_terminal() {
+                    None
+                } else {
+                    event.transfer.clone()
+                };
+                doc.update(cx, |doc, cx| {
+                    doc.apply_row(row, cx);
+                    doc.apply_transfer(transfer, cx);
+                });
             }
             (known, watched)
         };
@@ -1364,6 +1372,15 @@ impl WorkbenchApp {
                     let doc = cx.new(|cx| {
                         TaskDetail::new(window, cx, client.clone(), id.clone(), callback)
                     });
+                    let seed_transfer = self
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.transfer.as_ref())
+                        .filter(|live| live.task_id == id)
+                        .map(|live| live.info.clone());
+                    if seed_transfer.is_some() {
+                        doc.update(cx, |doc, cx| doc.apply_transfer(seed_transfer, cx));
+                    }
                     if let Some(session) = self.session.as_mut() {
                         session.task_docs.insert(id, doc);
                     }
@@ -4485,71 +4502,6 @@ impl WorkbenchApp {
             .into_any_element()
     }
 
-    /// 底部面板顶部的实时传输条：方向、集号、进度条与字节/速率。
-    fn render_transfer_strip(
-        &self,
-        live: &LiveTransfer,
-        theme: WorkbenchTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let info = &live.info;
-        let label = match info.episode {
-            Some(episode) => format!("第 {episode} 集"),
-            None => info.file_name.clone(),
-        };
-        let headline = match (info.phase, info.direction) {
-            (TransferPhase::Sending, TransferDirection::Download) => format!("下载{label}"),
-            (TransferPhase::Sending, TransferDirection::Upload) => format!("上传{label}"),
-            (TransferPhase::Sent, TransferDirection::Download) => {
-                format!("{label}下载数据已收完")
-            }
-            (TransferPhase::Sent, TransferDirection::Upload) => {
-                format!("{label}上传数据已发送，正在核对远端文件")
-            }
-            (TransferPhase::Done, TransferDirection::Download) => format!("{label}下载完成"),
-            (TransferPhase::Done, TransferDirection::Upload) => format!("{label}发布完成"),
-        };
-        let percent = transfer_percent(info);
-        let mut detail = transfer_size_text(info.bytes);
-        if let Some(total) = info.total {
-            detail.push_str(&format!(" / {}", transfer_size_text(total)));
-        }
-        if info.phase == TransferPhase::Sending
-            && let Some(rate) = info.rate
-        {
-            detail.push_str(&format!(" · {}", transfer_rate_text(rate)));
-        }
-
-        h_flex()
-            .h(px(26.))
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .border_b_1()
-            .border_color(theme.border_soft)
-            .bg(theme.surface_2)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(px(260.))
-                    .truncate()
-                    .text_size(FONT_TINY)
-                    .text_color(theme.fg_2)
-                    .child(headline),
-            )
-            .child(thin_progress(percent, theme.primary, theme, "transfer"))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(FONT_TINY)
-                    .text_color(theme.muted)
-                    .child(detail),
-            )
-            .into_any_element()
-    }
-
     fn render_bottom(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = WorkbenchTheme::get(cx);
         let Some(session) = &self.session else {
@@ -4648,9 +4600,14 @@ impl WorkbenchApp {
                     .is_some_and(|row| !row.status.is_terminal())
         });
         let body: AnyElement = self.render_log_panel(cx);
-        let transfer = live
-            .as_ref()
-            .map(|live| self.render_transfer_strip(live, theme, cx));
+        let transfer = live.as_ref().map(|live| {
+            transfer_strip(
+                &live.info,
+                theme,
+                cx.theme().mono_font_family.clone(),
+                "bottom-transfer",
+            )
+        });
 
         let element = v_flex()
             .size_full()
@@ -5501,29 +5458,6 @@ fn status_pill(
         .bg(soft)
         .child(div().size(px(5.)).rounded_full().bg(color))
         .child(label)
-}
-
-fn thin_progress(
-    pct: u8,
-    color: Hsla,
-    theme: WorkbenchTheme,
-    id: &'static str,
-) -> impl IntoElement {
-    let ratio = (pct.min(100) as f32) / 100.0;
-    div()
-        .id(SharedString::from(format!("{id}-progress-{pct}")))
-        .flex_1()
-        .min_w_0()
-        .h(px(3.))
-        .rounded_full()
-        .bg(theme.surface_3)
-        .child(
-            div()
-                .h_full()
-                .w(gpui_kit::relative(ratio))
-                .rounded_full()
-                .bg(color),
-        )
 }
 
 fn empty_state(

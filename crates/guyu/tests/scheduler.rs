@@ -325,6 +325,103 @@ fn retry_does_not_republish_when_the_local_library_is_incomplete() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn retry_keeps_the_checkpoint_and_artifacts_of_finished_steps() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = publish_engine(directory.path())?;
+    let id = create_queued(&engine.state, &series())?;
+    for episode in [1, 2] {
+        engine.state.set_episode_result(&id, episode, false, None)?;
+    }
+    // 下载步完成：断点与暂存文件都落库。
+    engine.state.set_task_step_at(&id, 1, "load-fixture")?;
+    engine.state.finish_task_step(
+        &id,
+        1,
+        TaskStepOutput::LocalFiles(vec![
+            DownloadedFile {
+                path: "guyu-staging/雨季/S01E01.mp4".into(),
+                size: 7,
+            },
+            DownloadedFile {
+                path: "guyu-staging/雨季/S01E02.mp4".into(),
+                size: 7,
+            },
+        ]),
+    )?;
+    // 发布步失败：这一步没有完成，不能写 completed_step。
+    engine.state.set_task_step_at(&id, 2, "deliver-fixture")?;
+    engine.mark_failed(&id, "上传第 2 集时连接被重置")?;
+
+    let retried = engine.retry_task(&id)?;
+    assert_eq!(retried.schedule, ScheduleStatus::Queued);
+    assert_eq!(
+        retried.completed_step,
+        Some(1),
+        "重试必须从失败的那一步续跑"
+    );
+    assert_eq!(retried.step.as_deref(), Some("deliver-fixture"));
+    assert_eq!(retried.local_files.len(), 2, "已完成步骤的产物不能被清空");
+    assert!(retried.error.is_none(), "重试要清掉上次的失败原因");
+
+    let error = engine.run_task(&id).expect_err("测试组件在发布时 trap");
+    assert!(
+        format!("{error:#}").contains("deliver-fixture"),
+        "{error:#}"
+    );
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert_eq!(
+        record.completed_step,
+        Some(1),
+        "续跑时不应重新执行已经完成的前两步"
+    );
+    Ok(())
+}
+
+#[test]
+fn finished_steps_merge_file_lists_instead_of_replacing_them() -> Result<()> {
+    let engine = engine(Config::from_envs(Default::default())?)?;
+    let saved = Profile::parse("name: 合并产物\nsteps: [a, b, c]\n")?;
+    engine.state.save_profile(&saved, true)?;
+    let id = create_queued(&engine.state, &series())?;
+
+    engine.state.set_task_step_at(&id, 0, "a")?;
+    engine.state.finish_task_step(
+        &id,
+        0,
+        TaskStepOutput::LocalFiles(vec![DownloadedFile {
+            path: "guyu-staging/雨季/S01E01.mp4".into(),
+            size: 7,
+        }]),
+    )?;
+    engine.state.set_task_step_at(&id, 1, "b")?;
+    engine.state.finish_task_step(
+        &id,
+        1,
+        TaskStepOutput::LocalFiles(vec![DownloadedFile {
+            path: "guyu-staging/雨季/S01E02.mp4".into(),
+            size: 7,
+        }]),
+    )?;
+
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    let mut paths: Vec<&str> = record
+        .local_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        vec![
+            "guyu-staging/雨季/S01E01.mp4",
+            "guyu-staging/雨季/S01E02.mp4"
+        ],
+        "后续步骤只处理剩余分集，不能把前面步骤的产物覆盖掉"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn worker_recovers_queued_and_running_tasks_at_startup() -> Result<()> {
     let engine = Arc::new(engine(Config::from_envs(Default::default())?)?);

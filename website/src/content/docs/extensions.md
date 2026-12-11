@@ -108,6 +108,8 @@ guyu::register_extension!(MySearch);
 
 `call-context` 携带 `config-json`、本次集号和所需的目录。扩展通过宿主导入的 `http`、`filesystem`、`kv` 和 `log` 执行相应操作。大文件由宿主按批准的暂存能力流式搬运。扩展调用在宿主的阻塞线程同步执行。
 
+下载与发布都支持断点续传：`filesystem::download-range` 从本地已有字节数带 `Range` 续写，服务端不支持区间时宿主会截断重下；`filesystem::upload-range` 只发送文件的一个字节区间，进度按整份文件上报，适合 OpenList 的多段上传。字节传完不代表成功——发布扩展还要用 `filesystem::digest` 算出本地 SHA-256，再用 `http::digest` 流式读取远端文件比对，两者一致才算这一步完成。
+
 ## 加一个新扩展
 
 1. 在 `extensions/<name>/` 建 crate。在 `Cargo.toml` 设置 `crate-type = ["cdylib", "rlib"]`，依赖 `guyu-extension-api`。仓库内用 `guyu-extension-api.workspace = true`，仓库外写版本。

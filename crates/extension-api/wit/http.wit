@@ -22,4 +22,8 @@ interface http {
   }
 
   fetch: func(req: http-request) -> result<http-response, http-error>;
+  // 流式 GET url 并把响应体喂给摘要算法（小写十六进制），用于核对远端文件。
+  // `label` 是展示用文件名（如「武动乾坤 S07E03.mp4」），宿主据此上报「校验第 N 集」的进度。
+  // 非 2xx 状态返回错误；algorithm 目前支持 "sha256"。
+  digest: func(url: string, headers: list<tuple<string, string>>, algorithm: string, label: string) -> result<string, http-error>;
 }
