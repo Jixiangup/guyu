@@ -1,44 +1,27 @@
-//! Guyu 控制台通过 HTTP 连接宿主，共用原生窗口和浏览器中的应用外壳。
+//! Guyu 控制台：桌面窗口与浏览器共用同一套界面。
 //!
-//! 从仓库根目录运行 `cargo run -p console` 打开原生控制台。
+//! 从仓库根目录运行 `cargo run -p console` 打开原生控制台；浏览器版由宿主页面
+//! 加载 WASM 产物后调用 [`web::start`]。
+//!
+//! # 边界
+//!
+//! 控制台只依赖 `guyu-ui`（自有组件库）、`guyu-client`（HTTP 契约）与 GPUI 的
+//! base 层，不使用 `gpui-kit` 的 styled component 层。四端差异收敛在
+//! [`studio::platform`]，页面代码不写 `cfg(target_arch)` 分支。
 
 #![deny(missing_docs)]
 
-#[cfg(target_arch = "wasm32")]
-mod app;
-#[cfg(not(target_arch = "wasm32"))]
-mod desktop_update;
-mod extensions;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod http_client;
-mod settings;
-mod store;
 pub mod studio;
-#[cfg(target_arch = "wasm32")]
-mod task;
-#[cfg(not(target_arch = "wasm32"))]
-mod task_detail;
+
 #[cfg(target_arch = "wasm32")]
 mod web;
-pub mod workbench;
 
 #[cfg(target_arch = "wasm32")]
-use gpui_kit::{App, AppContext as _, WindowOptions};
-
-#[cfg(target_arch = "wasm32")]
-use app::ConsoleApp;
+use gpui_kit::App;
 
 #[cfg(not(target_arch = "wasm32"))]
-/// 启动原生窗口。连接信息由当前窗口持有，关闭窗口会结束客户端的订阅。
-///
-/// 默认启动新的 studio 界面；设置 `GUYU_CONSOLE_WORKBENCH=1` 可回到旧工作台，
-/// 便于迁移期间对照。旧界面在迁移完成后删除。
+/// 启动原生窗口。
 pub fn run_desktop() {
-    if std::env::var_os("GUYU_CONSOLE_WORKBENCH").is_some() {
-        workbench::app::run_desktop();
-        return;
-    }
-
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
@@ -47,18 +30,13 @@ pub fn run_desktop() {
         });
 }
 
+/// 在浏览器里启动控制台。
+///
+/// 与桌面端共用同一个 [`studio::run`]：同一套视图、组件与主题，差异只有窗口
+/// 尺寸和「没有窗口控件」，由 [`studio::platform::Platform::Web`] 在运行时决定。
 #[cfg(target_arch = "wasm32")]
-fn open_console(cx: &mut App, origin: Option<String>) {
-    let opening = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-        cx.new(|cx| ConsoleApp::new(window, cx, origin))
-    });
-    #[cfg(not(target_arch = "wasm32"))]
-    opening.detach_and_log_err(cx);
-    #[cfg(target_arch = "wasm32")]
-    cx.spawn(async move |_| match opening.await {
-        Ok(_) => web::show_ready(),
-        Err(error) => web::show_problem(&format!("控制台窗口启动失败。{error}")),
-    })
-    .detach();
+fn open_console(cx: &mut App, _origin: Option<String>) {
+    studio::run(cx);
+    web::show_ready();
     cx.activate(true);
 }

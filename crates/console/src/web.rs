@@ -3,7 +3,6 @@ use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc};
 use gpui_kit::{
     Application, ApplicationHandle,
     assets::Assets,
-    component::{Theme, ThemeMode},
     web::{CanvasFontFallback, WebBackendPreference, WebPlatform},
 };
 use wasm_bindgen::prelude::*;
@@ -43,13 +42,13 @@ pub fn start(dark: bool) -> Result<(), JsValue> {
             show_problem(&format!("控制台字体加载失败。{error}"));
             return;
         }
-        if dark {
-            Theme::change(ThemeMode::Dark, None, cx);
-        }
-        Theme::update(cx, |theme| {
-            theme.font_family = "IBM Plex Sans".into();
-            theme.mono_font_family = "IBM Plex Sans".into();
-        });
+        // 与桌面端一致：主题由 studio 自己安装，Web 端不再走 component 的主题层。
+        let theme = if dark {
+            guyu_ui::GuyuTheme::dark()
+        } else {
+            guyu_ui::GuyuTheme::paper()
+        };
+        theme.install(cx);
         super::open_console(cx, Some(origin));
     });
     APPLICATION.with(|application| *application.borrow_mut() = Some(handle));

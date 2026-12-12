@@ -69,8 +69,6 @@ time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-normalization = "0.1"
-unicode-segmentation = "1"
 url = "2"
 wasmtime = "51"
 wit-bindgen = "0.64"

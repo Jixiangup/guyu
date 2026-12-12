@@ -17,28 +17,22 @@ name = "guyu-console"
 path = "src/main.rs"
 
 [dependencies]
-futures-util = { workspace = true, features = ["io"] }
 guyu-api.workspace = true
 guyu-client.workspace = true
 guyu-ui.workspace = true
 serde_json.workspace = true
-time.workspace = true
-unicode-normalization.workspace = true
-unicode-segmentation.workspace = true
-url.workspace = true
 tracing.workspace = true
-uuid = { version = "1", features = ["v4", "js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow.workspace = true
-gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "assets", "x11"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
-gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "assets"] }
 wasm-bindgen = "0.2"
 web-sys = { version = "0.3", features = ["Document", "Element", "Location", "Window"] }
 
