@@ -18,6 +18,8 @@
 | `studio-search.png` | 搜索台 |
 | `studio-cast.png` | 演职员弹层 |
 | `studio-overview.png` | 简介弹层（长简介按段展示） |
+| `studio-extensions.png` | 扩展页：已安装、官方目录、离线安装 |
+| `studio-extension-config.png` | 扩展配置弹层（以 TMDb 为例） |
 | `studio-follow.png` | 追更设置弹层（每周几、播出时刻、查找策略） |
 | `studio-paper.png` | 纸主题下的剧场 |
 

@@ -89,6 +89,8 @@ pub enum Overlay {
     Overview(String),
     /// 追更设置弹层。
     Follow(String),
+    /// 扩展配置弹层，参数是扩展名。
+    ExtensionConfig(String),
 }
 
 /// 登录表单状态。
@@ -170,6 +172,8 @@ pub struct StudioApp {
     pub pending_session: Option<SessionPayload>,
     /// 扩展页数据：已安装扩展与官方目录。
     pub extensions: ExtensionsView,
+    /// 正在编辑的扩展配置；`None` 表示没有打开配置弹层。
+    pub extension_config: Option<ExtensionConfigEditor>,
     /// 设置页数据：宿主配置与环境信息。
     pub settings: SettingsView,
     /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
@@ -235,6 +239,14 @@ pub struct StudioApp {
 impl StudioApp {
     /// 创建控制台状态。输入状态需要窗口，因此只能在窗口创建回调里构造。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 登录窗口：`GUYU_STUDIO_AUTOCONNECT` 只在这一次生效。
+        Self::build(window, cx, true)
+    }
+
+    /// 构造实例。`allow_autoconnect` 为假时跳过联调自动连接。
+    ///
+    /// 主界面窗口是连接成功后才新开的，如果它也执行自动连接，就会无限开新窗口。
+    fn build(window: &mut Window, cx: &mut Context<Self>, allow_autoconnect: bool) -> Self {
         let server = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("http://127.0.0.1:5266");
             state.set_value("http://127.0.0.1:5266", window, cx);
@@ -313,6 +325,7 @@ impl StudioApp {
             demanding: None,
             pending_session: None,
             extensions: ExtensionsView::default(),
+            extension_config: None,
             settings: SettingsView::default(),
             preview: PreviewState::Idle,
             preview_generation: 0,
@@ -368,12 +381,19 @@ impl StudioApp {
             app.route = match route.as_str() {
                 "library" => Route::Library,
                 "runs" => Route::Runs,
+                "extensions" => Route::Extensions,
+                "settings" => Route::Settings,
                 other if other.starts_with("detail:") => Route::Detail {
                     media_id: other.trim_start_matches("detail:").to_owned(),
                     season: 1,
                 },
                 _ => Route::Theater,
             };
+            match app.route {
+                Route::Extensions => app.reload_extensions(cx),
+                Route::Settings => app.reload_settings(cx),
+                _ => {}
+            }
             if let Route::Detail { media_id, season } = app.route.clone() {
                 app.episode_page = 0;
                 app.reset_selection_for(&media_id, season);
@@ -449,7 +469,7 @@ impl StudioApp {
         }
 
         // 开发辅助：带地址与 Key 启动时自动发起一次连接，用于本机联调。
-        if std::env::var_os("GUYU_STUDIO_AUTOCONNECT").is_some() {
+        if allow_autoconnect && std::env::var_os("GUYU_STUDIO_AUTOCONNECT").is_some() {
             app.connect(window, cx);
         }
 
@@ -465,14 +485,34 @@ impl StudioApp {
         cx: &mut Context<Self>,
         session: SessionPayload,
     ) -> Self {
-        let mut app = Self::new(window, cx);
+        let mut app = Self::build(window, cx, false);
         app.connected = true;
         app.route = Route::Theater;
+        // 截图与联调入口：让新窗口直接落在指定页面。
+        if let Ok(route) = std::env::var("GUYU_STUDIO_ROUTE") {
+            app.route = match route.as_str() {
+                "library" => Route::Library,
+                "runs" => Route::Runs,
+                "extensions" => Route::Extensions,
+                "settings" => Route::Settings,
+                other if other.starts_with("detail:") => Route::Detail {
+                    media_id: other.trim_start_matches("detail:").to_owned(),
+                    season: 1,
+                },
+                _ => Route::Theater,
+            };
+        }
         app.client = Some(session.client);
         app.connection = Some(session.connection);
         app.apply_snapshot(session.tasks, session.media);
         app.save_preferences(cx);
         app.start_event_stream(cx);
+        // 落在扩展页或设置页时立即取数，否则要等用户手动点「刷新」。
+        match app.route {
+            Route::Extensions => app.reload_extensions(cx),
+            Route::Settings => app.reload_settings(cx),
+            _ => {}
+        }
         app
     }
 
@@ -1161,6 +1201,261 @@ impl StudioApp {
         .detach();
     }
 
+    /// 打开扩展配置弹层，并读取当前生效值。
+    ///
+    /// 秘密字段只拿「是否已设置」，不回显原文；其它字段填入当前值，
+    /// 用户改哪个就提交哪个。
+    pub fn open_extension_config(
+        &mut self,
+        extension: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(declaration) = self
+            .extensions
+            .installed
+            .iter()
+            .find(|item| item.name == extension)
+        else {
+            self.notice = Some(format!("扩展 {extension} 不在已安装列表里"));
+            cx.notify();
+            return;
+        };
+        if declaration.config.is_empty() {
+            self.notice = Some(format!("{} 没有可配置的字段", declaration.label));
+            cx.notify();
+            return;
+        }
+
+        let fields = declaration.config.clone();
+        let label = declaration.label.clone();
+        let mut inputs = std::collections::BTreeMap::new();
+        let mut booleans = std::collections::BTreeMap::new();
+
+        for field in &fields {
+            match field.value_type {
+                guyu_client::ConfigValueType::Bool => {
+                    // 布尔字段用按钮切换，不给输入框；先按声明默认填。
+                    let initial = field
+                        .default
+                        .as_ref()
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    booleans.insert(field.key.clone(), initial);
+                }
+                _ => {
+                    let placeholder = field
+                        .placeholder
+                        .clone()
+                        .or_else(|| {
+                            field.default.as_ref().map(|value| match value {
+                                serde_json::Value::String(text) => text.clone(),
+                                other => other.to_string(),
+                            })
+                        })
+                        .unwrap_or_else(|| field.label.clone());
+                    let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                    inputs.insert(field.key.clone(), state);
+                }
+            }
+        }
+
+        self.extension_config = Some(ExtensionConfigEditor {
+            extension: extension.clone(),
+            label,
+            fields,
+            inputs,
+            booleans,
+            configured_secrets: std::collections::BTreeMap::new(),
+            loading: true,
+            saving: false,
+            error: None,
+        });
+        self.overlay = Overlay::ExtensionConfig(extension.clone());
+        cx.notify();
+
+        let Some(client) = self.client.clone() else {
+            if let Some(editor) = self.extension_config.as_mut() {
+                editor.loading = false;
+                editor.error = Some("还没有连接宿主".to_owned());
+            }
+            cx.notify();
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let result = client.get_extension_config(&extension).await;
+            this.update_in(cx, |app, window, cx| {
+                let Some(editor) = app.extension_config.as_mut() else {
+                    return;
+                };
+                if editor.extension != extension {
+                    // 期间换了扩展，旧结果直接丢弃。
+                    return;
+                }
+                editor.loading = false;
+                match result {
+                    Ok(status) => {
+                        editor.configured_secrets = status.configured_secrets;
+                        for field in editor.fields.clone() {
+                            let key = &field.key;
+                            match field.value_type {
+                                guyu_client::ConfigValueType::Bool => {
+                                    if let Some(flag) =
+                                        status.values.get(key).and_then(|value| value.as_bool())
+                                    {
+                                        editor.booleans.insert(key.clone(), flag);
+                                    }
+                                }
+                                guyu_client::ConfigValueType::Secret => {
+                                    // 秘密字段永不回显，只记录是否已设置。
+                                }
+                                _ => {
+                                    if let (Some(value), Some(input)) =
+                                        (status.values.get(key), editor.inputs.get(key))
+                                    {
+                                        let text = match value {
+                                            serde_json::Value::String(text) => text.clone(),
+                                            other => other.to_string(),
+                                        };
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(text, window, cx)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        editor.error = None;
+                    }
+                    Err(error) => {
+                        editor.error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 保存扩展配置。
+    ///
+    /// 只提交用户动过的字段：留空的秘密字段保持原值，其它字段按类型转换。
+    pub fn save_extension_config(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.extension_config.as_ref() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+
+        let extension = editor.extension.clone();
+        let mut values = serde_json::Map::new();
+        let mut invalid: Option<String> = None;
+
+        for field in &editor.fields {
+            match field.value_type {
+                guyu_client::ConfigValueType::Bool => {
+                    if let Some(flag) = editor.booleans.get(&field.key) {
+                        values.insert(field.key.clone(), serde_json::Value::Bool(*flag));
+                    }
+                }
+                guyu_client::ConfigValueType::Secret => {
+                    // 留空 = 保持原值；填了就替换。
+                    let text = editor
+                        .text_field(&field.key)
+                        .map(|input| input.read(cx).value().trim().to_owned())
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        values.insert(field.key.clone(), serde_json::Value::String(text));
+                    }
+                }
+                guyu_client::ConfigValueType::Number => {
+                    let text = editor
+                        .text_field(&field.key)
+                        .map(|input| input.read(cx).value().trim().to_owned())
+                        .unwrap_or_default();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    match text.parse::<f64>() {
+                        Ok(number) => {
+                            values.insert(field.key.clone(), serde_json::json!(number));
+                        }
+                        Err(_) => {
+                            invalid = Some(format!("{} 需要是数字", field.label));
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    let text = editor
+                        .text_field(&field.key)
+                        .map(|input| input.read(cx).value().trim().to_owned())
+                        .unwrap_or_default();
+                    if text.is_empty() {
+                        // 空字符串提交为 null：清掉保存值，恢复默认。
+                        values.insert(field.key.clone(), serde_json::Value::Null);
+                    } else {
+                        values.insert(field.key.clone(), serde_json::Value::String(text));
+                    }
+                }
+            }
+        }
+
+        if let Some(message) = invalid {
+            if let Some(editor) = self.extension_config.as_mut() {
+                editor.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(editor) = self.extension_config.as_mut() {
+            editor.saving = true;
+            editor.error = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client.patch_extension_config(&extension, &values).await;
+            this.update(cx, |app, cx| {
+                let Some(editor) = app.extension_config.as_mut() else {
+                    return;
+                };
+                if editor.extension != extension {
+                    return;
+                }
+                editor.saving = false;
+                match result {
+                    Ok(status) => {
+                        editor.configured_secrets = status.configured_secrets;
+                        editor.error = None;
+                        app.notice = Some(format!("{} 的配置已保存", editor.label));
+                        app.overlay = Overlay::None;
+                        app.extension_config = None;
+                    }
+                    Err(error) => {
+                        editor.error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 关闭扩展配置弹层。
+    pub fn close_extension_config(&mut self, cx: &mut Context<Self>) {
+        self.extension_config = None;
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
     /// 读取宿主配置。
     pub fn reload_settings(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
@@ -1783,6 +2078,37 @@ pub struct SessionPayload {
     pub tasks: Vec<guyu_api::TaskRow>,
     /// 连接时读到的媒体。
     pub media: Vec<guyu_api::MediaRecord>,
+}
+
+/// 扩展配置的编辑状态。
+///
+/// 秘密字段不回显原文：宿主只告诉我们「是否已设置」，输入框留空表示保持不变。
+pub struct ExtensionConfigEditor {
+    /// 正在配置的扩展名。
+    pub extension: String,
+    /// 展示用的扩展名。
+    pub label: String,
+    /// 声明的字段，顺序即渲染顺序。
+    pub fields: Vec<guyu_client::ConfigField>,
+    /// 文本类字段的输入状态，键是配置键。
+    pub inputs: std::collections::BTreeMap<String, Entity<InputState>>,
+    /// 布尔字段的当前值。
+    pub booleans: std::collections::BTreeMap<String, bool>,
+    /// 秘密字段是否已有生效值。
+    pub configured_secrets: std::collections::BTreeMap<String, bool>,
+    /// 是否正在读取当前配置。
+    pub loading: bool,
+    /// 是否正在保存。
+    pub saving: bool,
+    /// 读取或保存失败的原因。
+    pub error: Option<String>,
+}
+
+impl ExtensionConfigEditor {
+    /// 字段是否有可编辑的输入框（布尔与枚举走按钮）。
+    pub fn text_field(&self, key: &str) -> Option<&Entity<InputState>> {
+        self.inputs.get(key)
+    }
 }
 
 /// 扩展页的数据。

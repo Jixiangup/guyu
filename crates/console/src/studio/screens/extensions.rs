@@ -26,6 +26,13 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
             )
         })
         .children(view.installed.iter().map(|extension| {
+            let name = extension.name.clone();
+            let configurable = !extension.config.is_empty();
+            let config_hint = if configurable {
+                format!(" · {} 项配置", extension.config.len())
+            } else {
+                String::new()
+            };
             div()
                 .flex()
                 .items_center()
@@ -47,9 +54,23 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                             div()
                                 .text_size(px(10.5))
                                 .text_color(colors.muted_foreground)
-                                .child(format!("{} · abi {}", extension.name, extension.abi)),
+                                .child(format!(
+                                    "{} · abi {}{}",
+                                    extension.name, extension.abi, config_hint
+                                )),
                         ),
                 )
+                .when(configurable, |row| {
+                    row.child(
+                        Button::new(format!("cfg-open-{name}"))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::XSmall)
+                            .label("配置")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_extension_config(name.clone(), window, cx);
+                            })),
+                    )
+                })
                 .child(Pill::new("已安装").tone(PillTone::Success))
         }));
 

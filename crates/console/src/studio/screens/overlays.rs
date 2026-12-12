@@ -26,6 +26,7 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         Overlay::Cast(media_id) => cast_dialog(app, media_id, cx).into_any_element(),
         Overlay::Overview(media_id) => overview_dialog(app, media_id, cx).into_any_element(),
         Overlay::Follow(media_id) => follow_dialog(app, media_id, cx).into_any_element(),
+        Overlay::ExtensionConfig(_) => extension_config_dialog(app, cx).into_any_element(),
         Overlay::None => div().child("").into_any_element(),
     };
 
@@ -696,3 +697,238 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
 /// 记录未使用的导入。
 #[allow(dead_code)]
 fn _assert(_: Option<&ClickEvent>, _: &mut Window, _: &Media, _: &Run) {}
+
+/// 扩展配置弹层：按扩展声明的字段渲染输入。
+///
+/// 秘密字段永远不回显原文，只显示「已设置 / 未设置」；留空提交表示保持原值。
+fn extension_config_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let Some(editor) = app.extension_config.as_ref() else {
+        return div().child("").into_any_element();
+    };
+
+    let rows = div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .children(editor.fields.iter().map(|field| {
+            let mut row = div().flex().flex_col().gap(px(6.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.)).child(field.label.clone()))
+                    .when(field.required, |line| {
+                        line.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme.status.accent)
+                                .child("必填"),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(colors.muted_foreground)
+                            .child(field.key.clone()),
+                    ),
+            );
+
+            if let Some(description) = field.description.clone() {
+                row = row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(colors.muted_foreground)
+                        .child(description),
+                );
+            }
+
+            let control: gpui_kit::AnyElement = match field.value_type {
+                guyu_client::ConfigValueType::Bool => {
+                    let enabled = editor.booleans.get(&field.key).copied().unwrap_or(false);
+                    let key = field.key.clone();
+                    Button::new(format!("cfg-bool-{}", field.key))
+                        .variant(if enabled {
+                            ButtonVariant::Default
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .size(ButtonSize::Small)
+                        .selected(enabled)
+                        .label(if enabled { "已开启" } else { "已关闭" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(editor) = this.extension_config.as_mut() {
+                                let next =
+                                    editor.booleans.get(&key).copied().unwrap_or(false) ^ true;
+                                editor.booleans.insert(key.clone(), next);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+                guyu_client::ConfigValueType::Enum => {
+                    let options = field.options.clone();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(options.into_iter().map(|option| {
+                            let key = field.key.clone();
+                            let value = option.value.clone();
+                            let current = editor
+                                .text_field(&key)
+                                .map(|input| input.read(cx).value().to_string());
+                            let selected = current.as_deref() == Some(value.as_str());
+                            let option_label = option.label.clone();
+                            Button::new(format!("cfg-enum-{}-{}", field.key, option.value))
+                                .variant(if selected {
+                                    ButtonVariant::Default
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .size(ButtonSize::XSmall)
+                                .selected(selected)
+                                .label(option_label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(input) = this
+                                        .extension_config
+                                        .as_ref()
+                                        .and_then(|editor| editor.inputs.get(&key))
+                                    {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(value.clone(), window, cx)
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }))
+                        .into_any_element()
+                }
+                _ => {
+                    let Some(input) = editor.text_field(&field.key) else {
+                        return row.into_any_element();
+                    };
+                    let secret = field.value_type == guyu_client::ConfigValueType::Secret;
+                    let hint = if secret {
+                        let configured = editor
+                            .configured_secrets
+                            .get(&field.key)
+                            .copied()
+                            .unwrap_or(false);
+                        if configured {
+                            Some("已设置；留空表示保持不变".to_owned())
+                        } else {
+                            Some("未设置；填写后保存".to_owned())
+                        }
+                    } else {
+                        field
+                            .default
+                            .as_ref()
+                            .map(|value| format!("默认 {}", value_text(value)))
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(TextField::new(format!("cfg-{}", field.key), input))
+                        .children(hint.map(|hint| {
+                            div()
+                                .text_size(px(10.))
+                                .text_color(colors.muted_foreground)
+                                .child(hint)
+                        }))
+                        .into_any_element()
+                }
+            };
+
+            row = row.child(control);
+            row.into_any_element()
+        }));
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(560.))
+        .gap(px(16.))
+        .p(px(20.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(format!("{} · 配置", editor.label))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.muted_foreground)
+                                .child(editor.extension.clone()),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("cfg-close")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_extension_config(cx);
+                        })),
+                ),
+        )
+        .when(editor.loading, |panel| {
+            panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(colors.muted_foreground)
+                    .child("正在读取当前配置…"),
+            )
+        })
+        .when_some(editor.error.clone(), |panel, error| {
+            panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.status.danger)
+                    .child(error),
+            )
+        })
+        .child(rows)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(colors.muted_foreground)
+                        .child("配置保存在宿主；秘密字段不会回显原文"),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("cfg-save")
+                        .size(ButtonSize::Medium)
+                        .disabled(editor.saving || editor.loading)
+                        .loading(editor.saving)
+                        .label("保存")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_extension_config(cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 把 JSON 值渲染成一行可读文本。
+fn value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}

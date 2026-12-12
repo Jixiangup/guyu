@@ -607,3 +607,110 @@ async fn icon_buttons_have_a_visible_size(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// 扩展配置弹层：按声明渲染字段，秘密字段不回显、留空不提交。
+#[gpui_kit::test]
+async fn extension_config_editor_opens_with_declared_fields(cx: &mut TestAppContext) {
+    use console::studio::state::ExtensionsView;
+
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.extensions = ExtensionsView {
+                installed: vec![guyu_client::ExtensionDeclaration {
+                    name: "metadata-tmdb".to_owned(),
+                    label: "TMDb 元数据".to_owned(),
+                    abi: "guyu:abi@0.1.0".to_owned(),
+                    input: guyu_client::ArtifactKind::Query,
+                    output: guyu_client::ArtifactKind::Query,
+                    produces: None,
+                    accepts: Vec::new(),
+                    needs: Vec::new(),
+                    capabilities: Vec::new(),
+                    config: vec![
+                        guyu_client::ConfigField {
+                            key: "TMDB_API_KEY".to_owned(),
+                            label: "TMDb Key".to_owned(),
+                            description: None,
+                            placeholder: None,
+                            value_type: guyu_client::ConfigValueType::Secret,
+                            required: false,
+                            default: None,
+                            options: Vec::new(),
+                            multiline: false,
+                            group: None,
+                            min: None,
+                            max: None,
+                            pattern: None,
+                        },
+                        guyu_client::ConfigField {
+                            key: "TMDB_LANGUAGE".to_owned(),
+                            label: "TMDb 语言".to_owned(),
+                            description: None,
+                            placeholder: None,
+                            value_type: guyu_client::ConfigValueType::String,
+                            required: false,
+                            default: Some(serde_json::json!("zh-CN")),
+                            options: Vec::new(),
+                            multiline: false,
+                            group: None,
+                            min: None,
+                            max: None,
+                            pattern: None,
+                        },
+                    ],
+                    actions: Vec::new(),
+                    console: Default::default(),
+                }],
+                ..Default::default()
+            };
+            app.route = Route::Extensions;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app.update(cx, |app, cx| {
+            app.open_extension_config("metadata-tmdb".to_owned(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let editor = app.extension_config.as_ref().expect("应打开配置弹层");
+        assert_eq!(editor.extension, "metadata-tmdb");
+        assert_eq!(editor.fields.len(), 2, "按声明渲染两个字段");
+        // 秘密字段有输入框但从不回显；普通字段也建了输入框。
+        assert!(editor.text_field("TMDB_API_KEY").is_some());
+        assert!(editor.text_field("TMDB_LANGUAGE").is_some());
+        // 读取中会请求宿主；无头窗口没有真实 client，这里只验证编辑态已建立。
+        assert!(matches!(
+            app.overlay,
+            Overlay::ExtensionConfig(ref name) if name == "metadata-tmdb"
+        ));
+    });
+}
+
+/// 没有声明配置的扩展不打开配置弹层，只给提示。
+#[gpui_kit::test]
+async fn extension_without_config_reports_instead_of_opening(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.open_extension_config("not-installed".to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.extension_config.is_none(), "不存在的扩展不应打开弹层");
+        assert!(app.notice.is_some(), "应给出提示");
+    });
+}
