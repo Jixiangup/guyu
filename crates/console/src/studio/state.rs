@@ -2113,7 +2113,8 @@ impl StudioApp {
             .collect();
 
         // 输入了片名就一定给出创建项：预查命中几个版本就列几行，选中哪一行就按哪一版
-        // 创建；已经在剧场里的版本只保留上面的「打开」条目，不再重复提供创建。
+        // 创建。已经在剧场里的版本不再另起一行「创建点播」——上面的片库条目就是它，
+        // 补集/重新点播走详情页的「点播」入口，避免同一个片名重复出现两次。
         if !raw.is_empty() {
             let matches = self.preview_matches();
             if matches.is_empty() {
@@ -2122,10 +2123,12 @@ impl StudioApp {
                     subtitle: self.preview_subtitle(),
                     poster_url: None,
                     version: None,
-                    in_theater: false,
                 });
             } else {
                 for (index, item) in matches.iter().enumerate() {
+                    if self.version_in_theater(item) {
+                        continue;
+                    }
                     items.push(SearchItem::Create {
                         title: item.metadata.matched_title.clone(),
                         subtitle: item.subtitle(),
@@ -2135,7 +2138,6 @@ impl StudioApp {
                             .clone()
                             .filter(|url| !url.trim().is_empty()),
                         version: Some(index),
-                        in_theater: self.version_in_theater(item),
                     });
                 }
             }
@@ -2143,10 +2145,18 @@ impl StudioApp {
         items
     }
 
+    /// 预查命中、且还没进剧场的版本数量。
+    pub fn preview_new_version_count(&self) -> usize {
+        self.preview_matches()
+            .iter()
+            .filter(|item| !self.version_in_theater(item))
+            .count()
+    }
+
     /// 这个版本是否已经在剧场里。
     ///
-    /// 同名、同类型、年份也对得上（双方都有年份时）就算同一部；命中的版本仍然
-    /// 保留「创建点播」（方便补集或重新点播），只加一个「已在剧场」标识。
+    /// 同名、同类型、年份也对得上（双方都有年份时）就算同一部；这些版本不再
+    /// 单独提供「创建点播」，只保留上面的片库条目（详情页里有点播入口）。
     fn version_in_theater(&self, item: &PreviewMatch) -> bool {
         self.media.iter().any(|media| {
             media.title == item.metadata.matched_title
@@ -2836,8 +2846,6 @@ pub enum SearchItem {
         poster_url: Option<String>,
         /// 对应预查结果里的第几个版本；`None` 表示按输入的片名创建。
         version: Option<usize>,
-        /// 这一版是否已经在剧场里；是的话只加标识，仍然保留「创建点播」。
-        in_theater: bool,
     },
 }
 
@@ -2853,12 +2861,8 @@ impl SearchItem {
                 title,
                 subtitle,
                 version: Some(_),
-                in_theater,
                 ..
-            } => {
-                let suffix = if *in_theater { "，已在剧场" } else { "" };
-                format!("创建点播 {title}（{subtitle}{suffix}）")
-            }
+            } => format!("创建点播 {title}（{subtitle}）"),
             Self::Create { title, .. } => format!("创建点播 {title}"),
         }
     }

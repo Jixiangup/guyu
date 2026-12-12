@@ -1478,9 +1478,9 @@ async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// 已在剧场的版本不隐藏，只加「已在剧场」标识；片库条目也标明在剧场/已入库。
+/// 已在剧场的版本不再重复列「创建点播」，只保留片库条目；其它版本照常列出。
 #[gpui_kit::test]
-async fn versions_already_in_the_theater_are_marked(cx: &mut TestAppContext) {
+async fn versions_already_in_the_theater_are_not_duplicated(cx: &mut TestAppContext) {
     let (_handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, _| {
@@ -1513,17 +1513,22 @@ async fn versions_already_in_the_theater_are_marked(cx: &mut TestAppContext) {
                 .iter()
                 .filter(|item| matches!(item, SearchItem::Create { .. }))
                 .collect();
-            assert_eq!(creates.len(), 2, "已在剧场的版本也要保留创建入口");
+            assert_eq!(
+                creates.len(),
+                1,
+                "电视剧版已在剧场，不再重复创建；动画版要留下"
+            );
             assert!(
-                creates[0].accessible_label().contains("已在剧场"),
-                "电视剧版已在剧场，要带标识：{}",
+                creates[0].subtitle().contains("动画"),
+                "留下的是动画版：{}",
+                creates[0].subtitle()
+            );
+            assert!(
+                creates[0].accessible_label().contains("动画"),
+                "读屏名字要带版本：{}",
                 creates[0].accessible_label()
             );
-            assert!(
-                !creates[1].accessible_label().contains("已在剧场"),
-                "动画版还没进剧场：{}",
-                creates[1].accessible_label()
-            );
+            assert_eq!(app.preview_new_version_count(), 1, "只剩动画版还没进剧场");
         });
     });
 }

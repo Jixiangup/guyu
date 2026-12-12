@@ -136,14 +136,11 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
             let item_id = item.element_id();
             // 片库条目标「在剧场／已入库」；命中的版本如果已经在剧场里，也标一下，
             // 仍然保留「创建点播」——补集或重新点播时还要用它。
-            // 已在剧场／已入库用成功色（绿）标出来，比灰字更容易扫到。
+            // 片库条目用成功色（绿）标出「在剧场／已入库」，扫一眼就能分辨。
             let badge = match item {
                 SearchItem::Open { in_library, .. } => {
                     Some((SearchItem::open_badge(*in_library), PillTone::Success))
                 }
-                SearchItem::Create {
-                    in_theater: true, ..
-                } => Some(("已在剧场", PillTone::Success)),
                 SearchItem::Create { .. } => None,
             };
 
@@ -262,10 +259,28 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
         PreviewState::Ready(items) if items.is_empty() => {
             preview_note("数据源没有匹配，按片名创建", colors.muted_foreground)
         }
-        PreviewState::Ready(items) => preview_note(
-            format!("数据源匹配到 {} 个版本，选中一行再点创建", items.len()),
-            colors.muted_foreground,
-        ),
+        PreviewState::Ready(items) => {
+            let new_versions = app.preview_new_version_count();
+            if new_versions == 0 {
+                preview_note(
+                    "匹配到的版本都已在剧场，打开上面的条目即可",
+                    colors.muted_foreground,
+                )
+            } else if new_versions == items.len() {
+                preview_note(
+                    format!("数据源匹配到 {} 个版本，选中一行再点创建", items.len()),
+                    colors.muted_foreground,
+                )
+            } else {
+                preview_note(
+                    format!(
+                        "数据源匹配到 {} 个版本，已在剧场的只保留上面的条目",
+                        items.len()
+                    ),
+                    colors.muted_foreground,
+                )
+            }
+        }
     };
 
     div()
