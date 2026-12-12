@@ -2108,11 +2108,12 @@ impl StudioApp {
                 title: media.title.clone(),
                 subtitle: media_subtitle(media),
                 poster_url: media.poster_url.clone(),
+                in_library: media.in_library,
             })
             .collect();
 
         // 输入了片名就一定给出创建项：预查命中几个版本就列几行，选中哪一行就按哪一版
-        // 创建；没有命中时退回「按片名创建」。
+        // 创建；已经在剧场里的版本只保留上面的「打开」条目，不再重复提供创建。
         if !raw.is_empty() {
             let matches = self.preview_matches();
             if matches.is_empty() {
@@ -2121,6 +2122,7 @@ impl StudioApp {
                     subtitle: self.preview_subtitle(),
                     poster_url: None,
                     version: None,
+                    in_theater: false,
                 });
             } else {
                 for (index, item) in matches.iter().enumerate() {
@@ -2133,11 +2135,27 @@ impl StudioApp {
                             .clone()
                             .filter(|url| !url.trim().is_empty()),
                         version: Some(index),
+                        in_theater: self.version_in_theater(item),
                     });
                 }
             }
         }
         items
+    }
+
+    /// 这个版本是否已经在剧场里。
+    ///
+    /// 同名、同类型、年份也对得上（双方都有年份时）就算同一部；命中的版本仍然
+    /// 保留「创建点播」（方便补集或重新点播），只加一个「已在剧场」标识。
+    fn version_in_theater(&self, item: &PreviewMatch) -> bool {
+        self.media.iter().any(|media| {
+            media.title == item.metadata.matched_title
+                && media.kind == MediaKind::from(item.kind)
+                && match (media.year, item.metadata.year) {
+                    (Some(left), Some(right)) => left == right,
+                    _ => true,
+                }
+        })
     }
 
     /// 预查命中的版本列表；没有结果时为空。
@@ -2805,6 +2823,8 @@ pub enum SearchItem {
         subtitle: String,
         /// 海报地址；没有元数据或数据源没给图时为空。
         poster_url: Option<String>,
+        /// 是否已经有集入库；用来在列表里标「已入库」还是「在剧场」。
+        in_library: bool,
     },
     /// 用当前输入创建点播。
     Create {
@@ -2816,6 +2836,8 @@ pub enum SearchItem {
         poster_url: Option<String>,
         /// 对应预查结果里的第几个版本；`None` 表示按输入的片名创建。
         version: Option<usize>,
+        /// 这一版是否已经在剧场里；是的话只加标识，仍然保留「创建点播」。
+        in_theater: bool,
     },
 }
 
@@ -2823,16 +2845,27 @@ impl SearchItem {
     /// 读屏用的一句话名称。
     pub fn accessible_label(&self) -> String {
         match self {
-            Self::Open { title, .. } => format!("打开 {title}"),
+            Self::Open {
+                title, in_library, ..
+            } => format!("打开 {title}（{}）", Self::open_badge(*in_library)),
             // 同名版本会有多行「创建点播」，把版本信息写进名字，读屏才能区分。
             Self::Create {
                 title,
                 subtitle,
                 version: Some(_),
+                in_theater,
                 ..
-            } => format!("创建点播 {title}（{subtitle}）"),
+            } => {
+                let suffix = if *in_theater { "，已在剧场" } else { "" };
+                format!("创建点播 {title}（{subtitle}{suffix}）")
+            }
             Self::Create { title, .. } => format!("创建点播 {title}"),
         }
+    }
+
+    /// 片库条目上的标识：已经有集入库时是「已入库」，否则「在剧场」。
+    pub fn open_badge(in_library: bool) -> &'static str {
+        if in_library { "已入库" } else { "在剧场" }
     }
 
     /// 副标题，作为可访问描述。

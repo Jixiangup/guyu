@@ -5,7 +5,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, TextField};
+use guyu_ui::{
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, Pill, PillTone, TextField,
+};
 
 use super::{
     super::{
@@ -132,6 +134,22 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
             let label = item.accessible_label();
             let subtitle = item.subtitle().to_owned();
             let item_id = item.element_id();
+            // 片库条目标「在剧场／已入库」；命中的版本如果已经在剧场里，也标一下，
+            // 仍然保留「创建点播」——补集或重新点播时还要用它。
+            let badge = match item {
+                SearchItem::Open { in_library, .. } => Some((
+                    SearchItem::open_badge(*in_library),
+                    if *in_library {
+                        PillTone::Success
+                    } else {
+                        PillTone::Neutral
+                    },
+                )),
+                SearchItem::Create {
+                    in_theater: true, ..
+                } => Some(("已在剧场", PillTone::Neutral)),
+                SearchItem::Create { .. } => None,
+            };
 
             // 用真按钮承载：指针、Tab、Enter 与读屏激活走同一条路径。
             CardButton::new(item_id.clone(), label)
@@ -168,15 +186,24 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                                 .gap(px(2.))
                                 .flex_1()
                                 .min_w_0()
-                                .child(match item {
-                                    SearchItem::Open { title, .. } => {
-                                        div().text_size(px(13.)).child(title.clone())
-                                    }
-                                    SearchItem::Create { title, .. } => div()
-                                        .text_size(px(13.))
-                                        .text_color(theme.status.accent)
-                                        .child(format!("创建点播「{title}」")),
-                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(match item {
+                                            SearchItem::Open { title, .. } => {
+                                                div().text_size(px(13.)).child(title.clone())
+                                            }
+                                            SearchItem::Create { title, .. } => div()
+                                                .text_size(px(13.))
+                                                .text_color(theme.status.accent)
+                                                .child(format!("创建点播「{title}」")),
+                                        })
+                                        .when_some(badge, |line, (text, tone)| {
+                                            line.child(Pill::new(text).tone(tone).dot(false))
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(11.))

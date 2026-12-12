@@ -1478,6 +1478,64 @@ async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// 已在剧场的版本不隐藏，只加「已在剧场」标识；片库条目也标明在剧场/已入库。
+#[gpui_kit::test]
+async fn versions_already_in_the_theater_are_marked(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            // 演示数据里有「雾隐之城」（剧集，2024）。
+            app.query = "雾隐之城".to_owned();
+            app.preview = PreviewState::Ready(vec![
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Tv,
+                    metadata: named_version("雾隐之城", 2024, "tv.jpg"),
+                },
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Anime,
+                    metadata: named_version("雾隐之城", 2024, "anime.jpg"),
+                },
+            ]);
+
+            let items = app.search_items();
+            let open = items
+                .iter()
+                .find(|item| matches!(item, SearchItem::Open { .. }))
+                .expect("片库条目应出现");
+            assert!(
+                open.accessible_label().contains("在剧场")
+                    || open.accessible_label().contains("已入库"),
+                "片库条目要标明状态：{}",
+                open.accessible_label()
+            );
+
+            let creates: Vec<&SearchItem> = items
+                .iter()
+                .filter(|item| matches!(item, SearchItem::Create { .. }))
+                .collect();
+            assert_eq!(creates.len(), 2, "已在剧场的版本也要保留创建入口");
+            assert!(
+                creates[0].accessible_label().contains("已在剧场"),
+                "电视剧版已在剧场，要带标识：{}",
+                creates[0].accessible_label()
+            );
+            assert!(
+                !creates[1].accessible_label().contains("已在剧场"),
+                "动画版还没进剧场：{}",
+                creates[1].accessible_label()
+            );
+        });
+    });
+}
+
+/// 一条指定标题与年份的预查命中，供「已在剧场」测试复用。
+fn named_version(title: &str, year: u32, poster: &str) -> guyu_api::TaskMetadata {
+    let mut metadata = matched_metadata(Some(&format!("https://image.tmdb.org/t/p/w342/{poster}")));
+    metadata.matched_title = title.to_owned();
+    metadata.year = Some(year);
+    metadata
+}
+
 /// 一条预查命中的元数据；海报用固定文件名，便于断言。
 fn version(media_id: &str, year: u32, latest: u32, poster: &str) -> guyu_api::TaskMetadata {
     let mut metadata = matched_metadata(Some(&format!("https://image.tmdb.org/t/p/w342/{poster}")));
