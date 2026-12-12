@@ -140,44 +140,6 @@ async fn mode_switch_moves_between_theater_and_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn demoting_a_queued_run_preserves_episodes(cx: &mut TestAppContext) {
-    let (handle, app) = open_studio(cx).await;
-    enter_detail(&app, cx);
-
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.selection = [6, 10].into_iter().collect();
-            cx.notify();
-        });
-    });
-
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("detail-demand", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-
-    cx.update(|cx| {
-        let app = app.read(cx);
-        assert_eq!(app.route, Route::Runs, "开始点播后应跳到运行页");
-        let run = app.runs.first().expect("应生成一条运行");
-        assert_eq!(run.episodes, vec![6, 10], "运行应带上所选集号");
-    });
-}
-
-#[gpui_kit::test]
-async fn search_shortcut_is_platform_aware(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    let shortcut = console::studio::state::SEARCH_SHORTCUT;
-    if cfg!(target_os = "macos") {
-        assert_eq!(shortcut, "cmd-k");
-    } else {
-        assert_eq!(shortcut, "ctrl-k");
-    }
-}
-
-#[gpui_kit::test]
 async fn platform_maps_window_controls(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     assert!(Platform::Macos.is_desktop());
@@ -192,4 +154,40 @@ async fn platform_maps_window_controls(cx: &mut TestAppContext) {
     );
     assert_eq!(Platform::Web.window_controls(), WindowControls::None);
     let _ = Preset::All;
+}
+
+/// 点播到运行页的动作链：选集合 → 提交 → 跳到运行页。
+///
+/// 无头窗口里的 `StudioApp` 没有 client，提交会被挡下并给出提示；
+/// 这里验证的是「没有连接时不假装成功」这条防御路径。
+#[gpui_kit::test]
+async fn demand_without_a_client_reports_instead_of_faking_success(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    enter_detail(&app, cx);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.selection = [1, 2].into_iter().collect();
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("detail-demand", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(
+            app.routes_to_runs() == false,
+            "没有 client 时不应跳到运行页"
+        );
+        assert!(
+            app.notice.is_some(),
+            "没有 client 时应给出提示而不是静默失败"
+        );
+    });
 }

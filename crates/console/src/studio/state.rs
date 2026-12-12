@@ -120,6 +120,8 @@ pub struct StudioApp {
     pub connected: bool,
     /// 是否还没有任何数据：真实宿主为空时界面显示空状态，而不是演示数据。
     pub bootstrap_data: bool,
+    /// 点播提交中的提示；为空表示空闲。
+    pub demanding: Option<String>,
     /// 当前会话的客户端；连接成功后才有。
     pub client: Option<guyu_client::Client>,
     /// 当前连接的展示名与地址，用于顶栏与状态提示。
@@ -217,6 +219,7 @@ impl StudioApp {
             theme: GuyuTheme::dark(),
             connected: false,
             bootstrap_data: false,
+            demanding: None,
             client: None,
             connection: None,
             connect: ConnectForm {
@@ -562,58 +565,111 @@ impl StudioApp {
             return;
         };
 
-        let targets: Vec<u32> = if self.selection.is_empty() {
-            season.aired.clone()
-        } else {
-            self.selection.iter().copied().collect()
-        };
+        // 没选具体集 = 全部已播，这是「点播全部已播」的主路径。
+        let targets = demand_targets(&self.selection, &season.aired);
         if targets.is_empty() {
             return;
         }
 
-        let stamp = self.runs.len();
-        let chunks: Vec<Vec<u32>> = targets.chunks(DEMAND_BATCH).map(<[u32]>::to_vec).collect();
+        let Some(client) = self.client.clone() else {
+            self.notice = Some("还没有连接宿主，无法提交点播".to_owned());
+            cx.notify();
+            return;
+        };
+
+        // 宿主单次最多接收 100 个集号，超出由客户端拆成多个任务。
+        let chunks = split_batches(&targets, DEMAND_BATCH);
         let total = chunks.len();
-        for (index, chunk) in chunks.into_iter().enumerate() {
-            self.runs.insert(
-                0,
-                Run {
-                    id: format!("run-{stamp}-{index}"),
-                    media_id: media.id.clone(),
-                    season: season_number,
-                    episodes: chunk,
-                    status: RunStatus::Queued,
-                    progress: 0,
-                    step_index: 0,
-                    step_label: "排队中".to_owned(),
-                    message: if total > 1 {
-                        format!("第 {} / {total} 批 · 等待宿主调度", index + 1)
-                    } else {
-                        "等待宿主调度".to_owned()
-                    },
-                    updated_at: "刚刚".to_owned(),
-                    items: Vec::new(),
-                    candidates: Vec::new(),
-                    auto: self.selection.is_empty(),
-                },
-            );
-        }
+        let title = media.title.clone();
+        let kind = media.kind.to_api();
+        let media_id = media.id.clone();
 
         self.selection.clear();
         self.selection_error = None;
         self.range_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.route = Route::Runs;
-        self.overlay = Overlay::None;
-        self.toast(
-            &if total > 1 {
-                format!("已提交 {total} 个任务连续点播")
-            } else {
-                "已开始点播".to_owned()
-            },
-            window,
-            cx,
-        );
+        self.demanding = Some(format!("正在提交 {total} 个任务…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut created: Vec<guyu_api::TaskRow> = Vec::new();
+            let mut failure: Option<String> = None;
+
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                let request = guyu_api::CreateTaskRequest {
+                    title: title.clone(),
+                    kind: Some(kind),
+                    episodes: chunk,
+                    season: Some(season_number),
+                    decision_strategy: None,
+                    share_url: None,
+                    decision_params: None,
+                    force: false,
+                };
+                // 同一个点播请求内的多批任务共用带序号的幂等键，重试不会重复建任务。
+                let key = format!("studio-{media_id}-{season_number}-{index}-{total}");
+                match client.create_task(&request, Some(&key)).await {
+                    Ok(row) => match client.start_task(&row.id).await {
+                        Ok(started) => created.push(started),
+                        Err(error) => {
+                            failure = Some(format!("任务 {} 启动失败：{error}", row.id));
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        failure = Some(format!("创建任务失败：{error}"));
+                        break;
+                    }
+                }
+            }
+
+            this.update_in(cx, |app, window, cx| {
+                app.demanding = None;
+                match failure {
+                    Some(message) => {
+                        app.notice = Some(message);
+                        // 已经建好的任务仍然展示出来，避免用户以为什么都没发生。
+                        app.refresh_from_rows(&created, cx);
+                    }
+                    None => {
+                        let count = created.len();
+                        app.refresh_from_rows(&created, cx);
+                        app.route = Route::Runs;
+                        app.overlay = Overlay::None;
+                        app.toast(
+                            &if count > 1 {
+                                format!("已提交 {count} 个任务连续点播")
+                            } else {
+                                "已开始点播".to_owned()
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 把刚创建的任务并入界面数据：先替换对应运行，再重新聚合媒体。
+    fn refresh_from_rows(&mut self, rows: &[guyu_api::TaskRow], cx: &mut Context<Self>) {
+        if rows.is_empty() {
+            cx.notify();
+            return;
+        }
+        // 用返回的任务覆盖同 ID 的运行，其余保持不变。
+        let replies = super::adapter::runs_from_tasks(rows);
+        for run in replies {
+            match self.runs.iter_mut().find(|existing| existing.id == run.id) {
+                Some(existing) => *existing = run,
+                None => self.runs.insert(0, run),
+            }
+        }
+        self.bootstrap_data = false;
+        cx.notify();
     }
 
     /// 打开追更设置弹层，把已有排期载入草稿。
@@ -631,7 +687,7 @@ impl StudioApp {
         cx.notify();
     }
 
-    /// 在草稿里切换每周几。
+    /// 在草稿里切换每周几；再次点同一天表示取消。
     pub fn set_follow_weekday(&mut self, weekday: &str, cx: &mut Context<Self>) {
         self.follow_draft.weekday = if self.follow_draft.weekday.as_deref() == Some(weekday) {
             None
@@ -641,7 +697,7 @@ impl StudioApp {
         cx.notify();
     }
 
-    /// 保存追更草稿并开启追更。
+    /// 保存追更草稿并开启追更。播出时刻必须是 `HH:MM`。
     pub fn save_follow(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.follow_time_input.read(cx).value().to_string();
         let time = raw.trim().to_owned();
@@ -687,19 +743,69 @@ impl StudioApp {
     }
 
     /// 重试一条运行的失败分集。
-    pub fn retry_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) {
-            run.status = RunStatus::Queued;
-            run.progress = 0;
-            run.step_label = "排队中".to_owned();
-            run.message = "已重新排队失败分集".to_owned();
-        }
-        self.toast("已重新排队失败分集", window, cx);
+    pub fn retry_run(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.notice = Some("还没有连接宿主，无法重试".to_owned());
+            cx.notify();
+            return;
+        };
+
+        let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) else {
+            return;
+        };
+        run.status = RunStatus::Queued;
+        run.progress = 0;
+        run.step_label = "排队中".to_owned();
+        run.message = "正在重新排队失败分集".to_owned();
+        let id = run.id.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client.retry_task(&id).await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(row) => {
+                        app.refresh_from_rows(&[row], cx);
+                        app.notice = Some("已重新排队失败分集".to_owned());
+                    }
+                    Err(error) => {
+                        app.notice = Some(format!("重试失败：{error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 确认候选并继续。
-    pub fn confirm_candidate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toast("已选用候选，继续执行", window, cx);
+    /// 选用候选并让宿主继续执行。
+    pub fn confirm_candidate(&mut self, run_id: &str, candidate_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            self.notice = Some("还没有连接宿主，无法确认候选".to_owned());
+            cx.notify();
+            return;
+        };
+        let (run_id, candidate_id) = (run_id.to_owned(), candidate_id.to_owned());
+
+        cx.spawn(async move |this, cx| {
+            let result = client.confirm_candidate(&run_id, &candidate_id).await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(row) => {
+                        app.refresh_from_rows(&[row], cx);
+                        app.notice = Some("已选用候选，继续执行".to_owned());
+                    }
+                    Err(error) => {
+                        app.notice = Some(format!("确认候选失败：{error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 打开搜索台。
@@ -914,6 +1020,11 @@ impl StudioApp {
         }
     }
 
+    /// 当前是否停在运行页，供测试断言动作结果。
+    pub fn routes_to_runs(&self) -> bool {
+        matches!(self.route, Route::Runs)
+    }
+
     /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
     pub fn dismiss_layer(&mut self) -> bool {
         if !matches!(self.overlay, Overlay::None) {
@@ -954,6 +1065,25 @@ pub enum Preset {
     Recent,
     /// 清空。
     Clear,
+}
+
+/// 计算一次点播要提交的集号。
+///
+/// 有选集时用选集，没有选集时用整季已播；两者都为空时返回空，调用方不再提交。
+pub fn demand_targets(selection: &BTreeSet<u32>, aired: &[u32]) -> Vec<u32> {
+    if selection.is_empty() {
+        aired.to_vec()
+    } else {
+        selection.iter().copied().collect()
+    }
+}
+
+/// 按宿主的单次上限把集号拆成多批。
+///
+/// 空输入返回空；`batch` 为 0 时按 1 处理，避免除零。
+pub fn split_batches(episodes: &[u32], batch: usize) -> Vec<Vec<u32>> {
+    let batch = batch.max(1);
+    episodes.chunks(batch).map(<[u32]>::to_vec).collect()
 }
 
 /// 解析 `HH:MM` 形式的播出时刻，返回 (时, 分)。
@@ -1017,6 +1147,29 @@ mod tests {
             parse_episode_range("1-3,7,9-10", 12),
             Ok(vec![1, 2, 3, 7, 9, 10])
         );
+    }
+
+    #[test]
+    fn demand_targets_falls_back_to_all_aired() {
+        let aired = vec![1, 2, 3];
+        assert_eq!(demand_targets(&BTreeSet::new(), &aired), aired);
+
+        let selection: BTreeSet<u32> = [3, 7].into_iter().collect();
+        assert_eq!(demand_targets(&selection, &aired), vec![3, 7]);
+
+        assert!(demand_targets(&BTreeSet::new(), &[]).is_empty());
+    }
+
+    #[test]
+    fn split_batches_respects_the_host_limit() {
+        let episodes: Vec<u32> = (1..=202).collect();
+        let batches = split_batches(&episodes, DEMAND_BATCH);
+
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 100);
+        assert_eq!(batches[2], vec![201, 202]);
+        // 零批次按 1 处理，不会 panic。
+        assert_eq!(split_batches(&[1, 2], 0).len(), 2);
     }
 
     #[test]

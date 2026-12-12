@@ -248,8 +248,8 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Small)
                             .label(format!("重试失败集（{failed}）"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.retry_run(&run_id, window, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.retry_run(&run_id, cx);
                             })),
                     )
                 })
@@ -287,15 +287,17 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
                                                     )),
                                             ),
                                     )
-                                    .child(
-                                        Button::new("candidate-pick")
+                                    .child({
+                                        let run_id = run.id.clone();
+                                        let candidate_id = candidate.id.clone();
+                                        Button::new(format!("candidate-pick-{candidate_id}"))
                                             .variant(ButtonVariant::Outline)
                                             .size(ButtonSize::XSmall)
                                             .label("选用")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.confirm_candidate(window, cx);
-                                            })),
-                                    )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_candidate(&run_id, &candidate_id, cx);
+                                            }))
+                                    })
                             }),
                         ))
                 }),

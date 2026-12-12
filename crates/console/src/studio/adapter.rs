@@ -178,6 +178,7 @@ fn run_from_task(task: &TaskRow) -> Run {
         .candidates
         .iter()
         .map(|candidate| super::model::Candidate {
+            id: candidate.id.clone(),
             name: candidate.title.clone(),
             source: "宿主".to_owned(),
             size: candidate

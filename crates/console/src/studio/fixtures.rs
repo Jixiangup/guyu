@@ -331,18 +331,21 @@ pub fn runs() -> Vec<Run> {
             items: Vec::new(),
             candidates: vec![
                 Candidate {
+                    id: "c-机械花园 1".to_owned(),
                     name: "机械花园 1080P 全 8 集".to_owned(),
                     source: "夸克".to_owned(),
                     size: "8.4 GB".to_owned(),
                     episodes: episodes(1, 8),
                 },
                 Candidate {
+                    id: "c-机械花园 2".to_owned(),
                     name: "机械花园 2160P 前 4 集".to_owned(),
                     source: "夸克".to_owned(),
                     size: "11.2 GB".to_owned(),
                     episodes: episodes(1, 4),
                 },
                 Candidate {
+                    id: "c-机械花园 W".to_owned(),
                     name: "机械花园 WEB-DL 1-8".to_owned(),
                     source: "夸克".to_owned(),
                     size: "6.1 GB".to_owned(),

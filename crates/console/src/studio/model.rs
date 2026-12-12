@@ -43,6 +43,16 @@ impl MediaKind {
     pub fn is_movie(self) -> bool {
         self == Self::Movie
     }
+
+    /// 转成宿主契约里的媒体类型，用于创建任务。
+    pub fn to_api(self) -> guyu_api::MediaKind {
+        match self {
+            Self::Tv => guyu_api::MediaKind::Tv,
+            Self::Movie => guyu_api::MediaKind::Movie,
+            Self::Anime => guyu_api::MediaKind::Anime,
+            Self::Variety => guyu_api::MediaKind::Variety,
+        }
+    }
 }
 
 /// 连载状态。
@@ -342,6 +352,8 @@ impl RunItemState {
 /// 资源候选。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
+    /// 候选 ID，确认时回传给宿主。
+    pub id: String,
     /// 展示名称。
     pub name: String,
     /// 来源，例如「夸克」。

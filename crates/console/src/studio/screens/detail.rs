@@ -225,7 +225,12 @@ fn head(
                                 .child(
                                     Button::new("detail-demand")
                                         .size(ButtonSize::Large)
-                                        .label(primary_label)
+                                        .disabled(app.demanding.is_some())
+                                        .label(
+                                            app.demanding
+                                                .clone()
+                                                .unwrap_or_else(|| primary_label.clone()),
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.demand(window, cx);
                                         })),
