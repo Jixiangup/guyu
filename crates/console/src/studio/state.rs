@@ -1,0 +1,641 @@
+//! 控制台界面状态：路由、登录流程、选集、追更与运行。
+//!
+//! 所有可变状态集中在这里，渲染函数只读；动作由方法驱动并通过 `cx.notify()`
+//! 触发重绘。这样页面代码保持无状态，便于用单元测试覆盖选择与提交逻辑。
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use gpui_kit::{AppContext as _, Context, Entity, Window, base::input::InputState};
+use guyu_ui::{Appearance, GuyuTheme};
+
+use super::{
+    fixtures,
+    model::{Media, MediaKind, Run, RunStatus},
+};
+
+/// 一次点播单次提交给宿主的集号上限。
+pub const DEMAND_BATCH: usize = 100;
+
+/// 集网格每页展示的集数。
+pub const EPISODE_PAGE_SIZE: usize = 100;
+
+/// 当前页面。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// 剧场首页。
+    Theater,
+    /// 片库。
+    Library,
+    /// 媒体详情，带当前季。
+    Detail {
+        /// 媒体 ID。
+        media_id: String,
+        /// 季号。
+        season: u32,
+    },
+    /// 运行页。
+    Runs,
+}
+
+/// 当前浮层。同一时间最多一个。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    /// 没有浮层。
+    None,
+    /// 搜索台。
+    Search,
+    /// 运行抽屉。
+    RunDrawer(String),
+    /// 演职员弹层。
+    Cast(String),
+    /// 简介弹层。
+    Overview(String),
+    /// 追更设置弹层。
+    Follow(String),
+}
+
+/// 登录表单状态。
+pub struct ConnectForm {
+    /// 服务器地址。
+    pub server: Entity<InputState>,
+    /// API Key。
+    pub key: Entity<InputState>,
+    /// 连接名称。
+    pub name: Entity<InputState>,
+    /// 是否记住连接。
+    pub remember: bool,
+    /// 是否明文显示 Key。
+    pub show_key: bool,
+    /// 是否正在连接。
+    pub busy: bool,
+    /// 校验或连接结果。
+    pub status: Option<ConnectStatus>,
+}
+
+/// 连接结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectStatus {
+    /// 是否成功。
+    pub ok: bool,
+    /// 说明文字。
+    pub message: String,
+}
+
+/// 追更排期。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowSchedule {
+    /// 每周几：`一`…`日`，空表示不指定。
+    pub weekday: Option<String>,
+    /// 播出时刻，形如 `10:00`。
+    pub time: Option<String>,
+}
+
+/// 控制台界面状态。
+pub struct StudioApp {
+    /// 当前主题。
+    pub theme: GuyuTheme,
+    /// 是否已连接宿主。
+    pub connected: bool,
+    /// 登录表单。
+    pub connect: ConnectForm,
+    /// 全部媒体。
+    pub media: Vec<Media>,
+    /// 全部运行。
+    pub runs: Vec<Run>,
+    /// 追更中的媒体 ID。
+    pub following: HashSet<String>,
+    /// 追更排期覆盖。
+    pub schedules: HashMap<String, FollowSchedule>,
+    /// 当前页面。
+    pub route: Route,
+    /// 当前浮层。
+    pub overlay: Overlay,
+    /// 当前选中的集号。
+    pub selection: BTreeSet<u32>,
+    /// 上次点击的集号，用于 Shift 区间选择。
+    pub last_episode: Option<u32>,
+    /// 集网格当前页。
+    pub episode_page: usize,
+    /// 片库类型过滤。
+    pub kind_filter: Option<MediaKind>,
+    /// 搜索台输入状态。
+    pub search_input: Entity<InputState>,
+    /// 搜索台结果下标。
+    pub search_index: usize,
+    /// 搜索关键字。
+    pub query: String,
+    /// 最近一条提示文案。
+    pub notice: Option<String>,
+}
+
+impl StudioApp {
+    /// 创建控制台状态。输入状态需要窗口，因此只能在窗口创建回调里构造。
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let server = cx.new(|cx| {
+            let mut state = InputState::new(window, cx);
+            state.set_value("http://127.0.0.1:5266", window, cx);
+            state
+        });
+        let key = cx.new(|cx| {
+            let mut state = InputState::new(window, cx);
+            state.set_value("local-demo-key", window, cx);
+            state
+        });
+        let name = cx.new(|cx| {
+            let mut state = InputState::new(window, cx);
+            state.set_value("本机", window, cx);
+            state
+        });
+        let search_input = cx.new(|cx| InputState::new(window, cx));
+
+        let mut following = HashSet::new();
+        following.insert("m6".to_owned());
+        following.insert("m1".to_owned());
+
+        let mut schedules = HashMap::new();
+        schedules.insert(
+            "m1".to_owned(),
+            FollowSchedule {
+                weekday: Some("三".to_owned()),
+                time: Some("18:00".to_owned()),
+            },
+        );
+
+        Self {
+            theme: GuyuTheme::dark(),
+            connected: false,
+            connect: ConnectForm {
+                server,
+                key,
+                name,
+                remember: true,
+                show_key: false,
+                busy: false,
+                status: None,
+            },
+            media: fixtures::media(),
+            runs: fixtures::runs(),
+            following,
+            schedules,
+            route: Route::Theater,
+            overlay: Overlay::None,
+            selection: BTreeSet::new(),
+            last_episode: None,
+            episode_page: 0,
+            kind_filter: None,
+            search_input,
+            search_index: 0,
+            query: String::new(),
+            notice: None,
+        }
+    }
+
+    /// 切换深浅主题。
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = match self.theme.appearance {
+            Appearance::Dark => GuyuTheme::paper(),
+            Appearance::Paper => GuyuTheme::dark(),
+        };
+        self.theme.clone().install(cx);
+        cx.notify();
+    }
+
+    /// 按 ID 取媒体。
+    pub fn media(&self, id: &str) -> Option<&Media> {
+        self.media.iter().find(|media| media.id == id)
+    }
+
+    /// 按 ID 取运行。
+    pub fn run(&self, id: &str) -> Option<&Run> {
+        self.runs.iter().find(|run| run.id == id)
+    }
+
+    /// 当前详情页的媒体。
+    pub fn current_media(&self) -> Option<&Media> {
+        match &self.route {
+            Route::Detail { media_id, .. } => self.media(media_id),
+            _ => None,
+        }
+    }
+
+    /// 当前详情页的季号。
+    pub fn current_season(&self) -> u32 {
+        match &self.route {
+            Route::Detail { season, .. } => *season,
+            _ => 1,
+        }
+    }
+
+    /// 某部媒体的运行，按更新时间倒序。
+    pub fn runs_of(&self, media_id: &str) -> Vec<&Run> {
+        self.runs
+            .iter()
+            .filter(|run| run.media_id == media_id)
+            .collect()
+    }
+
+    /// 需要处理的运行：待选源与失败。
+    pub fn attention_runs(&self) -> Vec<&Run> {
+        self.runs
+            .iter()
+            .filter(|run| matches!(run.status, RunStatus::Parked | RunStatus::Failed))
+            .collect()
+    }
+
+    /// 活动运行。
+    pub fn active_runs(&self) -> Vec<&Run> {
+        self.runs
+            .iter()
+            .filter(|run| run.status.is_active())
+            .collect()
+    }
+
+    /// 是否追更某部媒体。
+    pub fn is_following(&self, media_id: &str) -> bool {
+        self.following.contains(media_id)
+    }
+
+    /// 打开媒体详情，并重置选集与分页。
+    pub fn open_media(&mut self, media_id: &str, cx: &mut Context<Self>) {
+        let season = self
+            .media(media_id)
+            .and_then(|media| media.seasons.first().map(|season| season.number))
+            .unwrap_or(1);
+        self.route = Route::Detail {
+            media_id: media_id.to_owned(),
+            season,
+        };
+        self.overlay = Overlay::None;
+        self.episode_page = 0;
+        self.last_episode = None;
+        self.reset_selection();
+        cx.notify();
+    }
+
+    /// 切换详情页的季。
+    pub fn select_season(&mut self, season: u32, cx: &mut Context<Self>) {
+        if let Route::Detail {
+            media_id,
+            season: current,
+        } = &mut self.route
+        {
+            *current = season;
+            let media_id = media_id.clone();
+            self.episode_page = 0;
+            self.last_episode = None;
+            self.reset_selection_for(&media_id, season);
+        }
+        cx.notify();
+    }
+
+    /// 按当前路由重置默认选中：已播未入库的集；超过单次上限时留空。
+    fn reset_selection(&mut self) {
+        let (media_id, season) = match &self.route {
+            Route::Detail { media_id, season } => (media_id.clone(), *season),
+            _ => return,
+        };
+        self.reset_selection_for(&media_id, season);
+    }
+
+    fn reset_selection_for(&mut self, media_id: &str, season_number: u32) {
+        self.selection.clear();
+        let Some(media) = self.media(media_id) else {
+            return;
+        };
+        let Some(season) = media.season(season_number) else {
+            return;
+        };
+        let missing = season.missing();
+        if missing.len() <= DEMAND_BATCH {
+            self.selection.extend(missing);
+        }
+    }
+
+    /// 切换某一集。`extend` 为真时按上次点击位置做区间选择。
+    pub fn toggle_episode(&mut self, episode: u32, extend: bool, cx: &mut Context<Self>) {
+        let Some(media) = self.current_media() else {
+            return;
+        };
+        let season_number = self.current_season();
+        let Some(season) = media.season(season_number) else {
+            return;
+        };
+        let aired = season.aired.clone();
+        if !aired.contains(&episode) {
+            return;
+        }
+
+        if extend {
+            if let Some(anchor) = self.last_episode {
+                let (from, to) = if anchor <= episode {
+                    (anchor, episode)
+                } else {
+                    (episode, anchor)
+                };
+                let select = !self.selection.contains(&episode);
+                for candidate in from..=to {
+                    if !aired.contains(&candidate) {
+                        continue;
+                    }
+                    if select {
+                        self.selection.insert(candidate);
+                    } else {
+                        self.selection.remove(&candidate);
+                    }
+                }
+            } else {
+                self.selection.insert(episode);
+            }
+        } else if !self.selection.remove(&episode) {
+            self.selection.insert(episode);
+        }
+
+        self.last_episode = Some(episode);
+        cx.notify();
+    }
+
+    /// 快捷选择：未入库 / 全部已播 / 最近 20 集 / 清空。
+    pub fn apply_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        let Some(media) = self.current_media() else {
+            return;
+        };
+        let season_number = self.current_season();
+        let Some(season) = media.season(season_number) else {
+            return;
+        };
+        let aired = season.aired.clone();
+
+        self.selection = match preset {
+            Preset::Missing => season.missing().into_iter().collect(),
+            Preset::All => aired.iter().copied().collect(),
+            Preset::Recent => aired.iter().rev().take(20).copied().collect(),
+            Preset::Clear => BTreeSet::new(),
+        };
+        self.last_episode = None;
+        cx.notify();
+    }
+
+    /// 用集号区间文本替换当前选择。
+    ///
+    /// # Errors
+    ///
+    /// 语法错误、越界或区间反序时返回中文错误文案，界面就地展示。
+    pub fn set_selection_from_text(&mut self, text: &str) -> Result<(), String> {
+        let Some(media) = self.current_media() else {
+            return Err("当前页面没有媒体".to_owned());
+        };
+        let season_number = self.current_season();
+        let Some(season) = media.season(season_number) else {
+            return Err("当前媒体没有这一季".to_owned());
+        };
+        let episodes = parse_episode_range(text, season.count)?;
+        self.selection = episodes.into_iter().collect();
+        Ok(())
+    }
+
+    /// 开始点播。
+    ///
+    /// 没选具体集时等价于「全部已播」。超过单次上限时按 [`DEMAND_BATCH`] 拆成
+    /// 多个运行，每个运行独立推进、独立重试。
+    pub fn demand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(media) = self.current_media().cloned() else {
+            return;
+        };
+        let season_number = self.current_season();
+        let Some(season) = media.season(season_number) else {
+            return;
+        };
+
+        let targets: Vec<u32> = if self.selection.is_empty() {
+            season.aired.clone()
+        } else {
+            self.selection.iter().copied().collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+
+        let stamp = self.runs.len();
+        let chunks: Vec<Vec<u32>> = targets.chunks(DEMAND_BATCH).map(<[u32]>::to_vec).collect();
+        let total = chunks.len();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            self.runs.insert(
+                0,
+                Run {
+                    id: format!("run-{stamp}-{index}"),
+                    media_id: media.id.clone(),
+                    season: season_number,
+                    episodes: chunk,
+                    status: RunStatus::Queued,
+                    progress: 0,
+                    step_index: 0,
+                    step_label: "排队中".to_owned(),
+                    message: if total > 1 {
+                        format!("第 {} / {total} 批 · 等待宿主调度", index + 1)
+                    } else {
+                        "等待宿主调度".to_owned()
+                    },
+                    updated_at: "刚刚".to_owned(),
+                    items: Vec::new(),
+                    candidates: Vec::new(),
+                    auto: self.selection.is_empty(),
+                },
+            );
+        }
+
+        self.selection.clear();
+        self.route = Route::Runs;
+        self.overlay = Overlay::None;
+        self.toast(
+            &if total > 1 {
+                format!("已提交 {total} 个任务连续点播")
+            } else {
+                "已开始点播".to_owned()
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 切换追更。
+    pub fn set_following(
+        &mut self,
+        media_id: &str,
+        following: bool,
+        schedule: Option<FollowSchedule>,
+        cx: &mut Context<Self>,
+    ) {
+        if following {
+            self.following.insert(media_id.to_owned());
+            if let Some(schedule) = schedule {
+                self.schedules.insert(media_id.to_owned(), schedule);
+            }
+        } else {
+            self.following.remove(media_id);
+            self.schedules.remove(media_id);
+        }
+        cx.notify();
+    }
+
+    /// 重试一条运行的失败分集。
+    pub fn retry_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) {
+            run.status = RunStatus::Queued;
+            run.progress = 0;
+            run.step_label = "排队中".to_owned();
+            run.message = "已重新排队失败分集".to_owned();
+        }
+        self.toast("已重新排队失败分集", window, cx);
+    }
+
+    /// 确认候选并继续。
+    pub fn confirm_candidate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast("已选用候选，继续执行", window, cx);
+    }
+
+    /// 打开搜索台。
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Overlay::Search;
+        self.query.clear();
+        self.search_index = 0;
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 搜索框内容变化后的结果过滤。
+    pub fn search_results(&self) -> Vec<&Media> {
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            return self.media.iter().take(5).collect();
+        }
+        self.media
+            .iter()
+            .filter(|media| {
+                media.title.to_lowercase().contains(&query)
+                    || media
+                        .original_title
+                        .as_deref()
+                        .map(|title| title.to_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// 登录：校验表单并切到主界面。
+    pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server = self.connect.server.read(cx).value().to_string();
+        let key = self.connect.key.read(cx).value().to_string();
+        let server = server.trim().to_owned();
+        let key = key.trim().to_owned();
+
+        let message = if server.is_empty() {
+            Some("请输入服务器地址".to_owned())
+        } else if !(server.starts_with("http://") || server.starts_with("https://")) {
+            Some("服务器地址需要以 http:// 或 https:// 开头".to_owned())
+        } else if key.is_empty() {
+            Some("请输入 API Key".to_owned())
+        } else {
+            None
+        };
+
+        if let Some(message) = message {
+            self.connect.status = Some(ConnectStatus { ok: false, message });
+            self.connect.busy = false;
+            cx.notify();
+            return;
+        }
+
+        self.connect.busy = true;
+        self.connect.status = None;
+        cx.notify();
+
+        // 首版直接进入主界面：真实实现里这里换成 guyu-client 的握手请求。
+        self.connect.busy = false;
+        self.connect.status = None;
+        self.connected = true;
+        self.route = Route::Theater;
+        self.toast("已连接宿主", window, cx);
+    }
+
+    /// 显示一条短提示。首版只记录到状态，界面在底部状态栏展示。
+    pub fn toast(&mut self, message: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = Some(message.to_owned());
+        cx.notify();
+    }
+}
+
+/// 快捷选择预设。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    /// 已播但未入库。
+    Missing,
+    /// 全部已播。
+    All,
+    /// 最近 20 集。
+    Recent,
+    /// 清空。
+    Clear,
+}
+
+/// 解析 `1-5,9` 形式的集号区间。
+///
+/// # Errors
+///
+/// 片段不是 `N` 或 `N-M`、集号为 0、超过本季集数、区间反序时返回中文文案。
+pub fn parse_episode_range(text: &str, max_episode: u32) -> Result<Vec<u32>, String> {
+    let mut episodes = BTreeSet::new();
+    for fragment in text.split([',', '，']) {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            return Err("集号不能为空，用逗号分隔".to_owned());
+        }
+
+        if let Some((start, end)) = fragment.split_once('-') {
+            let start = parse_episode(start.trim(), max_episode)?;
+            let end = parse_episode(end.trim(), max_episode)?;
+            if start > end {
+                return Err(format!("区间 {start}-{end} 起点大于终点"));
+            }
+            episodes.extend(start..=end);
+        } else {
+            episodes.insert(parse_episode(fragment, max_episode)?);
+        }
+    }
+    Ok(episodes.into_iter().collect())
+}
+
+fn parse_episode(text: &str, max_episode: u32) -> Result<u32, String> {
+    let episode: u32 = text
+        .parse()
+        .map_err(|_| format!("无法识别「{text}」，用 1-5,9 这样的写法"))?;
+    if episode == 0 {
+        return Err("集号需从 1 开始".to_owned());
+    }
+    if episode > max_episode {
+        return Err(format!("集号不能超过本季的 {max_episode} 集"));
+    }
+    Ok(episode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_parsing_expands_and_sorts() {
+        assert_eq!(parse_episode_range("3,1-2", 12), Ok(vec![1, 2, 3]));
+        assert_eq!(
+            parse_episode_range("1-3,7,9-10", 12),
+            Ok(vec![1, 2, 3, 7, 9, 10])
+        );
+    }
+
+    #[test]
+    fn range_parsing_rejects_reversed_and_out_of_bounds() {
+        assert!(parse_episode_range("5-1", 12).is_err());
+        assert!(parse_episode_range("0", 12).is_err());
+        assert!(parse_episode_range("13", 12).is_err());
+        assert!(parse_episode_range("abc", 12).is_err());
+    }
+}
