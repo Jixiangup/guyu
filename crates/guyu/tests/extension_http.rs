@@ -213,9 +213,10 @@ async fn extension_config_patch_preserves_omitted_values_and_redacts_secrets() -
     }
     let list = get(app, "/api/v1/extensions").await;
     assert_redacted(&list);
+    // 列表与单条详情必须给同一份批准范围，否则客户端从列表拿不到地址配置带来的主机。
     assert_eq!(
         list.json()["items"][1]["capabilities"][0]["hosts"],
-        json!(["catalog.example.test"])
+        json!(["catalog.example.test", "service.example.test"])
     );
     let detail = get(app, "/api/v1/extensions/search-pansou").await;
     assert_eq!(
@@ -383,6 +384,66 @@ async fn concurrent_extension_patches_preserve_disjoint_fields() -> Result<()> {
             "values": {"LIMIT": 7, "ENABLED": true},
             "configured_secrets": {"EXTRA_TOKEN": true, "PANSOU_PASSWORD": true}
         })
+    );
+    Ok(())
+}
+
+/// 列表要回显按当前配置计算出的 `http.fetch` 范围。
+///
+/// 客户端按列表里的范围显示并提交批准；只回显清单原文的话，`url` 配置带来的主机
+/// 在界面上永远显示不出来，用户批不了，任何批准都会撞上「批准范围为空」。
+#[tokio::test]
+async fn extension_list_reports_hosts_from_url_config() -> Result<()> {
+    let fixture = loaded_fixture().await?;
+    let app = &fixture.app;
+
+    let patched = update(
+        app,
+        Method::PATCH,
+        json!({"ADDRESS": "https://pansou.example.test"}),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK);
+
+    let listing = get(app, "/api/v1/extensions?limit=100").await.json();
+    let item = listing["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["name"] == "search-pansou")
+        .ok_or_else(|| anyhow::anyhow!("列表应包含 search-pansou"))?;
+    let hosts: Vec<&str> = item["capabilities"][0]["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        hosts.contains(&"catalog.example.test"),
+        "清单里声明的域名要保留：{hosts:?}"
+    );
+    assert!(
+        hosts.contains(&"pansou.example.test"),
+        "地址配置带来的域名要出现在批准范围：{hosts:?}"
+    );
+
+    let saved = send(
+        app,
+        request(
+            Method::PUT,
+            "/api/v1/extensions/search-pansou/grants",
+            Some(TOKEN),
+            Some(&json!({
+                "http.fetch": {"granted": true, "hosts": ["pansou.example.test"]}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        saved.status,
+        StatusCode::OK,
+        "列表给出的范围必须可以直接批准：{}",
+        saved.json()
     );
     Ok(())
 }

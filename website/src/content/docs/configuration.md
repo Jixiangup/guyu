@@ -87,7 +87,7 @@ updated: 2026.12.09
 
 1. 通过 `GET /api/v1/extensions` 分页查找已加载的扩展。读取 `GET /api/v1/extensions/{extension_id}` 查看声明，再用 `GET /api/v1/extensions/{extension_id}/config-status` 读取非秘密生效值和秘密字段是否已设置。
 2. 用 `PATCH /api/v1/extensions/{extension_id}/config` 提交字段名到值的 JSON 对象。省略字段保留保存值，填入新值替换保存值，填 `null` 清除保存值并恢复默认或兼容来源。响应只报告秘密字段的设置状态。`PUT` 则整体替换保存值，省略的秘密字段也会从保存值移除。
-3. 重新读取扩展声明，确认当前可批准的能力及主机。`type: url` 的配置可为 `http.fetch` 提供主机，`hosts` 可声明固定主机。
+3. 重新读取扩展声明，确认当前可批准的能力及主机。`type: url` 的配置可为 `http.fetch` 提供主机，`hosts` 可声明固定主机。`GET /api/v1/extensions` 与单条详情给出的都是按当前配置计算后的范围；地址还没填时 `http.fetch` 没有可批准的主机。
 4. 用 `GET /api/v1/extensions/{extension_id}/grants` 读取批准。用 `PUT` 整体替换该扩展的批准，提交要保留的全部条目。省略的条目会撤销。`http.fetch` 的批准主机必须在当前声明范围内。暂存操作和 `kv.self` 各自声明和批准。
 
 以下用一台无需认证的示例 PanSou 实例演示。先确保 `GUYU_API_KEY` 是当前启动的宿主使用的 Key，再在另一个终端执行。
@@ -114,6 +114,8 @@ curl --fail-with-body -sS -X PUT "$EXTENSION_URL/grants" \
 ```
 
 新安装的扩展初始没有批准。保存 URL 或更改其主机后，使用前须显式批准对应主机。对 `validator-pansou` 等其他扩展重复配置和批准时，按各自的声明检查并保留仍需使用的主机。
+
+控制台会先要求填地址：没有可批准主机的 `http.fetch`，授权弹层只提示先配置并禁用提交，不会发出一个必然被 `422 invalid_grant` 拒绝的空范围。
 `transfer-quark` 需要批准 `kv.self`，以及 `http.fetch` 的 `open-api-drive.quark.cn` 和 `drive-pc.quark.cn`；`validator-pansou` 查看分享内容改用 `drive-pc.quark.cn` 后也要重新批准这个主机。旧版本只批准过 `drive-h.quark.cn` 的安装，升级后要按新声明重新批准这两个主机。新版不再声明 `QUARK_COOKIE`；如果扩展目录更新时宿主以「配置项已不存在」拒绝，先清掉旧版保存的 `QUARK_COOKIE`（或重装该扩展），再重新授权。
 
 ## 凭据从哪来

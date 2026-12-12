@@ -7,7 +7,7 @@
 
 use console::studio::{
     platform::{Platform, WindowControls},
-    state::{Overlay, Preset, Route, StudioApp},
+    state::{Overlay, Preset, Route, SessionPayload, StudioApp},
 };
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
@@ -452,6 +452,43 @@ async fn successful_connect_persists_the_connection(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&home).ok();
 }
 
+/// 换窗口的顺序：登录窗口必须等主窗口真正打开之后再关。
+///
+/// GPUI 在 Windows 与 Linux 上默认「最后一个窗口关闭就退出进程」。之前是先关登录窗口
+/// 再等新窗口打开，新窗口还没落进窗口表进程就退了，用户看到的是点「连接」后闪退。
+#[gpui_kit::test]
+async fn login_window_stays_open_until_the_main_window_is_ready(cx: &mut TestAppContext) {
+    let (login, app) = open_studio_without_demo(cx).await;
+    let session = SessionPayload {
+        client: guyu_client::Client::new("http://127.0.0.1:1", "test-key")
+            .expect("测试客户端应能构造"),
+        connection: ("测试宿主".to_owned(), "http://127.0.0.1:1".to_owned()),
+        tasks: Vec::new(),
+        media: Vec::new(),
+    };
+
+    cx.update_window(login, |_, window, cx| {
+        app.update(cx, |_, cx| {
+            console::studio::state::switch_to_main_window(cx, window, session);
+        });
+    })
+    .unwrap();
+
+    // 新窗口还是异步打开的：这一步只发请求，登录窗口不能先关掉。
+    let windows = cx.windows();
+    assert_eq!(windows.len(), 1, "主窗口还没打开，登录窗口不能先关");
+
+    cx.run_until_parked();
+
+    let windows = cx.windows();
+    assert_eq!(windows.len(), 1, "换窗口完成后应只剩主窗口");
+    assert_ne!(
+        windows[0].window_id(),
+        login.window_id(),
+        "留下的是新开的主窗口"
+    );
+}
+
 /// 提示条必须可见且能关闭：之前 `notice` 根本没有渲染，用户看到的全是「没反应」。
 #[gpui_kit::test]
 async fn notice_bar_shows_and_dismisses(cx: &mut TestAppContext) {
@@ -825,6 +862,135 @@ async fn declining_grants_drops_the_pending_action(cx: &mut TestAppContext) {
     });
 }
 
+/// 预查只调用元数据扩展，不能因为搜索扩展没授权就把用户拦下来。
+#[gpui_kit::test]
+async fn preview_does_not_require_search_extension_grants(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.extensions.installed = vec![search_extension()];
+            app.extensions.grants.clear();
+            app.query = "世界你好".to_owned();
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.schedule_preview(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(
+            app.pending_action.is_none(),
+            "搜索扩展不参与预查，不应被挂起等授权"
+        );
+        assert!(
+            !matches!(app.overlay, Overlay::ExtensionGrants(_)),
+            "预查不应为搜索扩展弹授权层"
+        );
+    });
+}
+
+/// `http.fetch` 没有可批准域名时不能提交批准：宿主会以 422「批准范围为空」拒绝，
+/// 用户只会看到看不懂的错误还推进不了。
+#[gpui_kit::test]
+async fn grant_dialog_blocks_http_fetch_without_configured_hosts(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.extensions.installed = vec![search_extension()];
+            app.extensions.grants.clear();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_grants_dialog("search-pansou", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let editor = app.read(cx).grant_editor.as_ref().expect("应打开授权弹层");
+        assert!(editor.blocked, "没有可批准域名时应标记为待配置");
+        assert!(
+            !editor.is_grantable("http.fetch"),
+            "没有域名的 http.fetch 不能勾成允许"
+        );
+        assert!(
+            !editor.is_selected("http.fetch"),
+            "默认不应把空范围存成允许"
+        );
+        assert!(
+            editor
+                .blocked_hint()
+                .is_some_and(|hint| hint.contains("PanSou 地址")),
+            "提示应指出先填哪个地址配置"
+        );
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.toggle_grant("http.fetch", cx);
+            assert!(!app.grant_editor.as_ref().unwrap().is_selected("http.fetch"));
+
+            app.save_grants(cx);
+        });
+    });
+
+    cx.update(|cx| {
+        let editor = app.read(cx).grant_editor.as_ref().expect("弹层应留在原地");
+        assert!(!editor.saving, "不应发出保存请求");
+        assert!(
+            editor
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("先")),
+            "应提示先配置地址：{:?}",
+            editor.error
+        );
+    });
+}
+
+/// 一个需要 `url` 配置提供域名的搜索扩展：`http.fetch` 自身没有声明固定主机。
+fn search_extension() -> guyu_client::ExtensionDeclaration {
+    use guyu_client::{ArtifactKind, CapabilityRequest, ConfigField, ConfigValueType};
+    guyu_client::ExtensionDeclaration {
+        name: "search-pansou".to_owned(),
+        label: "PanSou 搜索".to_owned(),
+        abi: "guyu:abi@0.1.0".to_owned(),
+        input: ArtifactKind::Query,
+        output: ArtifactKind::Candidates,
+        produces: None,
+        accepts: Vec::new(),
+        needs: Vec::new(),
+        capabilities: vec![CapabilityRequest {
+            id: "http.fetch".to_owned(),
+            hosts: Vec::new(),
+        }],
+        config: vec![ConfigField {
+            key: "PANSOU_BASE_URL".to_owned(),
+            label: "PanSou 地址".to_owned(),
+            description: None,
+            placeholder: None,
+            value_type: ConfigValueType::Url,
+            required: false,
+            default: None,
+            options: Vec::new(),
+            multiline: false,
+            group: None,
+            min: None,
+            max: None,
+            pattern: None,
+        }],
+        actions: Vec::new(),
+        console: Default::default(),
+    }
+}
+
 /// 一个带 `http.fetch` 声明的元数据扩展，供授权相关测试复用。
 fn metadata_extension() -> guyu_client::ExtensionDeclaration {
     use guyu_client::{ArtifactKind, CapabilityRequest, ConfigField, ConfigValueType};
@@ -904,6 +1070,32 @@ async fn extension_without_capabilities_needs_no_approval(cx: &mut TestAppContex
             extension.capabilities.clear();
             app.extensions.installed = vec![extension];
             assert!(app.is_extension_authorized("metadata-tmdb"));
+        });
+    });
+}
+
+/// 扩展地址改过之后，旧批准不覆盖新主机：预检要重新拦一次，而不是等宿主拒绝。
+#[gpui_kit::test]
+async fn changed_extension_host_requires_a_new_grant(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.extensions.installed = vec![metadata_extension()];
+            let mut grants = guyu_client::ExtensionGrants::new();
+            grants.insert(
+                "http.fetch".to_owned(),
+                guyu_client::Grant {
+                    granted: true,
+                    hosts: vec!["old.example.test".to_owned()],
+                },
+            );
+            app.extensions
+                .grants
+                .insert("metadata-tmdb".to_owned(), grants);
+            assert!(
+                !app.is_extension_authorized("metadata-tmdb"),
+                "旧主机的批准不能覆盖当前声明的域名"
+            );
         });
     });
 }

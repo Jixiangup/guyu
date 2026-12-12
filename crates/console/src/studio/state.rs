@@ -52,6 +52,9 @@ pub const DEMAND_BATCH: usize = 100;
 /// 集网格每页展示的集数。
 pub const EPISODE_PAGE_SIZE: usize = 100;
 
+/// `http.fetch` 的能力 ID：批准的域名范围决定它能访问哪些主机。
+const CAP_HTTP_FETCH: &str = "http.fetch";
+
 /// 当前页面。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -773,11 +776,7 @@ impl StudioApp {
     /// 没选具体集时等价于「全部已播」。超过单次上限时按 [`DEMAND_BATCH`] 拆成
     /// 多个运行，每个运行独立推进、独立重试。
     pub fn demand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ensure_authorized(
-            &PendingAction::Demand.artifact_kinds(),
-            PendingAction::Demand,
-            cx,
-        ) {
+        if !self.ensure_authorized(PendingAction::Demand.scope(), PendingAction::Demand, cx) {
             return;
         }
         self.demand_now(window, cx);
@@ -1464,11 +1463,15 @@ impl StudioApp {
                 editor.saving = false;
                 match result {
                     Ok(status) => {
+                        let label = editor.label.clone();
                         editor.configured_secrets = status.configured_secrets;
                         editor.error = None;
-                        app.notice = Some(format!("{} 的配置已保存", editor.label));
+                        app.notice = Some(format!("{label} 的配置已保存"));
                         app.overlay = Overlay::None;
                         app.extension_config = None;
+                        // 地址类配置会成为 `http.fetch` 的可批准域名：保存后重新读声明，
+                        // 授权弹层才能按新地址显示范围，否则批准永远被宿主判成空范围。
+                        app.reload_extensions(cx);
                     }
                     Err(error) => {
                         editor.error = Some(describe_client_error(&error));
@@ -1542,22 +1545,40 @@ impl StudioApp {
             return false;
         };
         declaration.capabilities.iter().all(|capability| {
-            grants
-                .get(&capability.id)
-                .is_some_and(|grant| grant.granted)
+            let Some(grant) = grants.get(&capability.id) else {
+                return false;
+            };
+            if !grant.granted {
+                return false;
+            }
+            if capability.id != CAP_HTTP_FETCH {
+                return true;
+            }
+            // 只勾了「允许」却没给出任何域名时，宿主会按空范围拒绝，等于没批准；
+            // 改了扩展地址后旧批准不覆盖新主机，也要重新确认一次。
+            !grant.hosts.is_empty()
+                && capability.hosts.iter().all(|host| {
+                    grant
+                        .hosts
+                        .iter()
+                        .any(|allowed| host_matches(host, allowed))
+                })
         })
     }
 
-    /// 找出某个产物环节里尚未授权的扩展。
+    /// 找出某个授权范围里尚未授权的扩展。
     ///
     /// 只检查声明了能力的扩展；没有能力声明的扩展不需要授权。
-    pub fn unauthorized_extensions(&self, kinds: &[guyu_client::ArtifactKind]) -> Vec<String> {
+    pub fn unauthorized_extensions(&self, scope: AuthorizeScope) -> Vec<String> {
         self.extensions
             .installed
             .iter()
             .filter(|extension| !extension.capabilities.is_empty())
-            .filter(|extension| {
-                kinds.contains(&extension.input) || kinds.contains(&extension.output)
+            .filter(|extension| match scope {
+                AuthorizeScope::ArtifactKinds(kinds) => {
+                    kinds.contains(&extension.input) || kinds.contains(&extension.output)
+                }
+                AuthorizeScope::Metadata => is_metadata_extension(extension),
             })
             .map(|extension| extension.name.clone())
             .filter(|name| !self.is_extension_authorized(name))
@@ -1569,11 +1590,11 @@ impl StudioApp {
     /// 返回 `true` 表示已授权、可以继续；`false` 表示弹层已打开，等用户处理。
     pub fn ensure_authorized(
         &mut self,
-        kinds: &[guyu_client::ArtifactKind],
+        scope: AuthorizeScope,
         action: PendingAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        let pending = self.unauthorized_extensions(kinds);
+        let pending = self.unauthorized_extensions(scope);
         let Some(extension) = pending.first().cloned() else {
             return true;
         };
@@ -1608,17 +1629,28 @@ impl StudioApp {
             .get(extension)
             .cloned()
             .unwrap_or_default();
-        // 默认勾选所有声明能力与声明范围内的域名：用户点「允许」即按声明放行。
+        // `http.fetch` 的批准范围可能来自扩展的地址配置；地址还没填时没有可批准的域名，
+        // 这时先存成「不允许」，避免提交一个宿主一定会拒绝的空范围。
         let mut draft = guyu_client::ExtensionGrants::new();
+        let mut blocked = false;
         for capability in &declaration.capabilities {
+            let grantable = capability.id != CAP_HTTP_FETCH || !capability.hosts.is_empty();
+            blocked |= !grantable;
             draft.insert(
                 capability.id.clone(),
                 guyu_client::Grant {
-                    granted: true,
+                    granted: grantable,
                     hosts: capability.hosts.clone(),
                 },
             );
         }
+
+        let url_fields: Vec<String> = declaration
+            .config
+            .iter()
+            .filter(|field| field.value_type == guyu_client::ConfigValueType::Url)
+            .map(|field| field.label.clone())
+            .collect();
 
         self.grant_editor = Some(GrantEditor {
             extension: declaration.name.clone(),
@@ -1626,6 +1658,8 @@ impl StudioApp {
             capabilities: declaration.capabilities.clone(),
             saved,
             draft,
+            url_fields,
+            blocked,
             saving: false,
             error: None,
         });
@@ -1638,6 +1672,10 @@ impl StudioApp {
         let Some(editor) = self.grant_editor.as_mut() else {
             return;
         };
+        // 没有可批准域名时不能把它勾成「允许」：宿主会按空范围拒绝。
+        if !editor.is_grantable(capability) {
+            return;
+        }
         let granted = editor.is_selected(capability);
         if let Some(grant) = editor.draft.get_mut(capability) {
             grant.granted = !granted;
@@ -1659,24 +1697,34 @@ impl StudioApp {
 
     /// 保存批准；成功后继续挂起的操作。
     pub fn save_grants(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.grant_editor.as_ref() else {
+        let Some(editor) = self.grant_editor.as_mut() else {
             return;
         };
         if editor.saving {
             return;
         }
-        let Some(client) = self.client.clone() else {
+        // 地址还没配置时不发请求：宿主会以 422「批准范围为空」拒绝，用户只会看到一串
+        // 看不懂的错误，却仍然推进不了。
+        if let Some(hint) = editor.blocked_hint() {
+            editor.error = Some(hint);
+            cx.notify();
             return;
-        };
+        }
+        editor.saving = true;
+        editor.error = None;
         let extension = editor.extension.clone();
         let label = editor.label.clone();
         let grants = editor.draft.clone();
-
-        if let Some(editor) = self.grant_editor.as_mut() {
-            editor.saving = true;
-            editor.error = None;
-        }
         cx.notify();
+
+        let Some(client) = self.client.clone() else {
+            if let Some(editor) = self.grant_editor.as_mut() {
+                editor.saving = false;
+                editor.error = Some("还没有连接宿主".to_owned());
+            }
+            cx.notify();
+            return;
+        };
 
         cx.spawn(async move |this, cx| {
             let result = client.put_extension_grants(&extension, &grants).await;
@@ -1719,7 +1767,7 @@ impl StudioApp {
         let Some(action) = self.pending_action else {
             return;
         };
-        let pending = self.unauthorized_extensions(&action.artifact_kinds());
+        let pending = self.unauthorized_extensions(action.scope());
         if let Some(extension) = pending.first().cloned() {
             self.open_grants_dialog(&extension, cx);
             return;
@@ -1776,7 +1824,7 @@ impl StudioApp {
     /// 第一次点播。集号留空表示交给宿主自动补缺。
     pub fn create_by_title(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.ensure_authorized(
-            &PendingAction::CreateTask.artifact_kinds(),
+            PendingAction::CreateTask.scope(),
             PendingAction::CreateTask,
             cx,
         ) {
@@ -2197,7 +2245,7 @@ impl StudioApp {
     pub fn schedule_preview(&mut self, cx: &mut Context<Self>) {
         // 调扩展前先确认授权：没授权就拉起授权弹层，批准后自动继续。
         if !self.ensure_authorized(
-            &PendingAction::PreviewMetadata.artifact_kinds(),
+            PendingAction::PreviewMetadata.scope(),
             PendingAction::PreviewMetadata,
             cx,
         ) {
@@ -2356,8 +2404,10 @@ impl StudioApp {
 
 /// 把登录窗口换成主界面窗口。
 ///
-/// 桌面端新开一个按主界面尺寸居中的窗口，再关掉登录窗口：GPUI 只提供 `resize`，
-/// 没有移动窗口的接口，原地放大后位置仍停在登录窗左上角，右侧会顶出屏幕。
+/// 桌面端新开一个按主界面尺寸居中的窗口，等它真正打开后再关掉登录窗口：GPUI 只提供
+/// `resize`，没有移动窗口的接口，原地放大后位置仍停在登录窗左上角，右侧会顶出屏幕。
+/// 关闭顺序也不能反：GPUI 在最后一个窗口关闭时直接退出进程，先关登录窗口会让新窗口
+/// 来不及打开，看起来就是闪退。
 /// 浏览器端只有一个画布，原地 resize 即可。
 ///
 /// 由 [`StudioApp::render`] 在下一帧调用：关闭当前窗口不能发生在正在更新的同一帧里。
@@ -2368,8 +2418,36 @@ pub fn switch_to_main_window(
 ) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        super::open_app_window(cx, session);
-        window.remove_window();
+        let login_window = window.window_handle();
+        let opening = super::open_app_window(cx, session);
+        // 新窗口异步打开：等它建好再关登录窗口，否则「最后一个窗口关闭」会让进程直接退出。
+        cx.spawn(async move |this, cx| {
+            match opening.await {
+                Ok(()) => {
+                    if let Err(error) =
+                        login_window.update(cx, |_, window, _| window.remove_window())
+                    {
+                        // 登录窗口已经被用户关掉时无法再关一次；主界面已经开着，不影响使用。
+                        tracing::warn!(%error, "关闭登录窗口失败");
+                    }
+                }
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        // 主窗口没开起来：留在登录页，把会话状态退回去，用户可以直接重试。
+                        app.connected = false;
+                        app.client = None;
+                        app.connection = None;
+                        app.connect.status = Some(ConnectStatus {
+                            ok: false,
+                            message: format!("打开主界面失败：{error}"),
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -2436,6 +2514,10 @@ pub struct GrantEditor {
     pub saved: guyu_client::ExtensionGrants,
     /// 本次勾选的批准；保存时整体替换。
     pub draft: guyu_client::ExtensionGrants,
+    /// 声明里的地址类配置名，用来提示用户先填哪一项。
+    pub url_fields: Vec<String>,
+    /// 是否有 `http.fetch` 还没有可批准的域名（扩展地址没配置）。
+    pub blocked: bool,
     /// 是否正在保存。
     pub saving: bool,
     /// 保存失败的原因。
@@ -2456,6 +2538,46 @@ impl GrantEditor {
             .get(capability)
             .is_some_and(|grant| grant.granted)
     }
+
+    /// 某个能力当前能不能勾成「允许」：`http.fetch` 必须有可访问域名。
+    pub fn is_grantable(&self, capability: &str) -> bool {
+        if capability != CAP_HTTP_FETCH {
+            return true;
+        }
+        self.capabilities
+            .iter()
+            .find(|request| request.id == capability)
+            .is_some_and(|request| !request.hosts.is_empty())
+    }
+
+    /// 需要先配置地址的提示；没有这种情况时返回 `None`。
+    pub fn blocked_hint(&self) -> Option<String> {
+        if !self.blocked {
+            return None;
+        }
+        let field = if self.url_fields.is_empty() {
+            "扩展地址".to_owned()
+        } else {
+            self.url_fields
+                .iter()
+                .map(|label| format!("「{label}」"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        Some(format!(
+            "{} 的访问范围来自{field}：先在扩展页填写并保存，再回来授权。",
+            self.label
+        ))
+    }
+}
+
+/// 授权预检要覆盖的扩展范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorizeScope {
+    /// 按扩展的输入/输出产物筛选，点播这类串起整条流水线的操作要把相关扩展都批一遍。
+    ArtifactKinds(&'static [guyu_client::ArtifactKind]),
+    /// 只覆盖元数据扩展：宿主预查也只调用这类扩展。
+    Metadata,
 }
 
 /// 等用户授权之后要继续执行的操作。
@@ -2470,23 +2592,26 @@ pub enum PendingAction {
 }
 
 impl PendingAction {
-    /// 这个操作会用到哪些产物环节，用来判断需要哪些扩展的授权。
+    /// 这个操作在发起前要确认哪些扩展的授权。
     ///
     /// 点播要串起整条流水线（搜索→校验→决策→转存→下载→发布），所以全都要；
-    /// 预查只用元数据扩展。
-    pub fn artifact_kinds(self) -> Vec<guyu_client::ArtifactKind> {
+    /// 预查只读元数据，不能把搜索、转存这些用不到的扩展也算进来。
+    pub fn scope(self) -> AuthorizeScope {
         use guyu_client::ArtifactKind;
+
+        const PIPELINE: &[ArtifactKind] = &[
+            ArtifactKind::Query,
+            ArtifactKind::Candidates,
+            ArtifactKind::Choice,
+            ArtifactKind::RemoteFiles,
+            ArtifactKind::LocalFiles,
+            ArtifactKind::LibraryFiles,
+            ArtifactKind::Indexed,
+        ];
+
         match self {
-            Self::PreviewMetadata => vec![ArtifactKind::Query],
-            Self::CreateTask | Self::Demand => vec![
-                ArtifactKind::Query,
-                ArtifactKind::Candidates,
-                ArtifactKind::Choice,
-                ArtifactKind::RemoteFiles,
-                ArtifactKind::LocalFiles,
-                ArtifactKind::LibraryFiles,
-                ArtifactKind::Indexed,
-            ],
+            Self::PreviewMetadata => AuthorizeScope::Metadata,
+            Self::CreateTask | Self::Demand => AuthorizeScope::ArtifactKinds(PIPELINE),
         }
     }
 }
@@ -2561,6 +2686,21 @@ pub fn demand_targets(selection: &BTreeSet<u32>, aired: &[u32]) -> Vec<u32> {
     } else {
         selection.iter().copied().collect()
     }
+}
+
+/// 元数据扩展的判别：输入和输出都停留在 `query`。
+///
+/// 宿主预查只调用 `ExtensionKind::Metadata` 的扩展，它把查询细化成可匹配的元数据；
+/// 搜索扩展是 `query → candidates`，不参与预查。按这个形状区分，才不会在预查前
+/// 逼用户批准一个这次根本不会被调用的搜索扩展。
+fn is_metadata_extension(declaration: &guyu_client::ExtensionDeclaration) -> bool {
+    declaration.input == guyu_client::ArtifactKind::Query
+        && declaration.output == guyu_client::ArtifactKind::Query
+}
+
+/// 域名是否落在批准范围内；与宿主的判定规则保持一致（同域或子域）。
+fn host_matches(host: &str, allowed: &str) -> bool {
+    host == allowed || host.ends_with(&format!(".{allowed}"))
 }
 
 /// 按宿主的单次上限把集号拆成多批。

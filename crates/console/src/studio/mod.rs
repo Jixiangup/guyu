@@ -137,9 +137,20 @@ fn window_options(
 /// 1440×900 后位置仍停在登录窗的左上角，窗口右侧会顶出屏幕（顶栏操作与窗口按钮全看不见）。
 /// 因此连接成功后新开一个按主界面尺寸居中的窗口，再关掉登录窗口。
 ///
+/// # 返回任务而不是直接 detach
+///
+/// 新窗口是异步打开的：调用方必须等这个任务成功之后才能关登录窗口。GPUI 在 Windows
+/// 和 Linux 上以 `QuitMode::LastWindowClosed` 运行，最后一个窗口一关就退出进程；先关
+/// 登录窗口会让新窗口还没落进窗口表应用就退了，表现成点「连接」后闪退。
+///
+/// 任务失败时登录窗口保持打开，错误由调用方显示在登录页上。
+///
 /// 浏览器端只有一个画布，仍走原地 resize。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_app_window(cx: &mut App, session: state::SessionPayload) {
+pub fn open_app_window(
+    cx: &mut App,
+    session: state::SessionPayload,
+) -> gpui_kit::Task<anyhow::Result<()>> {
     let platform = Platform::current();
     let (width, height) = login::app_window_size(platform);
     let (width, height) = clamp_to_display(cx, width, height);
@@ -149,8 +160,9 @@ pub fn open_app_window(cx: &mut App, session: state::SessionPayload) {
     let opening = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| StudioApp::new_connected(window, cx, session))
     });
-    opening.detach_and_log_err(cx);
     cx.activate(true);
+
+    cx.spawn(async move |_| opening.await.map(|_| ()))
 }
 
 /// 把窗口尺寸钳制到主显示器可用区内，并留出边距。
@@ -186,8 +198,8 @@ fn centered_origin(cx: &App, width: f32, height: f32) -> gpui_kit::Point<gpui_ki
 
 /// 启动新的控制台窗口。
 ///
-/// 登录窗口是固定尺寸的小窗；连接成功后由 [`StudioApp::connect`] 把窗口放大成
-/// 主界面尺寸。主题在窗口创建前写入全局，渲染时只需读。
+/// 登录窗口是固定尺寸的小窗；连接成功后由 [`state::switch_to_main_window`] 换成主界面
+/// 窗口。主题在窗口创建前写入全局，渲染时只需读。
 pub fn run(cx: &mut App) {
     GuyuTheme::dark().install(cx);
 

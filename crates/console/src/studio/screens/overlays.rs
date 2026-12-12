@@ -952,6 +952,8 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
             let id = capability.id.clone();
             let selected = editor.is_selected(&capability.id);
             let already = editor.is_saved(&capability.id);
+            // `http.fetch` 的域名来自扩展地址配置；地址没填时没有可批准的范围。
+            let grantable = editor.is_grantable(&capability.id);
             div()
                 .flex()
                 .flex_col()
@@ -1000,7 +1002,14 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                                 })
                                 .size(ButtonSize::XSmall)
                                 .selected(selected)
-                                .label(if selected { "允许" } else { "拒绝" })
+                                .disabled(!grantable)
+                                .label(if !grantable {
+                                    "待配置"
+                                } else if selected {
+                                    "允许"
+                                } else {
+                                    "拒绝"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_grant(&click_id, cx);
                                 }))
@@ -1024,6 +1033,14 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                                     .text_color(colors.foreground)
                                     .child(format!("· {host}"))
                             })),
+                    )
+                })
+                .when(!grantable, |card| {
+                    card.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.status.parked)
+                            .child("地址还没配置：批准范围来自扩展的地址，先到扩展页填写并保存"),
                     )
                 })
         }));
@@ -1071,6 +1088,14 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
             )
         })
         .child(rows)
+        .when_some(editor.blocked_hint(), |panel, hint| {
+            panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.status.parked)
+                    .child(hint),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -1095,7 +1120,7 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                 .child(
                     Button::new("grant-save")
                         .size(ButtonSize::Medium)
-                        .disabled(editor.saving)
+                        .disabled(editor.saving || editor.blocked)
                         .loading(editor.saving)
                         .label("允许并继续")
                         .on_click(cx.listener(|this, _, _, cx| {

@@ -140,12 +140,21 @@ pub async fn list_extensions(
     let version = snapshot.catalog_version();
     ensure_catalog_version(requested_version.as_ref(), &version)?;
 
-    let mut items: Vec<_> = snapshot
-        .declarations()
-        .into_values()
-        .filter(|declaration| after.as_ref().is_none_or(|name| &declaration.name > name))
-        .take(limit + 1)
-        .collect();
+    // 能力范围必须和 `PUT grants` 校验用的那份一致：`http.fetch` 允许的域名可能来自
+    // 扩展的 `url` 类型配置，只回显清单原文会让客户端拿到空范围，批准永远 422。
+    let mut items = Vec::with_capacity(limit + 1);
+    for (name, mut declaration) in snapshot.declarations() {
+        if after.as_ref().is_some_and(|after| &name <= after) {
+            continue;
+        }
+        if let Some(extension) = snapshot.get(&name) {
+            declaration.capabilities = extension.capabilities().map_err(ApiError::from)?;
+        }
+        items.push(declaration);
+        if items.len() > limit {
+            break;
+        }
+    }
     let next_cursor = if items.len() > limit {
         items.truncate(limit);
         items.last().map(|declaration| {
