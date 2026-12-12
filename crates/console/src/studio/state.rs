@@ -1224,6 +1224,28 @@ impl StudioApp {
         cx.notify();
     }
 
+    /// 在默认浏览器里打开 Jellyfin。
+    ///
+    /// 宿主目前不提供 Jellyfin 地址，这里打开当前连接地址并提示用户到设置里配置；
+    /// 拿到宿主配置后应改成读真实地址。
+    pub fn open_in_jellyfin(&mut self, cx: &mut Context<Self>) {
+        let Some((_, server)) = self.connection.clone() else {
+            self.notice = Some("还没有连接宿主".to_owned());
+            cx.notify();
+            return;
+        };
+        // Jellyfin 与宿主同机部署时通常在同主机的 8096 端口；先打开宿主地址所在的
+        // 主机名，用户可以在浏览器里改端口。真正的地址要等宿主配置接口。
+        let target = server
+            .trim_end_matches('/')
+            .rsplit_once(':')
+            .map(|(host, _)| format!("{host}:8096"))
+            .unwrap_or(server);
+        cx.open_url(&target);
+        self.notice = Some(format!("已在浏览器打开 {target}"));
+        cx.notify();
+    }
+
     /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
     pub fn dismiss_layer(&mut self) -> bool {
         if !matches!(self.overlay, Overlay::None) {

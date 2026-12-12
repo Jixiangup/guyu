@@ -46,6 +46,10 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
             .size(ButtonSize::Small)
             .selected(selected)
             .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.kind_filter = kind;
+                cx.notify();
+            }))
         }));
 
     let body = if filtered.is_empty() {

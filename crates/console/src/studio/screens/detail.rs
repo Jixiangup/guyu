@@ -240,7 +240,10 @@ fn head(
                                         .variant(ButtonVariant::Outline)
                                         .size(ButtonSize::Large)
                                         .disabled(!media.in_library)
-                                        .label("在 Jellyfin 打开"),
+                                        .label("在 Jellyfin 打开")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_in_jellyfin(cx);
+                                        })),
                                 )
                                 .when(media.airing.status == AiringStatus::Returning, |actions| {
                                     actions.child(

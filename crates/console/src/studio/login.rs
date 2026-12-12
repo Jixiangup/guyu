@@ -124,13 +124,19 @@ pub fn render(
                             this.test_connection(cx);
                         })),
                 )
-                .child(Button::new("connect-submit").size(ButtonSize::Large).label(
-                    if app.connect.busy {
-                        "正在连接…"
-                    } else {
-                        "连接"
-                    },
-                )),
+                .child(
+                    Button::new("connect-submit")
+                        .size(ButtonSize::Large)
+                        .disabled(app.connect.busy)
+                        .label(if app.connect.busy {
+                            "正在连接…"
+                        } else {
+                            "连接"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.connect(window, cx);
+                        })),
+                ),
         );
 
     let titlebar = platform.is_desktop().then(|| {

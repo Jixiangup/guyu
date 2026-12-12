@@ -354,7 +354,10 @@ fn cast_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -> 
                     Button::new("cast-close")
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::XSmall)
-                        .label("关闭"),
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss(window, cx);
+                        })),
                 ),
         )
         .child(
@@ -418,7 +421,10 @@ fn overview_dialog(
                     Button::new("overview-close")
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::XSmall)
-                        .label("关闭"),
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss(window, cx);
+                        })),
                 ),
         )
         .child(

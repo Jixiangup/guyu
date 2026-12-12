@@ -119,7 +119,10 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElem
                                             Button::new("hero-jellyfin")
                                                 .variant(ButtonVariant::Outline)
                                                 .size(ButtonSize::Large)
-                                                .label("在 Jellyfin 打开"),
+                                                .label("在 Jellyfin 打开")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_in_jellyfin(cx);
+                                                })),
                                         )
                                     }),
                             ),

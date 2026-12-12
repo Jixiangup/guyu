@@ -213,3 +213,43 @@ async fn select_all_action_covers_every_aired_episode(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// 点「连接」按钮必须真的走到校验逻辑。
+///
+/// 回归用例：曾经这个按钮漏了 `on_click`，点下去毫无反应，而自动连接路径
+/// （`GUYU_STUDIO_AUTOCONNECT`）绕过了按钮，所以没被发现。
+#[gpui_kit::test]
+async fn connect_button_runs_validation(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    // 先把服务器地址清空，点连接应给出「请输入服务器地址」。
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connect
+                .server
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            app.connect.status = None;
+            cx.notify();
+        });
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("connect-submit", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let status = app.connect.status.as_ref().expect("点击连接应触发表单校验");
+        assert!(!status.ok);
+        assert!(
+            status.message.contains("服务器地址"),
+            "应提示地址为空，实际：{}",
+            status.message
+        );
+        assert!(!app.connected, "校验失败不应进入主界面");
+    });
+}
