@@ -784,7 +784,7 @@ impl StudioApp {
     /// 没选具体集时等价于「全部已播」。超过单次上限时按 [`DEMAND_BATCH`] 拆成
     /// 多个运行，每个运行独立推进、独立重试。
     pub fn demand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ensure_authorized(PendingAction::Demand.scope(), PendingAction::Demand, cx) {
+        if !self.ensure_authorized(PendingAction::Demand, cx) {
             return;
         }
         self.demand_now(window, cx);
@@ -1083,7 +1083,7 @@ impl StudioApp {
         self.extensions.error = None;
         cx.notify();
 
-        // 两个请求彼此独立且并发：官方目录要回源、常常慢到秒级，串行会让
+        // 三个请求彼此独立且并发：官方目录要回源、常常慢到秒级，串行会让
         // 「已安装」跟着一起等；一条失败也只影响自己那一块。
         {
             let client = client.clone();
@@ -1108,20 +1108,44 @@ impl StudioApp {
             .detach();
         }
 
+        {
+            let client = client.clone();
+            cx.spawn(async move |this, cx| {
+                let result = client.list_store_extensions(100, None).await;
+                this.update(cx, |app, cx| {
+                    match result {
+                        Ok(page) => {
+                            app.extensions.store = page.items;
+                            app.extensions.store_error = None;
+                        }
+                        Err(error) => {
+                            app.extensions.store_error = Some(describe_client_error(&error));
+                        }
+                    }
+                    // 目录是最后返回的那条：它落地后整页才算加载完。
+                    app.extensions.loading = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+
+        // 建任务前的授权预检按宿主的默认方案走：方案里没有的扩展不会被调用，
+        // 不能拿它们挡用户（例如没装进方案的 decider-ai）。
         cx.spawn(async move |this, cx| {
-            let result = client.list_store_extensions(100, None).await;
+            let result = client.get_profile().await;
             this.update(cx, |app, cx| {
                 match result {
-                    Ok(page) => {
-                        app.extensions.store = page.items;
-                        app.extensions.store_error = None;
+                    Ok(profile) => {
+                        app.extensions.pipeline = profile_extension_names(&profile);
+                        app.extensions.pipeline_error = None;
                     }
                     Err(error) => {
-                        app.extensions.store_error = Some(describe_client_error(&error));
+                        app.extensions.pipeline.clear();
+                        app.extensions.pipeline_error = Some(describe_client_error(&error));
                     }
                 }
-                // 目录是最后返回的那条：它落地后整页才算加载完。
-                app.extensions.loading = false;
                 cx.notify();
             })
             .ok();
@@ -1582,27 +1606,35 @@ impl StudioApp {
             .installed
             .iter()
             .filter(|extension| !extension.capabilities.is_empty())
-            .filter(|extension| match scope {
-                AuthorizeScope::ArtifactKinds(kinds) => {
-                    kinds.contains(&extension.input) || kinds.contains(&extension.output)
-                }
+            .filter(|extension| match &scope {
                 AuthorizeScope::Metadata => is_metadata_extension(extension),
+                AuthorizeScope::Extensions(names) => {
+                    names.iter().any(|name| name == &extension.name)
+                }
             })
             .map(|extension| extension.name.clone())
             .filter(|name| !self.is_extension_authorized(name))
             .collect()
     }
 
+    /// 这次操作真正会调用的扩展，用来预检授权。
+    ///
+    /// 预查只调元数据扩展；建任务（用片名点播、详情页点播）按宿主的默认方案执行，
+    /// 方案之外的扩展根本不会被调用——不能拿它们挡用户，例如没进方案的 decider-ai。
+    pub fn authorize_scope(&self, action: PendingAction) -> AuthorizeScope {
+        match action {
+            PendingAction::PreviewMetadata => AuthorizeScope::Metadata,
+            PendingAction::CreateTask | PendingAction::Demand => {
+                AuthorizeScope::Extensions(self.extensions.pipeline.clone())
+            }
+        }
+    }
+
     /// 调用扩展前确认授权；未授权时拉起授权弹层并挂起操作。
     ///
     /// 返回 `true` 表示已授权、可以继续；`false` 表示弹层已打开，等用户处理。
-    pub fn ensure_authorized(
-        &mut self,
-        scope: AuthorizeScope,
-        action: PendingAction,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let pending = self.unauthorized_extensions(scope);
+    pub fn ensure_authorized(&mut self, action: PendingAction, cx: &mut Context<Self>) -> bool {
+        let pending = self.unauthorized_extensions(self.authorize_scope(action));
         let Some(extension) = pending.first().cloned() else {
             return true;
         };
@@ -1775,7 +1807,7 @@ impl StudioApp {
         let Some(action) = self.pending_action else {
             return;
         };
-        let pending = self.unauthorized_extensions(action.scope());
+        let pending = self.unauthorized_extensions(self.authorize_scope(action));
         if let Some(extension) = pending.first().cloned() {
             self.open_grants_dialog(&extension, cx);
             return;
@@ -1831,11 +1863,7 @@ impl StudioApp {
     /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
     /// 第一次点播。集号留空表示交给宿主自动补缺。
     pub fn create_by_title(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ensure_authorized(
-            PendingAction::CreateTask.scope(),
-            PendingAction::CreateTask,
-            cx,
-        ) {
+        if !self.ensure_authorized(PendingAction::CreateTask, cx) {
             return;
         }
         self.create_by_title_now(cx);
@@ -2308,11 +2336,7 @@ impl StudioApp {
     /// 用户看到的是「数据源匹配到了什么」，确认后才会真的点播，避免按错片子。
     pub fn schedule_preview(&mut self, cx: &mut Context<Self>) {
         // 调扩展前先确认授权：没授权就拉起授权弹层，批准后自动继续。
-        if !self.ensure_authorized(
-            PendingAction::PreviewMetadata.scope(),
-            PendingAction::PreviewMetadata,
-            cx,
-        ) {
+        if !self.ensure_authorized(PendingAction::PreviewMetadata, cx) {
             return;
         }
         self.schedule_preview_now(cx);
@@ -2696,12 +2720,12 @@ impl GrantEditor {
 }
 
 /// 授权预检要覆盖的扩展范围。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthorizeScope {
-    /// 按扩展的输入/输出产物筛选，点播这类串起整条流水线的操作要把相关扩展都批一遍。
-    ArtifactKinds(&'static [guyu_client::ArtifactKind]),
     /// 只覆盖元数据扩展：宿主预查也只调用这类扩展。
     Metadata,
+    /// 只覆盖这些扩展名：宿主建任务时真正会执行的默认方案步骤。
+    Extensions(Vec<String>),
 }
 
 /// 等用户授权之后要继续执行的操作。
@@ -2713,31 +2737,6 @@ pub enum PendingAction {
     CreateTask,
     /// 剧集详情页点播。
     Demand,
-}
-
-impl PendingAction {
-    /// 这个操作在发起前要确认哪些扩展的授权。
-    ///
-    /// 点播要串起整条流水线（搜索→校验→决策→转存→下载→发布），所以全都要；
-    /// 预查只读元数据，不能把搜索、转存这些用不到的扩展也算进来。
-    pub fn scope(self) -> AuthorizeScope {
-        use guyu_client::ArtifactKind;
-
-        const PIPELINE: &[ArtifactKind] = &[
-            ArtifactKind::Query,
-            ArtifactKind::Candidates,
-            ArtifactKind::Choice,
-            ArtifactKind::RemoteFiles,
-            ArtifactKind::LocalFiles,
-            ArtifactKind::LibraryFiles,
-            ArtifactKind::Indexed,
-        ];
-
-        match self {
-            Self::PreviewMetadata => AuthorizeScope::Metadata,
-            Self::CreateTask | Self::Demand => AuthorizeScope::ArtifactKinds(PIPELINE),
-        }
-    }
 }
 
 /// 扩展页的数据。
@@ -2761,6 +2760,10 @@ pub struct ExtensionsView {
     pub grants: std::collections::BTreeMap<String, guyu_client::ExtensionGrants>,
     /// 批准读取失败的原因。
     pub grants_error: Option<String>,
+    /// 宿主默认方案的扩展名，按执行顺序；建任务前的授权预检只看这些。
+    pub pipeline: Vec<String>,
+    /// 读取默认方案失败的原因。
+    pub pipeline_error: Option<String>,
 }
 
 /// 设置页的数据。
@@ -2825,6 +2828,23 @@ fn is_metadata_extension(declaration: &guyu_client::ExtensionDeclaration) -> boo
 /// 域名是否落在批准范围内；与宿主的判定规则保持一致（同域或子域）。
 fn host_matches(host: &str, allowed: &str) -> bool {
     host == allowed || host.ends_with(&format!(".{allowed}"))
+}
+
+/// 默认方案里会被调用的扩展名，按步骤顺序去重。
+pub fn profile_extension_names(profile: &guyu_api::Profile) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for step in &profile.steps {
+        let step_names: Vec<&String> = match step {
+            guyu_api::ProfileStep::Extension(name) => vec![name],
+            guyu_api::ProfileStep::Merge { merge } => merge.iter().collect(),
+        };
+        for name in step_names {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
 }
 
 /// 按宿主的单次上限把集号拆成多批。

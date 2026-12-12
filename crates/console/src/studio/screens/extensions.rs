@@ -203,6 +203,16 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                     .child(error),
             )
         })
+        .when_some(view.pipeline_error.clone(), |page, error| {
+            page.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.status.parked)
+                    .child(format!(
+                        "读取默认方案失败，建任务前的授权预检会跳过：{error}"
+                    )),
+            )
+        })
         .child(section_with_error(
             "已安装",
             view.installed_error.clone(),

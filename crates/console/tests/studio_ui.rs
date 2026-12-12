@@ -597,6 +597,8 @@ async fn installed_list_survives_a_store_failure(cx: &mut TestAppContext) {
                 installing: None,
                 grants: std::collections::BTreeMap::new(),
                 grants_error: None,
+                pipeline: Vec::new(),
+                pipeline_error: None,
             };
             app.connected = true;
             app.route = Route::Extensions;
@@ -893,6 +895,137 @@ async fn preview_does_not_require_search_extension_grants(cx: &mut TestAppContex
             "预查不应为搜索扩展弹授权层"
         );
     });
+}
+
+/// 建任务只预检默认方案里的扩展。
+///
+/// 目录里装了 `decider-ai` 但默认方案用的是 `decider-user-choice`：没被调用的扩展
+/// 不该挡用户，否则搜一部片子就要先配 AI 地址。
+#[gpui_kit::test]
+async fn create_task_ignores_extensions_outside_the_default_profile(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.extensions.installed = vec![metadata_extension(), decider_ai_extension()];
+            app.extensions.pipeline = vec!["metadata-tmdb".to_owned()];
+            let mut grants = guyu_client::ExtensionGrants::new();
+            grants.insert(
+                "http.fetch".to_owned(),
+                guyu_client::Grant {
+                    granted: true,
+                    hosts: vec!["api.themoviedb.org".to_owned()],
+                },
+            );
+            app.extensions
+                .grants
+                .insert("metadata-tmdb".to_owned(), grants);
+            app.query = "西部世界".to_owned();
+            cx.notify();
+        });
+    });
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.authorize_scope(console::studio::state::PendingAction::CreateTask),
+            console::studio::state::AuthorizeScope::Extensions(vec!["metadata-tmdb".to_owned()]),
+            "建任务只预检默认方案的步骤"
+        );
+        assert!(
+            !app.is_extension_authorized("decider-ai"),
+            "decider-ai 确实没有批准记录"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.create_by_title(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(
+            app.pending_action.is_none(),
+            "方案外的 decider-ai 不应挂起建任务"
+        );
+        assert!(
+            !matches!(app.overlay, Overlay::ExtensionGrants(_)),
+            "方案外的扩展不应弹授权层"
+        );
+    });
+}
+
+/// 默认方案里的扩展没授权时要拦下来，并指明是哪一个。
+#[gpui_kit::test]
+async fn create_task_asks_for_the_default_profile_grants(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.extensions.installed = vec![search_extension(), decider_ai_extension()];
+            app.extensions.pipeline = vec!["search-pansou".to_owned()];
+            app.extensions.grants.clear();
+            app.query = "西部世界".to_owned();
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.create_by_title(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.pending_action,
+            Some(console::studio::state::PendingAction::CreateTask),
+            "方案里的扩展没授权，应挂起建任务"
+        );
+        assert!(
+            matches!(app.overlay, Overlay::ExtensionGrants(ref name) if name == "search-pansou"),
+            "应给方案里的 search-pansou 弹授权层"
+        );
+    });
+}
+
+/// 一个没进默认方案的 AI 决策扩展：`http.fetch` 没有固定主机，地址配置也没填。
+fn decider_ai_extension() -> guyu_client::ExtensionDeclaration {
+    use guyu_client::{ArtifactKind, CapabilityRequest, ConfigField, ConfigValueType};
+    guyu_client::ExtensionDeclaration {
+        name: "decider-ai".to_owned(),
+        label: "AI 选择".to_owned(),
+        abi: "guyu:abi@0.1.0".to_owned(),
+        input: ArtifactKind::Candidates,
+        output: ArtifactKind::Choice,
+        produces: None,
+        accepts: Vec::new(),
+        needs: Vec::new(),
+        capabilities: vec![CapabilityRequest {
+            id: "http.fetch".to_owned(),
+            hosts: Vec::new(),
+        }],
+        config: vec![ConfigField {
+            key: "AI_BASE_URL".to_owned(),
+            label: "AI 地址".to_owned(),
+            description: None,
+            placeholder: None,
+            value_type: ConfigValueType::Url,
+            required: false,
+            default: None,
+            options: Vec::new(),
+            multiline: false,
+            group: None,
+            min: None,
+            max: None,
+            pattern: None,
+        }],
+        actions: Vec::new(),
+        console: Default::default(),
+    }
 }
 
 /// `http.fetch` 没有可批准域名时不能提交批准：宿主会以 422「批准范围为空」拒绝，
@@ -1278,4 +1411,23 @@ async fn typing_in_the_search_field_updates_the_list(cx: &mut TestAppContext) {
             console::studio::state::SearchItem::Create { .. }
         ));
     });
+}
+
+/// 默认方案的线上形状是「步骤字符串 + 可选的 merge 对象」，转成预检清单时不能漏项。
+#[test]
+fn profile_steps_become_the_precheck_extension_list() {
+    let profile: guyu_api::Profile = serde_json::from_str(
+        r#"{"name":"默认","steps":["search-pansou",{"merge":["decider-a","decider-b"]},"search-pansou"]}"#,
+    )
+    .expect("宿主返回的方案应能反序列化");
+
+    assert_eq!(
+        console::studio::state::profile_extension_names(&profile),
+        vec![
+            "search-pansou".to_owned(),
+            "decider-a".to_owned(),
+            "decider-b".to_owned(),
+        ],
+        "按步骤顺序展开并去重"
+    );
 }
