@@ -7,6 +7,8 @@ publish = true
 description = "Guyu 控制台共享界面组件：页面外壳、标题栏、反馈行与列表行"
 repository = "https://github.com/Jixiangup/guyu"
 readme = "README.md"
+# 主题包 schema 作为发布物的一部分：用户按 schema 写 theme.json 即可获得校验与补全。
+include = ["src/**/*.rs", "theme.schema.json", "README.md"]
 rust-version = "1.100"
 
 [lib]
@@ -15,6 +17,7 @@ path = "src/ui.rs"
 [dependencies]
 # 只启用 base 与资源：控制台不依赖 gpui-kit 的 styled component 层。
 gpui-kit = { workspace = true, features = ["gpui-pre", "assets"] }
+schemars.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 [lints]

@@ -1,0 +1,98 @@
+{
+  "appearance": "paper",
+  "tokens": {
+    "colors": {
+      "background": "#fafafaff",
+      "foreground": "#09090bff",
+      "surface": "#ffffffff",
+      "surface_foreground": "#09090bff",
+      "primary": "#e8502aff",
+      "primary_foreground": "#ffffffff",
+      "secondary": "#ececefff",
+      "secondary_foreground": "#3f3f46ff",
+      "muted": "#f4f4f6ff",
+      "muted_foreground": "#71717aff",
+      "accent": "#f4f4f6ff",
+      "accent_foreground": "#09090bff",
+      "destructive": "#dc2626ff",
+      "destructive_foreground": "#ffffffff",
+      "border": "#09090b14",
+      "input": "#09090b12",
+      "ring": "#e8502aff",
+      "selection": "#e8502a1f"
+    },
+    "radius": {
+      "none": 0.0,
+      "sm": 8.0,
+      "md": 12.0,
+      "lg": 18.0,
+      "xl": 24.0,
+      "full": 999.0
+    },
+    "spacing": {
+      "xxs": 2.0,
+      "xs": 4.0,
+      "sm": 8.0,
+      "md": 12.0,
+      "lg": 16.0,
+      "xl": 24.0,
+      "xxl": 32.0
+    },
+    "typography": {
+      "sans": ".SystemUIFont",
+      "mono": "Menlo",
+      "xs": {
+        "size": 12.0,
+        "line_height": 16.0,
+        "weight": 400.0
+      },
+      "sm": {
+        "size": 14.0,
+        "line_height": 20.0,
+        "weight": 400.0
+      },
+      "md": {
+        "size": 16.0,
+        "line_height": 24.0,
+        "weight": 400.0
+      },
+      "lg": {
+        "size": 18.0,
+        "line_height": 28.0,
+        "weight": 400.0
+      },
+      "xl": {
+        "size": 20.0,
+        "line_height": 28.0,
+        "weight": 400.0
+      },
+      "mono_md": {
+        "size": 13.0,
+        "line_height": 20.0,
+        "weight": 400.0
+      }
+    },
+    "shadow": {
+      "sm": [],
+      "md": [],
+      "lg": []
+    }
+  },
+  "status": {
+    "accent": "#e8502aff",
+    "accent_hover": "#c93f1dff",
+    "accent_soft": "#e8502a1a",
+    "running": "#2563ebff",
+    "running_soft": "#2563eb1a",
+    "parked": "#b45309ff",
+    "parked_soft": "#b453091a",
+    "success": "#16a34aff",
+    "success_soft": "#16a34a1a",
+    "danger": "#dc2626ff",
+    "danger_soft": "#dc26261a",
+    "queued": "#71717aff",
+    "subtle_foreground": "#a1a1aaff"
+  },
+  "poster_hue": 24.0,
+  "radius": 12.0
+}

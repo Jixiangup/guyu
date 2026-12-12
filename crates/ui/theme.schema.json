@@ -1,0 +1,453 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "谷雨主题包",
+  "description": "控制台主题包：只覆盖视觉令牌，不改动组件结构与宿主契约。改动的字段会被合并到默认主题上。",
+  "type": "object",
+  "properties": {
+    "appearance": {
+      "description": "外观，决定跟随系统的默认值和素材明暗。",
+      "$ref": "#/$defs/Appearance"
+    },
+    "tokens": {
+      "description": "基础语义令牌，直接写入 `gpui-base` 的全局 [`BaseTheme`]。",
+      "$ref": "#/$defs/SemanticThemeTokens"
+    },
+    "status": {
+      "description": "谷雨补充的状态色。",
+      "$ref": "#/$defs/StatusColors"
+    },
+    "poster_hue": {
+      "description": "海报占位块的渐变起点色相基准（0–360）。",
+      "type": "number",
+      "format": "float"
+    },
+    "radius": {
+      "description": "面板与浮层的圆角，来自基础令牌 `md`。",
+      "$ref": "#/$defs/Pixels"
+    }
+  },
+  "required": [
+    "appearance",
+    "tokens",
+    "status",
+    "poster_hue",
+    "radius"
+  ],
+  "$defs": {
+    "Appearance": {
+      "description": "主题外观。",
+      "oneOf": [
+        {
+          "description": "夜：近黑底，橙红强调。",
+          "type": "string",
+          "const": "dark"
+        },
+        {
+          "description": "纸：浅色底，同一套语义角色。",
+          "type": "string",
+          "const": "paper"
+        }
+      ]
+    },
+    "SemanticThemeTokens": {
+      "type": "object",
+      "properties": {
+        "colors": {
+          "$ref": "#/$defs/ColorTokens"
+        },
+        "radius": {
+          "$ref": "#/$defs/RadiusTokens"
+        },
+        "spacing": {
+          "$ref": "#/$defs/SpacingTokens"
+        },
+        "typography": {
+          "$ref": "#/$defs/TypographyTokens"
+        },
+        "shadow": {
+          "$ref": "#/$defs/ShadowTokens"
+        }
+      },
+      "required": [
+        "colors",
+        "radius",
+        "spacing",
+        "typography",
+        "shadow"
+      ]
+    },
+    "ColorTokens": {
+      "type": "object",
+      "properties": {
+        "background": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "surface": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "surface_foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "primary": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "primary_foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "secondary": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "secondary_foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "muted": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "muted_foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "accent": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "accent_foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "destructive": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "destructive_foreground": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "border": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "input": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "ring": {
+          "$ref": "#/$defs/Rgba"
+        },
+        "selection": {
+          "description": "Background painted behind selected text.\n\nSelection quads are painted under the glyphs, so this is a translucent\nwash that leaves the text legible. It carries a serde default so\npalettes written before the token existed still load.",
+          "$ref": "#/$defs/Rgba",
+          "default": "#55a0fc4d"
+        }
+      },
+      "required": [
+        "background",
+        "foreground",
+        "surface",
+        "surface_foreground",
+        "primary",
+        "primary_foreground",
+        "secondary",
+        "secondary_foreground",
+        "muted",
+        "muted_foreground",
+        "accent",
+        "accent_foreground",
+        "destructive",
+        "destructive_foreground",
+        "border",
+        "input",
+        "ring"
+      ]
+    },
+    "Rgba": {
+      "type": "string",
+      "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+    },
+    "RadiusTokens": {
+      "type": "object",
+      "properties": {
+        "none": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "sm": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "md": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "lg": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "xl": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "full": {
+          "$ref": "#/$defs/Pixels"
+        }
+      },
+      "required": [
+        "none",
+        "sm",
+        "md",
+        "lg",
+        "xl",
+        "full"
+      ]
+    },
+    "Pixels": {
+      "description": "Represents a length in pixels, the base unit of measurement in the UI framework.\n\n`Pixels` is a value type that represents an absolute length in pixels, which is used\nfor specifying sizes, positions, and distances in the UI. It is the fundamental unit\nof measurement for all visual elements and layout calculations.\n\nThe inner value is an `f32`, allowing for sub-pixel precision which can be useful for\nanti-aliasing and animations. However, when applied to actual pixel grids, the value\nis typically rounded to the nearest integer.\n\n# Examples\n\n```\nuse gpui::{Pixels, ScaledPixels};\n\n// Define a length of 10 pixels\nlet length = Pixels::from(10.0);\n\n// Define a length and scale it by a factor of 2\nlet scaled_length = length.scale(2.0);\nassert_eq!(scaled_length, ScaledPixels::from(20.0));\n```",
+      "type": "number",
+      "format": "float"
+    },
+    "SpacingTokens": {
+      "type": "object",
+      "properties": {
+        "xxs": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "xs": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "sm": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "md": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "lg": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "xl": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "xxl": {
+          "$ref": "#/$defs/Pixels"
+        }
+      },
+      "required": [
+        "xxs",
+        "xs",
+        "sm",
+        "md",
+        "lg",
+        "xl",
+        "xxl"
+      ]
+    },
+    "TypographyTokens": {
+      "type": "object",
+      "properties": {
+        "sans": {
+          "type": "string"
+        },
+        "mono": {
+          "type": "string"
+        },
+        "xs": {
+          "$ref": "#/$defs/TextStyleToken"
+        },
+        "sm": {
+          "$ref": "#/$defs/TextStyleToken"
+        },
+        "md": {
+          "$ref": "#/$defs/TextStyleToken"
+        },
+        "lg": {
+          "$ref": "#/$defs/TextStyleToken"
+        },
+        "xl": {
+          "$ref": "#/$defs/TextStyleToken"
+        },
+        "mono_md": {
+          "$ref": "#/$defs/TextStyleToken"
+        }
+      },
+      "required": [
+        "sans",
+        "mono",
+        "xs",
+        "sm",
+        "md",
+        "lg",
+        "xl",
+        "mono_md"
+      ]
+    },
+    "TextStyleToken": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "line_height": {
+          "$ref": "#/$defs/Pixels"
+        },
+        "weight": {
+          "$ref": "#/$defs/FontWeight"
+        }
+      },
+      "required": [
+        "size",
+        "line_height",
+        "weight"
+      ]
+    },
+    "FontWeight": {
+      "description": "Font weight value between 100 (thin) and 900 (black)",
+      "type": "number",
+      "minimum": 100.0,
+      "maximum": 900.0,
+      "default": 400.0
+    },
+    "ShadowTokens": {
+      "type": "object",
+      "properties": {
+        "sm": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoxShadow"
+          }
+        },
+        "md": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoxShadow"
+          }
+        },
+        "lg": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BoxShadow"
+          }
+        }
+      },
+      "required": [
+        "sm",
+        "md",
+        "lg"
+      ]
+    },
+    "BoxShadow": {
+      "description": "The possible values of the box-shadow property",
+      "type": "object",
+      "properties": {
+        "color": {
+          "description": "What color should the shadow have?",
+          "$ref": "#/$defs/Rgba"
+        },
+        "offset": {
+          "description": "How should it be offset from its element?",
+          "$ref": "#/$defs/Point"
+        },
+        "blur_radius": {
+          "description": "How much should the shadow be blurred?",
+          "$ref": "#/$defs/Pixels"
+        },
+        "spread_radius": {
+          "description": "How much should the shadow spread?",
+          "$ref": "#/$defs/Pixels"
+        },
+        "inset": {
+          "description": "Whether this is an inset shadow (drawn inside the element's bounds).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "color",
+        "offset",
+        "blur_radius",
+        "spread_radius",
+        "inset"
+      ]
+    },
+    "Point": {
+      "description": "Describes a location in a 2D cartesian space.\n\nIt holds two public fields, `x` and `y`, which represent the coordinates in the space.\nThe type `T` for the coordinates can be any type that implements `Default`, `Clone`, and `Debug`.\n\n# Examples\n\n```\n# use gpui::Point;\nlet point = Point { x: 10, y: 20 };\nprintln!(\"{:?}\", point); // Outputs: Point { x: 10, y: 20 }\n```",
+      "type": "object",
+      "properties": {
+        "x": {
+          "description": "The x coordinate of the point.",
+          "$ref": "#/$defs/Pixels"
+        },
+        "y": {
+          "description": "The y coordinate of the point.",
+          "$ref": "#/$defs/Pixels"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ]
+    },
+    "StatusColors": {
+      "description": "`gpui-base` 没有表达、但谷雨界面需要的状态与强调色。",
+      "type": "object",
+      "properties": {
+        "accent": {
+          "description": "强调色：主操作、选中态、品牌细节。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "accent_hover": {
+          "description": "强调色的悬停态。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "accent_soft": {
+          "description": "强调色的低饱和底，用于选中底、徽标底。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "running": {
+          "description": "运行中：搜索、校验、转存、下载等正在推进的状态。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "running_soft": {
+          "description": "运行中的低饱和底。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "parked": {
+          "description": "待选源：需要用户确认候选。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "parked_soft": {
+          "description": "待选源的低饱和底。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "success": {
+          "description": "已完成或已入库。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "success_soft": {
+          "description": "已完成的低饱和底。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "danger": {
+          "description": "失败或错误。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "danger_soft": {
+          "description": "失败的低饱和底。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "queued": {
+          "description": "排队中或未开始。",
+          "$ref": "#/$defs/Rgba"
+        },
+        "subtle_foreground": {
+          "description": "只有文字、没有底色时的次要前景，例如图例文字。",
+          "$ref": "#/$defs/Rgba"
+        }
+      },
+      "required": [
+        "accent",
+        "accent_hover",
+        "accent_soft",
+        "running",
+        "running_soft",
+        "parked",
+        "parked_soft",
+        "success",
+        "success_soft",
+        "danger",
+        "danger_soft",
+        "queued",
+        "subtle_foreground"
+      ]
+    }
+  },
+  "$id": "https://guyu.liujixiang.me/schema/theme.json"
+}

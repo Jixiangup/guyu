@@ -10,6 +10,7 @@
 //! - 颜色只在这里出现字面量。组件与页面一律通过 [`ActiveTheme::guyu_theme`] 读取。
 
 use gpui_kit::{App, Global, Hsla, Pixels, SharedString, px, rgba};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// `0xRRGGBBAA` 转 `Hsla`。颜色字面量只允许出现在本模块。
@@ -22,7 +23,7 @@ use gpui_kit::base::{
 };
 
 /// 主题外观。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
     /// 夜：近黑底，橙红强调。
@@ -33,7 +34,7 @@ pub enum Appearance {
 }
 
 /// `gpui-base` 没有表达、但谷雨界面需要的状态与强调色。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StatusColors {
     /// 强调色：主操作、选中态、品牌细节。
     pub accent: Hsla,
@@ -67,7 +68,7 @@ pub struct StatusColors {
 ///
 /// 主题包（未来的 `theme.toml` / `theme.json`）序列化的是这份结构：改动颜色、
 /// 圆角、间距、字体与动效时长，不触碰组件结构，也不触碰宿主契约。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GuyuTheme {
     /// 外观，决定跟随系统的默认值和素材明暗。
     pub appearance: Appearance,
@@ -225,6 +226,15 @@ impl GuyuTheme {
         cx.set_global(self);
     }
 
+    /// 主题包的 JSON Schema，用于编辑器校验与自动补全。
+    ///
+    /// 主题作者把生成的 `theme.schema.json` 放到自己的 `theme.json` 旁边并在
+    /// 文件里写 `"$schema": "./theme.schema.json"`，就能获得字段提示与范围校验。
+    pub fn schema() -> serde_json::Value {
+        serde_json::to_value(schemars::schema_for!(GuyuTheme))
+            .expect("主题 schema 一定能序列化为 JSON")
+    }
+
     /// 从主题包解析。字段缺失时用默认主题补齐，方便主题作者只写差异。
     ///
     /// # Errors
@@ -233,6 +243,21 @@ impl GuyuTheme {
     /// 带上出错字段路径，主题作者能直接定位。
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
+    }
+
+    /// 把一个「只写差异」的主题包合并到基准主题上。
+    ///
+    /// 主题作者通常只想改几个颜色或圆角，不必抄写整份快照。对象字段递归合并，
+    /// 数组与标量整体替换；`null` 表示显式回退到基准值。
+    ///
+    /// # Errors
+    ///
+    /// `text` 不是合法 JSON、或合并后的值不满足主题结构时返回 [`serde_json::Error`]。
+    pub fn from_json_patch(base: &Self, text: &str) -> Result<Self, serde_json::Error> {
+        let mut merged = serde_json::to_value(base)?;
+        let patch: serde_json::Value = serde_json::from_str(text)?;
+        merge_json(&mut merged, patch);
+        serde_json::from_value(merged)
     }
 
     /// 序列化成主题包文本，用于导出当前主题或生成模板。
@@ -247,6 +272,27 @@ impl GuyuTheme {
     /// 当前是否深色外观。
     pub fn is_dark(&self) -> bool {
         self.appearance == Appearance::Dark
+    }
+}
+
+/// 对象递归合并，其余类型整体替换；`null` 表示删除该键，回到基准默认值。
+fn merge_json(base: &mut serde_json::Value, patch: serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(patch_map)) => {
+            for (key, value) in patch_map {
+                if value.is_null() {
+                    base_map.remove(&key);
+                    continue;
+                }
+                match base_map.get_mut(&key) {
+                    Some(existing) => merge_json(existing, value),
+                    None => {
+                        base_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base_slot, value) => *base_slot = value,
     }
 }
 

@@ -12,10 +12,38 @@ HTTP、客户端或宿主类型。状态、请求、命令、键盘路径和业�
 ```toml
 [dependencies]
 guyu-ui = "0.1"
-gpui-kit = { version = "0.13", features = ["gpui-pre", "component", "assets"] }
+# 只要 base 与 assets：本 crate 不依赖 gpui-kit 的 styled component 层。
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "assets"] }
 ```
 
-组件库要求宿主先调用 `gpui_kit::init(cx)` 初始化主题与组件状态。
+组件库要求宿主先调用 `gpui_kit::init(cx)`，再调用一次 `GuyuTheme::install(cx)` 安装
+主题；两者都在创建窗口之前完成。
+
+## 主题包
+
+主题由 [`GuyuTheme`] 描述，可序列化成 JSON 主题包。仓库里随包分发两份官方主题：
+`themes/night.json`（夜）与 `themes/paper.json`（纸），同时作为模板。
+
+```rust
+use guyu_ui::{ActiveTheme as _, GuyuTheme};
+
+// 完整主题包：直接解析
+let theme = GuyuTheme::from_json(&std::fs::read_to_string("themes/night.json")?)?;
+
+// 只写差异的主题包：合并到基准主题上
+let base = GuyuTheme::dark();
+let theme = GuyuTheme::from_json_patch(&base, r##"{ "status": { "accent": "#22d3eeff" } }"##)?;
+
+theme.install(cx);
+```
+
+主题作者把 `theme.schema.json` 放到自己的 `theme.json` 旁边，并加上
+`"$schema": "./theme.schema.json"`，主流编辑器就会给出字段补全和取值校验。
+schema 由 `cargo run -p guyu-ui --example theme_schema` 生成，`crates/ui/theme.schema.json`
+是提交进仓库的产物；改了主题结构要重新生成并一起提交。
+
+主题包只能改视觉令牌（颜色、圆角、间距、字体、动效），不能改组件结构、数据来源或宿主
+契约——这是「主题」与「扩展」两层能力的边界。
 
 ## 组件
 
@@ -28,12 +56,21 @@ gpui-kit = { version = "0.13", features = ["gpui-pre", "component", "assets"] }
 | `MutedText` | 空状态、加载提示、字段帮助等次要说明 |
 | `ListRow` | 列表条目容器：顶部细线、内边距与间距 |
 
+主题相关 API：
+
+| 项 | 用途 |
+| --- | --- |
+| `GuyuTheme` | 主题快照：基础语义令牌 + 谷雨状态色 + 圆角 |
+| `GuyuTheme::install` | 把主题写入 GPUI 全局，切换主题时再调用一次 |
+| `ActiveTheme` | 组件读取当前主题的入口（`cx.guyu_theme()`） |
+| `StatusColors` | base 未表达的状态色：进行中、待选源、成功、失败、排队 |
+
 ## 示例
 
 ```rust
 use gpui_kit::{
     ParentElement as _, Styled as _,
-    component::{button::{Button, ButtonVariants as _}, v_flex},
+    base::v_flex,
     div,
 };
 use guyu_ui::{Feedback, MutedText, PageHeader, Workspace};
@@ -44,7 +81,7 @@ let page = Workspace::new(
         .gap_4()
         .child(
             PageHeader::new("extensions-header", "扩展")
-                .action(Button::new("refresh").ghost().label("刷新")),
+                .action(div().text_sm().child("刷新")),
         )
         .child(MutedText::new("extensions-empty", "这台服务器没有已加载的扩展。"))
         .child(Feedback::error("extensions-error", "无法读取扩展列表。")),

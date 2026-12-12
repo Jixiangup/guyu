@@ -27,3 +27,34 @@ fn incomplete_theme_json_is_rejected_with_field_path() {
         "错误应指出缺哪个字段，实际：{error}"
     );
 }
+
+#[test]
+fn partial_theme_patch_only_overrides_listed_tokens() {
+    let base = GuyuTheme::dark();
+    let patch = r##"{ "status": { "accent": "#22d3eeff" } }"##;
+    let patched = GuyuTheme::from_json_patch(&base, patch).expect("部分主题包应合并到基准主题上");
+
+    assert_eq!(patched.status.accent, gpui_kit::rgba(0x22d3eeff).into());
+    // 没写的字段保持基准值
+    assert_eq!(patched.status.running, base.status.running);
+    assert_eq!(
+        patched.tokens.colors.background,
+        base.tokens.colors.background
+    );
+    assert_eq!(patched.appearance, base.appearance);
+}
+
+#[test]
+fn theme_schema_lists_every_required_field() {
+    let schema = GuyuTheme::schema();
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .expect("schema 应有 required")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+
+    for field in ["appearance", "tokens", "status", "poster_hue", "radius"] {
+        assert!(required.contains(&field), "schema 缺少必填字段 {field}");
+    }
+}
