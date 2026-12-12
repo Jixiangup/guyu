@@ -2420,7 +2420,7 @@ impl StudioApp {
                                                         .map(|media| media.title.clone())
                                                 })
                                                 .unwrap_or_else(|| "点播任务".to_owned());
-                                            app.announce_task(&title, status, cx);
+                                            app.announce_task(&event.task_id, &title, status, cx);
                                         }
                                     }
                                     cx.notify();
@@ -2452,7 +2452,13 @@ impl StudioApp {
     ///
     /// 窗口在前台只走应用内提示条；窗口不在前台时，只有紧急状态（等待选择、
     /// 失败、部分完成）才发系统通知，完成这类不紧急的仍然只在应用内显示。
-    pub fn announce_task(&mut self, title: &str, status: RunStatus, cx: &mut Context<Self>) {
+    pub fn announce_task(
+        &mut self,
+        task_id: &str,
+        title: &str,
+        status: RunStatus,
+        cx: &mut Context<Self>,
+    ) {
         let (summary, body, urgent) = match status {
             RunStatus::Parked => (
                 format!("《{title}》等待选择"),
@@ -2479,7 +2485,7 @@ impl StudioApp {
 
         self.notice = Some(format!("{summary}：{body}"));
         if !self.window_active && urgent {
-            super::notifications::system(&summary, &body);
+            super::notifications::system(cx, &format!("guyu-task-{task_id}"), &summary, &body);
         }
         cx.notify();
     }

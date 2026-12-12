@@ -1788,13 +1788,23 @@ fn idempotency_keys_are_visible_ascii_and_stable() {
     );
 }
 
-/// 后台任务的结果先落到应用内提示条：窗口在哪都能回看。
+/// 后台任务的结果：先落应用内提示条；只有「窗口不在前台 + 紧急」才发系统通知。
 #[gpui_kit::test]
-async fn task_outcomes_are_announced_in_app(cx: &mut TestAppContext) {
+async fn task_outcomes_notify_only_when_unfocused_and_urgent(cx: &mut TestAppContext) {
     let (_handle, app) = open_studio(cx).await;
+    // Windows 上没有应用身份就不发通知；测试平台同样要求先登记。
+    cx.update(|cx| cx.set_app_identity("com.guyu.console", "谷雨"));
+
+    // 窗口不在前台 + 待选源（紧急）：应用内提示 + 一条系统通知。
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.announce_task("武动乾坤", console::studio::model::RunStatus::Parked, cx);
+            app.window_active = false;
+            app.announce_task(
+                "t1",
+                "武动乾坤",
+                console::studio::model::RunStatus::Parked,
+                cx,
+            );
             assert!(
                 app.notice
                     .as_deref()
@@ -1802,10 +1812,23 @@ async fn task_outcomes_are_announced_in_app(cx: &mut TestAppContext) {
                 "待选源要在应用内提示：{:?}",
                 app.notice
             );
+        });
+    });
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1, "后台待选源应发一条系统通知");
+    assert_eq!(shown[0].tag.as_ref(), "guyu-task-t1");
+    assert_eq!(shown[0].title.as_ref(), "《武动乾坤》等待选择");
+    assert_eq!(shown[0].body.as_ref(), "有新的候选需要你决定");
 
-            // 完成是不紧急结果：应用内提示，不发系统通知（窗口不在前台也不发）。
-            app.window_active = false;
-            app.announce_task("武动乾坤", console::studio::model::RunStatus::Done, cx);
+    // 完成不紧急：窗口仍不在前台，也只留在应用内。
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.announce_task(
+                "t1",
+                "武动乾坤",
+                console::studio::model::RunStatus::Done,
+                cx,
+            );
             assert!(
                 app.notice
                     .as_deref()
@@ -1815,6 +1838,24 @@ async fn task_outcomes_are_announced_in_app(cx: &mut TestAppContext) {
             );
         });
     });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        1,
+        "完成这类不紧急的结果不发系统通知"
+    );
+
+    // 窗口在前台：失败也只走应用内。
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.window_active = true;
+            app.announce_task("t2", "三体", console::studio::model::RunStatus::Failed, cx);
+        });
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        1,
+        "窗口在前台不发系统通知"
+    );
 }
 
 /// 同名不同版本（电视剧/动画）要得到不同的幂等键，否则第二个会被宿主 409 拒绝。

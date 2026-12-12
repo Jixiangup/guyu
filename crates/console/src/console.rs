@@ -31,9 +31,15 @@ pub fn run_desktop() {
             if let Err(error) = studio::image_client::install(cx) {
                 tracing::warn!(%error, "安装图片下载客户端失败，海报将无法显示");
             }
-            // 诊断用：系统通知的 AUMID／权限问题只能真机验证，启动时先弹一条试试。
+            // 系统通知需要应用身份：Windows 上按它注册 AUMID，通知卡片显示「谷雨」；
+            // 点通知回到应用窗口。
+            cx.set_app_identity("com.guyu.console", "谷雨");
+            cx.on_system_notification_response(|_response, app| {
+                app.activate(true);
+            });
+            // 诊断用：系统通知的身份／权限问题只能真机验证，启动时先弹一条试试。
             if std::env::var_os("GUYU_STUDIO_NOTIFY_TEST").is_some() {
-                studio::notifications::system("谷雨", "系统通知通道正常");
+                studio::notifications::system(cx, "guyu-notify-test", "谷雨", "系统通知通道正常");
             }
             studio::run(cx);
         });
