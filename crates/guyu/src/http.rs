@@ -224,6 +224,11 @@ pub fn router(app: AppState) -> Router {
             post(catalog::publish_extension)
                 .layer(DefaultBodyLimit::max(catalog::PUBLISH_BODY_LIMIT)),
         )
+        .route(
+            "/extensions/install-package",
+            post(catalog::install_package)
+                .layer(DefaultBodyLimit::max(catalog::PUBLISH_BODY_LIMIT)),
+        )
         .route("/extensions/reload", post(catalog::reload_extensions))
         .route("/store-extensions", get(store::list_extensions))
         .route(

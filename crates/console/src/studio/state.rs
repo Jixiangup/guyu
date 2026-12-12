@@ -68,6 +68,10 @@ pub enum Route {
     },
     /// 运行页。
     Runs,
+    /// 扩展：已安装列表、官方目录与离线安装。
+    Extensions,
+    /// 设置：宿主配置、外观与关于。
+    Settings,
 }
 
 /// 当前浮层。同一时间最多一个。
@@ -162,6 +166,10 @@ pub struct StudioApp {
     pub bootstrap_data: bool,
     /// 点播提交中的提示；为空表示空闲。
     pub demanding: Option<String>,
+    /// 扩展页数据：已安装扩展与官方目录。
+    pub extensions: ExtensionsView,
+    /// 设置页数据：宿主配置与环境信息。
+    pub settings: SettingsView,
     /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
     pub preview: PreviewState,
     /// 预查的批次号：输入变化后旧结果直接丢弃。
@@ -301,6 +309,8 @@ impl StudioApp {
             connected: false,
             bootstrap_data: false,
             demanding: None,
+            extensions: ExtensionsView::default(),
+            settings: SettingsView::default(),
             preview: PreviewState::Idle,
             preview_generation: 0,
             host_tasks: Vec::new(),
@@ -945,6 +955,194 @@ impl StudioApp {
 
     /// 输入变化后预查一次元数据（防抖 350ms），不创建任务。
     ///
+    /// 打开扩展页并刷新数据。
+    pub fn open_extensions(&mut self, cx: &mut Context<Self>) {
+        self.route = Route::Extensions;
+        self.overlay = Overlay::None;
+        self.reload_extensions(cx);
+        cx.notify();
+    }
+
+    /// 打开设置页并读取宿主配置。
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.route = Route::Settings;
+        self.overlay = Overlay::None;
+        self.reload_settings(cx);
+        cx.notify();
+    }
+
+    /// 刷新已安装扩展与官方目录。
+    pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.extensions.loading {
+            return;
+        }
+        self.extensions.loading = true;
+        self.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let installed = client.list_extensions(100, None).await;
+            let store = client.list_store_extensions(100, None).await;
+            this.update(cx, |app, cx| {
+                app.extensions.loading = false;
+                match (installed, store) {
+                    (Ok(installed), Ok(store)) => {
+                        app.extensions.installed = installed.items;
+                        app.extensions.store = store.items;
+                        app.extensions.error = None;
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        app.extensions.error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 从官方目录安装一个扩展。
+    pub fn install_store_extension(
+        &mut self,
+        name: String,
+        version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.extensions.installing = Some(name.clone());
+        self.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client.install_store_extension(&name, &version, None).await;
+            this.update(cx, |app, cx| {
+                app.extensions.installing = None;
+                match result {
+                    Ok(installed) => {
+                        app.notice =
+                            Some(format!("已安装 {} {}", installed.name, installed.version));
+                        app.reload_extensions(cx);
+                    }
+                    Err(error) => {
+                        app.extensions.error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 选择本地压缩包并离线安装。
+    ///
+    /// 只在桌面端可用：浏览器版没有本地文件系统。读取文件在后台线程完成，
+    /// 避免大包卡住界面；解析与校验仍由宿主做。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pick_package(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::PathPromptOptions;
+
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择扩展压缩包（.zip）".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let bytes = std::fs::read(&path);
+            this.update(cx, |app, cx| match bytes {
+                Ok(bytes) => app.install_package_bytes(bytes, cx),
+                Err(error) => {
+                    app.extensions.error = Some(format!("读取压缩包失败：{error}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        let _ = window;
+    }
+
+    /// 浏览器端没有文件系统，离线安装不可用。
+    #[cfg(target_arch = "wasm32")]
+    pub fn pick_package(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.extensions.error = Some("浏览器版没有本地文件系统，请在桌面端离线安装".to_owned());
+        cx.notify();
+    }
+
+    /// 离线安装：把选中的 zip 交给宿主解析与激活。
+    pub fn install_package_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.extensions.installing = Some("离线包".to_owned());
+        self.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client.install_package(bytes).await;
+            this.update(cx, |app, cx| {
+                app.extensions.installing = None;
+                match result {
+                    Ok(installed) => {
+                        app.notice = Some(format!(
+                            "已离线安装 {}（内容摘要 {}）",
+                            installed.name,
+                            &installed.content_hash[..8.min(installed.content_hash.len())]
+                        ));
+                        app.reload_extensions(cx);
+                    }
+                    Err(error) => {
+                        app.extensions.error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 读取宿主配置。
+    pub fn reload_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.settings.loading {
+            return;
+        }
+        self.settings.loading = true;
+        self.settings.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client.get_config().await;
+            this.update(cx, |app, cx| {
+                app.settings.loading = false;
+                match result {
+                    Ok(config) => app.settings.config = Some(config),
+                    Err(error) => app.settings.error = Some(describe_client_error(&error)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 用搜索台里的片名直接创建点播。
     ///
     /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
@@ -1491,6 +1689,32 @@ impl StudioApp {
         self.notice = Some(message.to_owned());
         cx.notify();
     }
+}
+
+/// 扩展页的数据。
+#[derive(Default)]
+pub struct ExtensionsView {
+    /// 已安装并在内存中激活的扩展。
+    pub installed: Vec<guyu_client::ExtensionDeclaration>,
+    /// 官方目录里可安装的扩展。
+    pub store: Vec<guyu_client::StoreExtension>,
+    /// 正在安装的扩展名；为空表示空闲。
+    pub installing: Option<String>,
+    /// 是否正在读取列表。
+    pub loading: bool,
+    /// 上一次操作的错误。
+    pub error: Option<String>,
+}
+
+/// 设置页的数据。
+#[derive(Default)]
+pub struct SettingsView {
+    /// 宿主配置：数据库值、环境变量覆盖与默认值。
+    pub config: Option<guyu_client::ConfigView>,
+    /// 是否正在读取。
+    pub loading: bool,
+    /// 读取失败的原因。
+    pub error: Option<String>,
 }
 
 /// 搜索台的元数据预查状态。

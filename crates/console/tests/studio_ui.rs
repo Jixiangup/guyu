@@ -500,3 +500,40 @@ async fn preview_stays_idle_without_input_or_client(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// 标题栏的「扩展」「设置」入口要能切页并触发加载。
+#[gpui_kit::test]
+async fn title_bar_opens_extensions_and_settings(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("chrome-extensions", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert!(
+            matches!(app.read(cx).route, Route::Extensions),
+            "点「扩展」应切到扩展页"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("chrome-settings", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert!(
+            matches!(app.read(cx).route, Route::Settings),
+            "点「设置」应切到设置页"
+        );
+    });
+}

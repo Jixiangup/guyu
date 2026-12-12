@@ -26,6 +26,8 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         Route::Library => screens::library::render(app, cx).into_any_element(),
         Route::Detail { .. } => screens::detail::render(app, cx).into_any_element(),
         Route::Runs => screens::runs::render(app, cx).into_any_element(),
+        Route::Extensions => screens::extensions::render(app, cx).into_any_element(),
+        Route::Settings => screens::settings::render(app, cx).into_any_element(),
     };
 
     div()
@@ -159,10 +161,30 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
                 .child(
                     Button::new("chrome-theme")
                         .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Small)
+                        .size(ButtonSize::XSmall)
                         .label(if theme.is_dark() { "纸" } else { "夜" })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_theme(cx);
+                        })),
+                )
+                .child(
+                    Button::new("chrome-extensions")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .selected(matches!(app.route, Route::Extensions))
+                        .label("扩展")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_extensions(cx);
+                        })),
+                )
+                .child(
+                    Button::new("chrome-settings")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .selected(matches!(app.route, Route::Settings))
+                        .label("设置")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(cx);
                         })),
                 ),
         )

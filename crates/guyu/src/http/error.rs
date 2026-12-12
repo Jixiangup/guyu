@@ -46,6 +46,11 @@ impl ApiError {
         }
     }
 
+    /// 错误说明，供测试与日志断言。
+    pub fn message(&self) -> &str {
+        &self.object.message
+    }
+
     pub fn with_details(mut self, details: Value) -> Self {
         self.object.details = Some(details);
         self

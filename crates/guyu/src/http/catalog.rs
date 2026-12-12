@@ -6,8 +6,11 @@
 
 use std::{convert::Infallible, time::Duration};
 
+use std::io::Read as _;
+
 use axum::{
     Json,
+    body::Bytes,
     extract::State,
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{
@@ -25,6 +28,7 @@ use crate::{
     extension::{CandidatePackage, PackageSource, PublishError},
     installer::{MANIFEST_LIMIT, WASM_LIMIT},
 };
+use zip::ZipArchive;
 
 use super::{AppState, PublishBody, QueryParams, error::ApiError, parse_json};
 
@@ -307,4 +311,190 @@ pub(crate) fn with_catalog_version<T: IntoResponse>(version: &CatalogVersion, bo
         }
     }
     response
+}
+
+/// `POST /api/v1/extensions/install-package`：离线安装一个扩展压缩包。
+///
+/// 请求体是 zip 字节（`application/octet-stream`），包内需要 `manifest.yaml`
+/// 与至少一个 `.wasm`。解压与校验都在宿主完成：客户端只负责把文件原样上传，
+/// 不解析包结构，避免两边对包格式的理解不一致。
+///
+/// 与本地发布走同一条激活路径（原子替换、失败回滚），只是输入的字节来自上传。
+pub(super) async fn install_package(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let expected = request_catalog_version(&headers)?;
+    if body.is_empty() {
+        return Err(ApiError::invalid_field("请求体是空的，需要一个 zip 压缩包"));
+    }
+    if body.len() as u64 > PUBLISH_BODY_LIMIT as u64 {
+        return Err(ApiError::payload_too_large(PUBLISH_BODY_LIMIT));
+    }
+
+    let package = extract_package(&body)?;
+    let registry = app.engine.registry.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || registry.publish_local(package, expected.as_ref()))
+            .await
+            .map_err(|error| ApiError::internal(format!("安装任务线程异常退出：{error}")))?;
+    let result = outcome.map_err(publish_error)?;
+    info!(
+        extension = %result.name,
+        revision = %result.revision,
+        "离线扩展包已安装并激活"
+    );
+    created_response(result.name.clone(), result.version(), Json(result))
+}
+
+/// 从 zip 字节里取出 `manifest.yaml` 与唯一的 `.wasm`。
+///
+/// 包内其它文件（README、LICENSE 等）忽略；有两个以上 wasm 时拒绝，避免装错组件。
+fn extract_package(bytes: &[u8]) -> Result<CandidatePackage, ApiError> {
+    let reader = std::io::Cursor::new(bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|error| {
+        ApiError::unprocessable(
+            ErrorCode::InvalidPackage,
+            format!("不是合法的 zip 压缩包：{error}"),
+        )
+    })?;
+
+    let mut manifest: Option<Vec<u8>> = None;
+    let mut wasm: Option<Vec<u8>> = None;
+    let mut wasm_count = 0;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|error| {
+            ApiError::unprocessable(
+                ErrorCode::InvalidPackage,
+                format!("读取压缩包条目失败：{error}"),
+            )
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        // 压缩包可能带一层目录前缀，按文件名判断。
+        let name = entry
+            .enclosed_name()
+            .and_then(|path| path.file_name().map(|name| name.to_owned()))
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+
+        if name == "manifest.yaml" || name == "manifest.yml" {
+            let mut buffer = Vec::new();
+            entry.read_to_end(&mut buffer).map_err(|error| {
+                ApiError::unprocessable(
+                    ErrorCode::InvalidPackage,
+                    format!("读取 manifest 失败：{error}"),
+                )
+            })?;
+            manifest = Some(buffer);
+        } else if name.ends_with(".wasm") {
+            wasm_count += 1;
+            if wasm_count > 1 {
+                return Err(ApiError::unprocessable(
+                    ErrorCode::InvalidPackage,
+                    "压缩包里只能有一个 .wasm 组件",
+                ));
+            }
+            let mut buffer = Vec::new();
+            entry.read_to_end(&mut buffer).map_err(|error| {
+                ApiError::unprocessable(
+                    ErrorCode::InvalidPackage,
+                    format!("读取 wasm 失败：{error}"),
+                )
+            })?;
+            wasm = Some(buffer);
+        }
+    }
+
+    let manifest = manifest.ok_or_else(|| {
+        ApiError::unprocessable(ErrorCode::InvalidPackage, "压缩包里没有 manifest.yaml")
+    })?;
+    let wasm = wasm.ok_or_else(|| {
+        ApiError::unprocessable(ErrorCode::InvalidPackage, "压缩包里没有 .wasm 组件")
+    })?;
+
+    if manifest.len() as u64 > MANIFEST_LIMIT {
+        return Err(ApiError::unprocessable(
+            ErrorCode::InvalidPackage,
+            format!("manifest 超过 {MANIFEST_LIMIT} 字节上限"),
+        ));
+    }
+    if wasm.len() as u64 > WASM_LIMIT {
+        return Err(ApiError::unprocessable(
+            ErrorCode::InvalidPackage,
+            format!("wasm 超过 {WASM_LIMIT} 字节上限"),
+        ));
+    }
+
+    Ok(CandidatePackage {
+        manifest,
+        wasm,
+        version: None,
+        source: PackageSource::Local,
+    })
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::extract_package;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        for (name, body) in entries {
+            writer.start_file(*name, options).expect("应能写入条目");
+            use std::io::Write as _;
+            writer.write_all(body).expect("应能写入内容");
+        }
+        writer.finish().expect("应能完成压缩包").into_inner()
+    }
+
+    #[test]
+    fn extracts_manifest_and_component() {
+        let bytes = archive(&[
+            ("demo/manifest.yaml", b"name: demo\n"),
+            ("demo/demo.wasm", b"\0asm"),
+        ]);
+        let package = extract_package(&bytes).expect("应能解出包");
+        assert_eq!(package.manifest, b"name: demo\n");
+        assert_eq!(package.wasm, b"\0asm");
+    }
+
+    #[test]
+    fn rejects_archive_without_manifest() {
+        let bytes = archive(&[("demo/demo.wasm", b"\0asm")]);
+        let error = extract_package(&bytes).expect_err("缺 manifest 应被拒绝");
+        assert!(
+            error.message().contains("manifest"),
+            "应说明缺的是 manifest"
+        );
+    }
+
+    #[test]
+    fn rejects_archive_without_component() {
+        let bytes = archive(&[("manifest.yaml", b"name: demo\n")]);
+        let error = extract_package(&bytes).expect_err("缺 wasm 应被拒绝");
+        assert!(error.message().contains("wasm"), "应说明缺的是 wasm");
+    }
+
+    #[test]
+    fn rejects_multiple_components() {
+        let bytes = archive(&[
+            ("manifest.yaml", b"name: demo\n"),
+            ("a.wasm", b"\0asm"),
+            ("b.wasm", b"\0asm"),
+        ]);
+        let error = extract_package(&bytes).expect_err("多个 wasm 应被拒绝");
+        assert!(error.message().contains("只能有一个"));
+    }
+
+    #[test]
+    fn rejects_non_zip_bytes() {
+        let error = extract_package(b"not a zip").expect_err("非 zip 应被拒绝");
+        assert!(error.message().contains("zip"));
+    }
 }

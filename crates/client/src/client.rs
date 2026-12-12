@@ -45,6 +45,7 @@ pub use guyu_api::{
 
 const MEDIA_PATH: &str = "/api/v1/media";
 const METADATA_PREVIEW_PATH: &str = "/api/v1/metadata/preview";
+const INSTALL_PACKAGE_PATH: &str = "/api/v1/extensions/install-package";
 const TASKS_PATH: &str = "/api/v1/tasks";
 const EVENTS_PATH: &str = "/api/v1/events/stream";
 const EXTENSIONS_PATH: &str = "/api/v1/extensions";
@@ -209,6 +210,28 @@ impl Client {
             return Err(ClientError::InvalidTaskId);
         }
         request_json(self.request(Method::GET, self.url(&format!("{MEDIA_PATH}/{media_id}")))).await
+    }
+
+    /// 离线安装：上传一个扩展压缩包（zip 字节）。
+    ///
+    /// 解压、校验与激活都在宿主完成，客户端只负责传输原始字节，
+    /// 避免两边对包结构各有一套理解。
+    ///
+    /// # Errors
+    /// 包损坏、缺少 manifest 或 wasm、目录版本冲突或请求失败时返回错误。
+    pub async fn install_package(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<PublishExtensionResult, ClientError> {
+        if bytes.is_empty() {
+            return Err(ClientError::InvalidResponse("压缩包是空的".to_owned()));
+        }
+        request_json(
+            self.request(Method::POST, self.url(INSTALL_PACKAGE_PATH))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(bytes),
+        )
+        .await
     }
 
     /// 在创建任务之前预查一次元数据。

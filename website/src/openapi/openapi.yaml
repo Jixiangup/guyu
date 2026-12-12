@@ -1637,6 +1637,40 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/v1/extensions/install-package:
+    post:
+      tags: [扩展]
+      operationId: installExtensionPackage
+      summary: 离线安装扩展压缩包
+      description: |
+        请求体是 zip 字节（`application/octet-stream`），包内需要 `manifest.yaml`
+        与一个 `.wasm`。解压、校验与激活都在宿主完成，客户端只负责上传原始字节。
+
+        与 `POST /api/v1/extensions/publish` 的区别：publish 接收 JSON 里的
+        manifest 文本与 base64 wasm，供构建流水线使用；本接口接收用户手里的压缩包。
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: 已安装并激活。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishExtensionResult'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: 包结构不合法（不是 zip、缺 manifest 或 wasm、多个 wasm）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          $ref: '#/components/response/Unauthorized'
+
   /api/v1/extensions/reload:
     post:
       tags: [扩展目录]
