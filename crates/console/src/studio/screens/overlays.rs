@@ -80,8 +80,8 @@ fn search_thumb(item: &SearchItem, theme: &guyu_ui::GuyuTheme) -> gpui_kit::AnyE
     };
 
     div()
-        .w(px(36.))
-        .h(px(54.))
+        .w(px(40.))
+        .h(px(60.))
         .flex_shrink_0()
         .relative()
         .rounded(px(6.))
@@ -134,15 +134,17 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
             let label = item.accessible_label();
             let subtitle = item.subtitle().to_owned();
             let item_id = item.element_id();
-            // 片库条目标「在剧场／已入库」；命中的版本如果已经在剧场里，也标一下，
-            // 仍然保留「创建点播」——补集或重新点播时还要用它。
-            // 片库条目用成功色（绿）标出「在剧场／已入库」，扫一眼就能分辨。
+            // 片库条目用成功色（绿）标出「在剧场／已入库」，放在行尾，别挤标题。
             let badge = match item {
                 SearchItem::Open { in_library, .. } => {
                     Some((SearchItem::open_badge(*in_library), PillTone::Success))
                 }
                 SearchItem::Create { .. } => None,
             };
+            let overview = item
+                .overview()
+                .map(|text| clip_text(text.trim(), 50))
+                .filter(|text| !text.is_empty());
 
             // 用真按钮承载：指针、Tab、Enter 与读屏激活走同一条路径。
             CardButton::new(item_id.clone(), label)
@@ -154,7 +156,7 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(12.))
                         .w_full()
                         .px(px(16.))
@@ -176,34 +178,41 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
+                                .gap(px(3.))
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(match item {
-                                            SearchItem::Open { title, .. } => {
-                                                div().text_size(px(13.)).child(title.clone())
-                                            }
-                                            SearchItem::Create { title, .. } => div()
-                                                .text_size(px(13.))
-                                                .text_color(theme.status.accent)
-                                                .child(format!("创建点播「{title}」")),
-                                        })
-                                        .when_some(badge, |line, (text, tone)| {
-                                            line.child(Pill::new(text).tone(tone))
-                                        }),
-                                )
+                                .child(match item {
+                                    SearchItem::Open { title, .. } => {
+                                        div().text_size(px(13.)).child(title.clone())
+                                    }
+                                    SearchItem::Create { title, .. } => div()
+                                        .text_size(px(13.))
+                                        .text_color(theme.status.accent)
+                                        .child(format!("创建点播「{title}」")),
+                                })
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .text_color(colors.muted_foreground)
                                         .child(subtitle.clone()),
-                                ),
-                        ),
+                                )
+                                .when_some(overview, |column, text| {
+                                    column.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(colors.muted_foreground)
+                                            .child(text),
+                                    )
+                                }),
+                        )
+                        .when_some(badge, |row, (text, tone)| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .pt(px(1.))
+                                    .child(Pill::new(text).tone(tone)),
+                            )
+                        }),
                 )
         }));
 

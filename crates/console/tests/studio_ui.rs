@@ -1375,6 +1375,11 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
                 "电视剧 · tmdb · 2023 · 更新至第 30 集",
                 "副标题要带版本、数据源、年份和更新进度"
             );
+            assert_eq!(
+                create.overview(),
+                Some("2007 年，地球基础科学出现异常扰动。"),
+                "简介要带进搜索行（界面里截断成一行）"
+            );
         });
     });
 }

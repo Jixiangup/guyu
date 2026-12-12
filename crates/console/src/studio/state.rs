@@ -2109,6 +2109,7 @@ impl StudioApp {
                 subtitle: media_subtitle(media),
                 poster_url: media.poster_url.clone(),
                 in_library: media.in_library,
+                overview: media.overview.clone(),
             })
             .collect();
 
@@ -2123,6 +2124,7 @@ impl StudioApp {
                     subtitle: self.preview_subtitle(),
                     poster_url: None,
                     version: None,
+                    overview: None,
                 });
             } else {
                 for (index, item) in matches.iter().enumerate() {
@@ -2138,6 +2140,11 @@ impl StudioApp {
                             .clone()
                             .filter(|url| !url.trim().is_empty()),
                         version: Some(index),
+                        overview: item
+                            .metadata
+                            .overview
+                            .clone()
+                            .filter(|text| !text.trim().is_empty()),
                     });
                 }
             }
@@ -2835,6 +2842,8 @@ pub enum SearchItem {
         poster_url: Option<String>,
         /// 是否已经有集入库；用来在列表里标「已入库」还是「在剧场」。
         in_library: bool,
+        /// 简介；列表里截断成一行。
+        overview: Option<String>,
     },
     /// 用当前输入创建点播。
     Create {
@@ -2846,6 +2855,8 @@ pub enum SearchItem {
         poster_url: Option<String>,
         /// 对应预查结果里的第几个版本；`None` 表示按输入的片名创建。
         version: Option<usize>,
+        /// 简介；列表里截断成一行。
+        overview: Option<String>,
     },
 }
 
@@ -2876,6 +2887,13 @@ impl SearchItem {
     pub fn subtitle(&self) -> &str {
         match self {
             Self::Open { subtitle, .. } | Self::Create { subtitle, .. } => subtitle,
+        }
+    }
+
+    /// 简介；没有时为空。列表里截断成一行显示。
+    pub fn overview(&self) -> Option<&str> {
+        match self {
+            Self::Open { overview, .. } | Self::Create { overview, .. } => overview.as_deref(),
         }
     }
 
