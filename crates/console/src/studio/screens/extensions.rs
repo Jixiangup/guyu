@@ -61,13 +61,28 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                         ),
                 )
                 .when(configurable, |row| {
+                    let config_name = name.clone();
                     row.child(
                         Button::new(format!("cfg-open-{name}"))
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::XSmall)
                             .label("配置")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_extension_config(name.clone(), window, cx);
+                                this.open_extension_config(config_name.clone(), window, cx);
+                            })),
+                    )
+                })
+                .when(!extension.capabilities.is_empty(), |row| {
+                    // 需要授权的扩展始终给出入口：已批准时用来复核或撤销。
+                    let grant_name = name.clone();
+                    let authorized = app.is_extension_authorized(&name);
+                    row.child(
+                        Button::new(format!("grants-open-{name}"))
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::XSmall)
+                            .label(if authorized { "权限" } else { "需授权" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_grants_dialog(&grant_name, cx);
                             })),
                     )
                 })

@@ -558,6 +558,8 @@ async fn installed_list_survives_a_store_failure(cx: &mut TestAppContext) {
                 store_error: Some("宿主返回 HTTP 502：官方扩展目录或发布产物暂时不可用".to_owned()),
                 error: None,
                 installing: None,
+                grants: std::collections::BTreeMap::new(),
+                grants_error: None,
             };
             app.connected = true;
             app.route = Route::Extensions;
@@ -712,5 +714,196 @@ async fn extension_without_config_reports_instead_of_opening(cx: &mut TestAppCon
         let app = app.read(cx);
         assert!(app.extension_config.is_none(), "不存在的扩展不应打开弹层");
         assert!(app.notice.is_some(), "应给出提示");
+    });
+}
+
+/// 未授权时，元数据预查不应发请求，而应拉起授权弹层并挂起操作。
+#[gpui_kit::test]
+async fn preview_asks_for_grants_before_calling_the_extension(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.extensions.installed = vec![metadata_extension()];
+            // 没有批准记录 = 未授权。
+            app.extensions.grants.clear();
+            app.query = "世界你好".to_owned();
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.schedule_preview(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.pending_action,
+            Some(console::studio::state::PendingAction::PreviewMetadata),
+            "应挂起预查等授权"
+        );
+        assert!(
+            matches!(app.overlay, Overlay::ExtensionGrants(ref name) if name == "metadata-tmdb"),
+            "应拉起授权弹层"
+        );
+        assert!(
+            matches!(app.preview, console::studio::state::PreviewState::Idle),
+            "未授权时不应进入查询中状态"
+        );
+    });
+}
+
+/// 已授权时直接查询，不弹授权层。
+#[gpui_kit::test]
+async fn preview_skips_the_dialog_when_already_authorized(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.extensions.installed = vec![metadata_extension()];
+            let mut grants = guyu_client::ExtensionGrants::new();
+            grants.insert(
+                "http.fetch".to_owned(),
+                guyu_client::Grant {
+                    granted: true,
+                    hosts: vec!["api.themoviedb.org".to_owned()],
+                },
+            );
+            app.extensions
+                .grants
+                .insert("metadata-tmdb".to_owned(), grants);
+            app.query = "世界你好".to_owned();
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.schedule_preview(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.pending_action.is_none(), "已授权不应挂起");
+        assert!(
+            !matches!(app.overlay, Overlay::ExtensionGrants(_)),
+            "已授权不应弹授权层"
+        );
+    });
+}
+
+/// 拒绝授权应放弃挂起的操作。
+#[gpui_kit::test]
+async fn declining_grants_drops_the_pending_action(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.connected = true;
+            app.extensions.installed = vec![metadata_extension()];
+            app.extensions.grants.clear();
+            app.query = "世界你好".to_owned();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.schedule_preview(cx));
+        window.render_frame(cx);
+        app.update(cx, |app, cx| app.decline_grants(cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.pending_action.is_none(), "拒绝后不应继续挂起");
+        assert!(app.grant_editor.is_none());
+        assert!(matches!(app.overlay, Overlay::None));
+    });
+}
+
+/// 一个带 `http.fetch` 声明的元数据扩展，供授权相关测试复用。
+fn metadata_extension() -> guyu_client::ExtensionDeclaration {
+    use guyu_client::{ArtifactKind, CapabilityRequest, ConfigField, ConfigValueType};
+    guyu_client::ExtensionDeclaration {
+        name: "metadata-tmdb".to_owned(),
+        label: "TMDb 元数据".to_owned(),
+        abi: "guyu:abi@0.1.0".to_owned(),
+        input: ArtifactKind::Query,
+        output: ArtifactKind::Query,
+        produces: None,
+        accepts: Vec::new(),
+        needs: Vec::new(),
+        capabilities: vec![CapabilityRequest {
+            id: "http.fetch".to_owned(),
+            hosts: vec!["api.themoviedb.org".to_owned()],
+        }],
+        config: vec![ConfigField {
+            key: "TMDB_API_KEY".to_owned(),
+            label: "TMDb Key".to_owned(),
+            description: None,
+            placeholder: None,
+            value_type: ConfigValueType::Secret,
+            required: false,
+            default: None,
+            options: Vec::new(),
+            multiline: false,
+            group: None,
+            min: None,
+            max: None,
+            pattern: None,
+        }],
+        actions: Vec::new(),
+        console: Default::default(),
+    }
+}
+
+/// 授权记录还没读到时不能当成「已授权」：预检必须拦下来。
+#[gpui_kit::test]
+async fn grants_unknown_is_treated_as_unauthorized(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.extensions.installed = vec![metadata_extension()];
+            // 完全没读过批准记录。
+            app.extensions.grants.clear();
+            assert!(
+                !app.is_extension_authorized("metadata-tmdb"),
+                "没读到批准记录时不能假定已授权"
+            );
+
+            let mut grants = guyu_client::ExtensionGrants::new();
+            grants.insert(
+                "http.fetch".to_owned(),
+                guyu_client::Grant {
+                    granted: true,
+                    hosts: vec!["api.themoviedb.org".to_owned()],
+                },
+            );
+            app.extensions
+                .grants
+                .insert("metadata-tmdb".to_owned(), grants);
+            assert!(
+                app.is_extension_authorized("metadata-tmdb"),
+                "读到批准后应判定为已授权"
+            );
+        });
+    });
+}
+
+/// 没有能力声明的扩展不需要授权，预检应直接放行。
+#[gpui_kit::test]
+async fn extension_without_capabilities_needs_no_approval(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let mut extension = metadata_extension();
+            extension.capabilities.clear();
+            app.extensions.installed = vec![extension];
+            assert!(app.is_extension_authorized("metadata-tmdb"));
+        });
     });
 }

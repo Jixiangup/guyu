@@ -35,12 +35,13 @@ use guyu_api::{
     PublishExtensionRequest, UpdateTaskRequest,
 };
 pub use guyu_api::{
-    ArtifactKind, Candidate, CatalogVersion, ConfigField, ConfigOption, ConfigValueType,
-    ConfigView, ErrorObject as ApiError, ExtensionCatalogPage, ExtensionCatalogSnapshot,
-    ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants, ExtensionSummary, Grant,
-    InstallResult, MediaKind, MediaList, MediaRecord, MetadataPreviewRequest, MetadataStatus, Page,
-    Profile, PublishExtensionResult, ReloadExtensionsResult, RunStatus, StoreExtension,
-    TaskActions, TaskEvent, TaskMetadata, TaskRow,
+    ArtifactKind, Candidate, CapabilityRequest, CatalogVersion, ConfigField, ConfigOption,
+    ConfigValueType, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
+    ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
+    ExtensionSummary, Grant, InstallResult, MediaKind, MediaList, MediaRecord,
+    MetadataPreviewRequest, MetadataStatus, Page, Profile, PublishExtensionResult,
+    ReloadExtensionsResult, RunStatus, StoreExtension, TaskActions, TaskEvent, TaskMetadata,
+    TaskRow,
 };
 
 const MEDIA_PATH: &str = "/api/v1/media";

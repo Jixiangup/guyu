@@ -27,6 +27,7 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         Overlay::Overview(media_id) => overview_dialog(app, media_id, cx).into_any_element(),
         Overlay::Follow(media_id) => follow_dialog(app, media_id, cx).into_any_element(),
         Overlay::ExtensionConfig(_) => extension_config_dialog(app, cx).into_any_element(),
+        Overlay::ExtensionGrants(_) => extension_grants_dialog(app, cx).into_any_element(),
         Overlay::None => div().child("").into_any_element(),
     };
 
@@ -930,5 +931,192 @@ fn value_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
+    }
+}
+
+/// 能力授权弹层：调用扩展之前先让用户批准它申请的能力。
+///
+/// 只展示扩展声明过的能力与域名，用户不能批准超出声明的范围。
+fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let Some(editor) = app.grant_editor.as_ref() else {
+        return div().child("").into_any_element();
+    };
+
+    let rows = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .children(editor.capabilities.iter().map(|capability| {
+            let id = capability.id.clone();
+            let selected = editor.is_selected(&capability.id);
+            let already = editor.is_saved(&capability.id);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(theme.tokens.radius.md)
+                .border_1()
+                .border_color(if selected {
+                    theme.status.accent.alpha(0.55)
+                } else {
+                    colors.border
+                })
+                .bg(colors.secondary)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .child(capability_label(&capability.id)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(colors.muted_foreground)
+                                .child(capability.id.clone()),
+                        )
+                        .child(div().flex_1())
+                        .when(already, |line| {
+                            line.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme.status.success)
+                                    .child("已批准"),
+                            )
+                        })
+                        .child({
+                            let click_id = id.clone();
+                            Button::new(format!("grant-toggle-{}", capability.id))
+                                .variant(if selected {
+                                    ButtonVariant::Default
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .size(ButtonSize::XSmall)
+                                .selected(selected)
+                                .label(if selected { "允许" } else { "拒绝" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_grant(&click_id, cx);
+                                }))
+                        }),
+                )
+                .when(!capability.hosts.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(colors.muted_foreground)
+                                    .child("允许访问的域名"),
+                            )
+                            .children(capability.hosts.iter().map(|host| {
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(colors.foreground)
+                                    .child(format!("· {host}"))
+                            })),
+                    )
+                })
+        }));
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(560.))
+        .gap(px(16.))
+        .p(px(20.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(format!("{} · 需要授权", editor.label))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.muted_foreground)
+                                .child(format!("{} 在调用前需要你批准这些能力", editor.extension)),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("grant-close")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.decline_grants(cx);
+                        })),
+                ),
+        )
+        .when_some(editor.error.clone(), |panel, error| {
+            panel.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.status.danger)
+                    .child(error),
+            )
+        })
+        .child(rows)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(colors.muted_foreground)
+                        .child("批准记录保存在宿主；可以随时改回"),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("grant-decline")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Medium)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.decline_grants(cx);
+                        })),
+                )
+                .child(
+                    Button::new("grant-save")
+                        .size(ButtonSize::Medium)
+                        .disabled(editor.saving)
+                        .loading(editor.saving)
+                        .label("允许并继续")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_grants(cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 能力 ID 的中文说明。未知能力直接显示 ID。
+fn capability_label(id: &str) -> String {
+    match id {
+        "http.fetch" => "访问网络".to_owned(),
+        "kv.self" => "读写自己的键值存储".to_owned(),
+        "fs.stage.download" => "写入暂存区（下载）".to_owned(),
+        "fs.stage.upload" => "读取暂存区（上传）".to_owned(),
+        "fs.stage.read" => "读取暂存区".to_owned(),
+        "fs.stage.write" => "写入暂存区".to_owned(),
+        "fs.library.read" => "读取媒体库".to_owned(),
+        "fs.library.write" => "写入媒体库".to_owned(),
+        other => other.to_owned(),
     }
 }

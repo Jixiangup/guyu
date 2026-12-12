@@ -91,6 +91,8 @@ pub enum Overlay {
     Follow(String),
     /// 扩展配置弹层，参数是扩展名。
     ExtensionConfig(String),
+    /// 扩展能力授权弹层，参数是扩展名。
+    ExtensionGrants(String),
 }
 
 /// 登录表单状态。
@@ -174,6 +176,10 @@ pub struct StudioApp {
     pub extensions: ExtensionsView,
     /// 正在编辑的扩展配置；`None` 表示没有打开配置弹层。
     pub extension_config: Option<ExtensionConfigEditor>,
+    /// 正在编辑的扩展能力授权；`None` 表示没有打开授权弹层。
+    pub grant_editor: Option<GrantEditor>,
+    /// 等用户授权后要继续的操作。
+    pub pending_action: Option<PendingAction>,
     /// 设置页数据：宿主配置与环境信息。
     pub settings: SettingsView,
     /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
@@ -326,6 +332,8 @@ impl StudioApp {
             pending_session: None,
             extensions: ExtensionsView::default(),
             extension_config: None,
+            grant_editor: None,
+            pending_action: None,
             settings: SettingsView::default(),
             preview: PreviewState::Idle,
             preview_generation: 0,
@@ -507,11 +515,11 @@ impl StudioApp {
         app.apply_snapshot(session.tasks, session.media);
         app.save_preferences(cx);
         app.start_event_stream(cx);
-        // 落在扩展页或设置页时立即取数，否则要等用户手动点「刷新」。
-        match app.route {
-            Route::Extensions => app.reload_extensions(cx),
-            Route::Settings => app.reload_settings(cx),
-            _ => {}
+        // 扩展列表与能力批准要提前拿到：调用扩展前的授权预检依赖它，
+        // 否则「还没读过」会被当成「未授权」，每次操作都白弹一次授权层。
+        app.reload_extensions(cx);
+        if matches!(app.route, Route::Settings) {
+            app.reload_settings(cx);
         }
         app
     }
@@ -765,6 +773,30 @@ impl StudioApp {
     /// 没选具体集时等价于「全部已播」。超过单次上限时按 [`DEMAND_BATCH`] 拆成
     /// 多个运行，每个运行独立推进、独立重试。
     pub fn demand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_authorized(
+            &PendingAction::Demand.artifact_kinds(),
+            PendingAction::Demand,
+            cx,
+        ) {
+            return;
+        }
+        self.demand_now(window, cx);
+    }
+
+    /// 授权完成后提交点播。没有窗口，输入框靠下一次同步清空。
+    fn demand_after_grants(&mut self, cx: &mut Context<Self>) {
+        self.submit_demand(cx);
+    }
+
+    /// 真正提交点播。
+    fn demand_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.range_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.submit_demand(cx);
+    }
+
+    /// 提交点播请求（不涉及窗口）。
+    fn submit_demand(&mut self, cx: &mut Context<Self>) {
         let Some(media) = self.current_media().cloned() else {
             return;
         };
@@ -794,8 +826,6 @@ impl StudioApp {
 
         self.selection.clear();
         self.selection_error = None;
-        self.range_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
         self.demanding = Some(format!("正在提交 {total} 个任务…"));
         cx.notify();
 
@@ -1057,6 +1087,8 @@ impl StudioApp {
                         Ok(page) => {
                             app.extensions.installed = page.items;
                             app.extensions.installed_error = None;
+                            // 批准记录决定扩展能不能调用受控能力，装完就一起读。
+                            app.load_grants(cx);
                         }
                         Err(error) => {
                             app.extensions.installed_error = Some(describe_client_error(&error));
@@ -1449,6 +1481,261 @@ impl StudioApp {
         .detach();
     }
 
+    /// 读取所有已安装扩展的能力批准。
+    ///
+    /// 批准记录决定扩展能否调用受控能力（例如 `http.fetch`）。界面在调用扩展前
+    /// 先用这份数据判断要不要拉起授权，避免「先失败再解释」。
+    pub fn load_grants(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let extensions: Vec<String> = self
+            .extensions
+            .installed
+            .iter()
+            .filter(|extension| !extension.capabilities.is_empty())
+            .map(|extension| extension.name.clone())
+            .collect();
+        if extensions.is_empty() {
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let mut loaded: std::collections::BTreeMap<String, guyu_client::ExtensionGrants> =
+                std::collections::BTreeMap::new();
+            let mut failure: Option<String> = None;
+            for extension in extensions {
+                match client.get_extension_grants(&extension).await {
+                    Ok(grants) => {
+                        loaded.insert(extension, grants);
+                    }
+                    Err(error) => {
+                        failure.get_or_insert_with(|| describe_client_error(&error));
+                    }
+                }
+            }
+            this.update(cx, |app, cx| {
+                app.extensions.grants = loaded;
+                app.extensions.grants_error = failure;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 扩展声明的能力是否全部已批准。
+    pub fn is_extension_authorized(&self, extension: &str) -> bool {
+        let Some(declaration) = self
+            .extensions
+            .installed
+            .iter()
+            .find(|item| item.name == extension)
+        else {
+            return false;
+        };
+        if declaration.capabilities.is_empty() {
+            return true;
+        }
+        let Some(grants) = self.extensions.grants.get(extension) else {
+            // 还没读到批准记录：不能断定已授权，按未授权处理让用户确认一次。
+            return false;
+        };
+        declaration.capabilities.iter().all(|capability| {
+            grants
+                .get(&capability.id)
+                .is_some_and(|grant| grant.granted)
+        })
+    }
+
+    /// 找出某个产物环节里尚未授权的扩展。
+    ///
+    /// 只检查声明了能力的扩展；没有能力声明的扩展不需要授权。
+    pub fn unauthorized_extensions(&self, kinds: &[guyu_client::ArtifactKind]) -> Vec<String> {
+        self.extensions
+            .installed
+            .iter()
+            .filter(|extension| !extension.capabilities.is_empty())
+            .filter(|extension| {
+                kinds.contains(&extension.input) || kinds.contains(&extension.output)
+            })
+            .map(|extension| extension.name.clone())
+            .filter(|name| !self.is_extension_authorized(name))
+            .collect()
+    }
+
+    /// 调用扩展前确认授权；未授权时拉起授权弹层并挂起操作。
+    ///
+    /// 返回 `true` 表示已授权、可以继续；`false` 表示弹层已打开，等用户处理。
+    pub fn ensure_authorized(
+        &mut self,
+        kinds: &[guyu_client::ArtifactKind],
+        action: PendingAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pending = self.unauthorized_extensions(kinds);
+        let Some(extension) = pending.first().cloned() else {
+            return true;
+        };
+        // 一次处理一个：批准完这个，`resume_pending` 会继续检查下一个。
+        self.pending_action = Some(action);
+        self.open_grants_dialog(&extension, cx);
+        false
+    }
+
+    /// 打开能力授权弹层。
+    pub fn open_grants_dialog(&mut self, extension: &str, cx: &mut Context<Self>) {
+        let Some(declaration) = self
+            .extensions
+            .installed
+            .iter()
+            .find(|item| item.name == extension)
+            .cloned()
+        else {
+            self.notice = Some(format!("扩展 {extension} 不在已安装列表里"));
+            cx.notify();
+            return;
+        };
+        if declaration.capabilities.is_empty() {
+            self.notice = Some(format!("{} 不需要额外授权", declaration.label));
+            cx.notify();
+            return;
+        }
+
+        let saved = self
+            .extensions
+            .grants
+            .get(extension)
+            .cloned()
+            .unwrap_or_default();
+        // 默认勾选所有声明能力与声明范围内的域名：用户点「允许」即按声明放行。
+        let mut draft = guyu_client::ExtensionGrants::new();
+        for capability in &declaration.capabilities {
+            draft.insert(
+                capability.id.clone(),
+                guyu_client::Grant {
+                    granted: true,
+                    hosts: capability.hosts.clone(),
+                },
+            );
+        }
+
+        self.grant_editor = Some(GrantEditor {
+            extension: declaration.name.clone(),
+            label: declaration.label.clone(),
+            capabilities: declaration.capabilities.clone(),
+            saved,
+            draft,
+            saving: false,
+            error: None,
+        });
+        self.overlay = Overlay::ExtensionGrants(declaration.name.clone());
+        cx.notify();
+    }
+
+    /// 切换某个能力的勾选。
+    pub fn toggle_grant(&mut self, capability: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.grant_editor.as_mut() else {
+            return;
+        };
+        let granted = editor.is_selected(capability);
+        if let Some(grant) = editor.draft.get_mut(capability) {
+            grant.granted = !granted;
+        } else if let Some(declared) = editor
+            .capabilities
+            .iter()
+            .find(|request| request.id == capability)
+        {
+            editor.draft.insert(
+                declared.id.clone(),
+                guyu_client::Grant {
+                    granted: true,
+                    hosts: declared.hosts.clone(),
+                },
+            );
+        }
+        cx.notify();
+    }
+
+    /// 保存批准；成功后继续挂起的操作。
+    pub fn save_grants(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.grant_editor.as_ref() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let extension = editor.extension.clone();
+        let label = editor.label.clone();
+        let grants = editor.draft.clone();
+
+        if let Some(editor) = self.grant_editor.as_mut() {
+            editor.saving = true;
+            editor.error = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client.put_extension_grants(&extension, &grants).await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(saved) => {
+                        app.extensions.grants.insert(extension.clone(), saved);
+                        app.grant_editor = None;
+                        app.overlay = Overlay::None;
+                        app.notice = Some(format!("已更新 {label} 的能力授权"));
+                        app.resume_pending(cx);
+                    }
+                    Err(error) => {
+                        if let Some(editor) = app.grant_editor.as_mut() {
+                            editor.saving = false;
+                            editor.error = Some(describe_client_error(&error));
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 拒绝授权并放弃挂起的操作。
+    pub fn decline_grants(&mut self, cx: &mut Context<Self>) {
+        self.grant_editor = None;
+        self.pending_action = None;
+        self.overlay = Overlay::None;
+        self.notice = Some("已取消授权，操作未执行".to_owned());
+        cx.notify();
+    }
+
+    /// 继续挂起的操作。
+    ///
+    /// 还有别的扩展没授权时继续弹下一个；全部就绪后按操作类型重新发起。
+    pub fn resume_pending(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_action else {
+            return;
+        };
+        let pending = self.unauthorized_extensions(&action.artifact_kinds());
+        if let Some(extension) = pending.first().cloned() {
+            self.open_grants_dialog(&extension, cx);
+            return;
+        }
+
+        self.pending_action = None;
+        match action {
+            PendingAction::PreviewMetadata => self.schedule_preview(cx),
+            PendingAction::CreateTask => self.create_by_title_now(cx),
+            PendingAction::Demand => {
+                // 授权弹层的上下文里没有窗口：先提交，输入框在下次同步时清空。
+                self.demand_after_grants(cx);
+            }
+        }
+    }
+
     /// 关闭扩展配置弹层。
     pub fn close_extension_config(&mut self, cx: &mut Context<Self>) {
         self.extension_config = None;
@@ -1488,6 +1775,18 @@ impl StudioApp {
     /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
     /// 第一次点播。集号留空表示交给宿主自动补缺。
     pub fn create_by_title(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_authorized(
+            &PendingAction::CreateTask.artifact_kinds(),
+            PendingAction::CreateTask,
+            cx,
+        ) {
+            return;
+        }
+        self.create_by_title_now(cx);
+    }
+
+    /// 真正提交「用片名创建点播」。
+    fn create_by_title_now(&mut self, cx: &mut Context<Self>) {
         let title = self.query.trim().to_owned();
         if title.is_empty() {
             return;
@@ -1726,6 +2025,7 @@ impl StudioApp {
                         app.connection = Some((display_name.clone(), server.clone()));
                         app.apply_snapshot(tasks.clone(), media.clone());
                         app.save_preferences(cx);
+                        app.reload_extensions(cx);
                         app.pending_session = Some(SessionPayload {
                             client,
                             connection: (display_name, server),
@@ -1895,6 +2195,19 @@ impl StudioApp {
 
     /// 用户看到的是「数据源匹配到了什么」，确认后才会真的点播，避免按错片子。
     pub fn schedule_preview(&mut self, cx: &mut Context<Self>) {
+        // 调扩展前先确认授权：没授权就拉起授权弹层，批准后自动继续。
+        if !self.ensure_authorized(
+            &PendingAction::PreviewMetadata.artifact_kinds(),
+            PendingAction::PreviewMetadata,
+            cx,
+        ) {
+            return;
+        }
+        self.schedule_preview_now(cx);
+    }
+
+    /// 真正发起元数据预查。
+    fn schedule_preview_now(&mut self, cx: &mut Context<Self>) {
         let title = self.query.trim().to_owned();
         let generation = self.preview_generation + 1;
         self.preview_generation = generation;
@@ -2111,6 +2424,73 @@ impl ExtensionConfigEditor {
     }
 }
 
+/// 扩展能力授权弹层的数据。
+pub struct GrantEditor {
+    /// 扩展名。
+    pub extension: String,
+    /// 展示名。
+    pub label: String,
+    /// 扩展声明申请的能力。
+    pub capabilities: Vec<guyu_client::CapabilityRequest>,
+    /// 已保存的批准，作为「当前状态」展示。
+    pub saved: guyu_client::ExtensionGrants,
+    /// 本次勾选的批准；保存时整体替换。
+    pub draft: guyu_client::ExtensionGrants,
+    /// 是否正在保存。
+    pub saving: bool,
+    /// 保存失败的原因。
+    pub error: Option<String>,
+}
+
+impl GrantEditor {
+    /// 某个能力本次是否被勾选。
+    pub fn is_selected(&self, capability: &str) -> bool {
+        self.draft
+            .get(capability)
+            .is_some_and(|grant| grant.granted)
+    }
+
+    /// 某个能力是否已经保存过批准。
+    pub fn is_saved(&self, capability: &str) -> bool {
+        self.saved
+            .get(capability)
+            .is_some_and(|grant| grant.granted)
+    }
+}
+
+/// 等用户授权之后要继续执行的操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAction {
+    /// 元数据预查。
+    PreviewMetadata,
+    /// 用片名创建点播。
+    CreateTask,
+    /// 剧集详情页点播。
+    Demand,
+}
+
+impl PendingAction {
+    /// 这个操作会用到哪些产物环节，用来判断需要哪些扩展的授权。
+    ///
+    /// 点播要串起整条流水线（搜索→校验→决策→转存→下载→发布），所以全都要；
+    /// 预查只用元数据扩展。
+    pub fn artifact_kinds(self) -> Vec<guyu_client::ArtifactKind> {
+        use guyu_client::ArtifactKind;
+        match self {
+            Self::PreviewMetadata => vec![ArtifactKind::Query],
+            Self::CreateTask | Self::Demand => vec![
+                ArtifactKind::Query,
+                ArtifactKind::Candidates,
+                ArtifactKind::Choice,
+                ArtifactKind::RemoteFiles,
+                ArtifactKind::LocalFiles,
+                ArtifactKind::LibraryFiles,
+                ArtifactKind::Indexed,
+            ],
+        }
+    }
+}
+
 /// 扩展页的数据。
 #[derive(Default)]
 pub struct ExtensionsView {
@@ -2128,6 +2508,10 @@ pub struct ExtensionsView {
     pub store_error: Option<String>,
     /// 安装操作的错误。
     pub error: Option<String>,
+    /// 各扩展已保存的能力批准；键是扩展名。
+    pub grants: std::collections::BTreeMap<String, guyu_client::ExtensionGrants>,
+    /// 批准读取失败的原因。
+    pub grants_error: Option<String>,
 }
 
 /// 设置页的数据。
