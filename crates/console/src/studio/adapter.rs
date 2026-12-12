@@ -210,6 +210,73 @@ fn run_from_task(task: &TaskRow) -> Run {
     }
 }
 
+/// 用一条任务事件更新已有运行，返回是否找到并应用。
+///
+/// 事件只带状态与分集结果，不带标题、方案等创建时字段；因此只在已有运行上打补丁，
+/// 不新建运行——新建仍以 `GET /tasks` 的完整行为准。
+pub fn apply_event_to_runs(runs: &mut [Run], event: &guyu_api::TaskEvent) -> bool {
+    let Some(run) = runs.iter_mut().find(|run| run.id == event.task_id) else {
+        return false;
+    };
+
+    run.status = map_status(event.status);
+    run.progress = event.progress;
+    if let Some(message) = event.message.clone() {
+        run.message = message;
+    }
+    if let Some(label) = event.step_label.clone() {
+        run.step_label = label;
+    }
+    if !event.items.is_empty() {
+        run.items = event
+            .items
+            .iter()
+            .map(|item| RunItem {
+                episode: item.episode,
+                state: map_item_status(item.status),
+                error: item.error.clone(),
+            })
+            .collect();
+    }
+    if !event.candidates.is_empty() {
+        run.candidates = event
+            .candidates
+            .iter()
+            .map(|candidate| super::model::Candidate {
+                id: candidate.id.clone(),
+                name: candidate.title.clone(),
+                source: "宿主".to_owned(),
+                size: candidate
+                    .size
+                    .map(|size| format!("{:.1} GB", size as f64 / 1_073_741_824.0))
+                    .unwrap_or_else(|| "未知".to_owned()),
+                episodes: Vec::new(),
+            })
+            .collect();
+    }
+    true
+}
+
+fn map_status(status: ApiRunStatus) -> RunStatus {
+    match status {
+        ApiRunStatus::Draft | ApiRunStatus::Queued => RunStatus::Queued,
+        ApiRunStatus::Running => RunStatus::Running,
+        ApiRunStatus::Parked => RunStatus::Parked,
+        ApiRunStatus::Partial => RunStatus::Partial,
+        ApiRunStatus::Done => RunStatus::Done,
+        ApiRunStatus::Failed | ApiRunStatus::Cancelled => RunStatus::Failed,
+    }
+}
+
+fn map_item_status(status: ItemStatus) -> RunItemState {
+    match status {
+        ItemStatus::Pending => RunItemState::Pending,
+        ItemStatus::Running => RunItemState::Running,
+        ItemStatus::Done => RunItemState::Done,
+        ItemStatus::Failed => RunItemState::Failed,
+    }
+}
+
 /// 元数据查询状态到胶囊色调的映射，供界面直接使用。
 pub fn metadata_tone(status: MetadataStatus) -> PillTone {
     match status {
@@ -298,6 +365,34 @@ mod tests {
         assert_eq!(media.len(), 1, "同一 media_id 应聚合成一部媒体");
         assert_eq!(media[0].title, "雾隐之城");
         assert_eq!(media[0].year, Some(2024));
+    }
+
+    #[test]
+    fn event_patches_an_existing_run_only() {
+        let tasks = vec![task("雾隐之城", "123")];
+        let mut runs = runs_from_tasks(&tasks);
+        let run_id = runs[0].id.clone();
+
+        let mut event = guyu_api::TaskEvent::new(&run_id, ApiRunStatus::Running, 55, 1);
+        event.step_label = Some("转存到夸克".to_owned());
+        event.message = Some("正在转存第 2 / 3 集".to_owned());
+        event.items = vec![guyu_api::EpisodeItem {
+            episode: 1,
+            status: ItemStatus::Done,
+            error: None,
+        }];
+
+        assert!(apply_event_to_runs(&mut runs, &event));
+        assert_eq!(runs[0].progress, 55);
+        assert_eq!(runs[0].step_label, "转存到夸克");
+        assert_eq!(runs[0].items.len(), 1);
+        assert_eq!(runs[0].items[0].state, RunItemState::Done);
+
+        // 未知任务不新建运行。
+        let mut unknown = guyu_api::TaskEvent::new("missing", ApiRunStatus::Running, 0, 1);
+        unknown.step_label = None;
+        assert!(!apply_event_to_runs(&mut runs, &unknown));
+        assert_eq!(runs.len(), 1);
     }
 
     #[test]

@@ -122,6 +122,12 @@ pub struct StudioApp {
     pub bootstrap_data: bool,
     /// 点播提交中的提示；为空表示空闲。
     pub demanding: Option<String>,
+    /// 最近一次从宿主读到的任务，事件到达后据此重新聚合媒体。
+    pub host_tasks: Vec<guyu_api::TaskRow>,
+    /// 事件流是否在线。
+    pub events_live: bool,
+    /// 事件流派次：换连接后旧流派的事件会被丢弃。
+    pub event_generation: u64,
     /// 当前会话的客户端；连接成功后才有。
     pub client: Option<guyu_client::Client>,
     /// 当前连接的展示名与地址，用于顶栏与状态提示。
@@ -220,6 +226,9 @@ impl StudioApp {
             connected: false,
             bootstrap_data: false,
             demanding: None,
+            host_tasks: Vec::new(),
+            events_live: false,
+            event_generation: 0,
             client: None,
             connection: None,
             connect: ConnectForm {
@@ -953,6 +962,7 @@ impl StudioApp {
                         app.connection = Some((display_name, server));
                         app.connect.status = None;
                         app.apply_tasks(tasks);
+                        app.start_event_stream(cx);
 
                         let (width, height) =
                             super::login::app_window_size(super::platform::Platform::current());
@@ -972,6 +982,72 @@ impl StudioApp {
         .detach();
     }
 
+    /// 订阅宿主的任务事件流，把进度推给界面。
+    ///
+    /// 连接断开后不再自动重连：界面会把事件流状态标为断开，用户重新连接即可。
+    /// 这条流只补丁已有运行，不新建运行，避免事件与列表数据打架。
+    pub fn start_event_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let generation = self.event_generation + 1;
+        self.event_generation = generation;
+        self.events_live = true;
+
+        cx.spawn(async move |this, cx| {
+            let mut subscription = match client.subscribe_tasks().await {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        if app.event_generation == generation {
+                            app.events_live = false;
+                            app.notice = Some(format!("事件流连接失败：{error}"));
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    return;
+                }
+            };
+
+            loop {
+                match subscription.next().await {
+                    Ok(event) => {
+                        let applied = this
+                            .update(cx, |app, cx| {
+                                // 换过连接后，旧流的事件必须丢弃。
+                                if app.event_generation != generation {
+                                    return false;
+                                }
+                                let applied =
+                                    super::adapter::apply_event_to_runs(&mut app.runs, &event);
+                                if applied {
+                                    app.media = super::adapter::media_from_tasks(&app.host_tasks);
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !applied {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        this.update(cx, |app, cx| {
+                            if app.event_generation == generation {
+                                app.events_live = false;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 用宿主返回的任务替换界面数据。
     ///
     /// 宿主还没有媒体实体，这里先把任务聚合成媒体；等 `/api/v1/media/*` 就绪后
@@ -980,6 +1056,7 @@ impl StudioApp {
         self.media = super::adapter::media_from_tasks(&tasks);
         self.runs = super::adapter::runs_from_tasks(&tasks);
         self.bootstrap_data = self.media.is_empty() && self.runs.is_empty();
+        self.host_tasks = tasks;
     }
 
     /// 处理搜索命令：已打开则收起，未打开则打开。
