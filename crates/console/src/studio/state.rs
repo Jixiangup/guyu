@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use gpui_kit::{AppContext as _, Context, Entity, FocusHandle, Window, base::input::InputState};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, Window, base::input::InputState,
+};
 use guyu_ui::{Appearance, GuyuTheme};
 
 use super::{
@@ -116,6 +118,10 @@ pub struct StudioApp {
     pub theme: GuyuTheme,
     /// 是否已连接宿主。
     pub connected: bool,
+    /// 当前会话的客户端；连接成功后才有。
+    pub client: Option<guyu_client::Client>,
+    /// 当前连接的展示名与地址，用于顶栏与状态提示。
+    pub connection: Option<(String, String)>,
     /// 登录表单。
     pub connect: ConnectForm,
     /// 全部媒体。
@@ -197,9 +203,19 @@ impl StudioApp {
 
         let focus_handle = cx.focus_handle();
 
+        // 开发辅助：预填登录信息，便于本机联调与截图，不改变正常启动路径。
+        if let Ok(text) = std::env::var("GUYU_STUDIO_SERVER") {
+            server.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        }
+        if let Ok(text) = std::env::var("GUYU_STUDIO_KEY") {
+            key.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        }
+
         let mut app = Self {
             theme: GuyuTheme::dark(),
             connected: false,
+            client: None,
+            connection: None,
             connect: ConnectForm {
                 server,
                 key,
@@ -297,6 +313,11 @@ impl StudioApp {
                 },
             )
             .detach();
+        }
+
+        // 开发辅助：带地址与 Key 启动时自动发起一次连接，用于本机联调。
+        if std::env::var_os("GUYU_STUDIO_AUTOCONNECT").is_some() {
+            app.connect(window, cx);
         }
 
         app
@@ -707,73 +728,146 @@ impl StudioApp {
             .collect()
     }
 
-    /// 登录：校验表单并切到主界面。
-    pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let server = self.connect.server.read(cx).value().to_string();
-        let key = self.connect.key.read(cx).value().to_string();
-        let server = server.trim().to_owned();
-        let key = key.trim().to_owned();
+    /// 校验表单里的地址与 Key，返回 `(server, key, name)`。
+    fn connect_inputs(&self, cx: &App) -> Result<(String, String, String), String> {
+        let server = self.connect.server.read(cx).value().trim().to_owned();
+        let key = self.connect.key.read(cx).value().trim().to_owned();
+        let name = self.connect.name.read(cx).value().trim().to_owned();
 
-        let message = if server.is_empty() {
-            Some("请输入服务器地址".to_owned())
-        } else if !(server.starts_with("http://") || server.starts_with("https://")) {
-            Some("服务器地址需要以 http:// 或 https:// 开头".to_owned())
-        } else if key.is_empty() {
-            Some("请输入 API Key".to_owned())
-        } else {
-            None
-        };
-
-        if let Some(message) = message {
-            self.connect.status = Some(ConnectStatus { ok: false, message });
-            self.connect.busy = false;
-            cx.notify();
-            return;
+        if server.is_empty() {
+            return Err("请输入服务器地址".to_owned());
         }
+        if !(server.starts_with("http://") || server.starts_with("https://")) {
+            return Err("服务器地址需要以 http:// 或 https:// 开头".to_owned());
+        }
+        if key.is_empty() {
+            return Err("请输入 API Key".to_owned());
+        }
+        Ok((server, key, name))
+    }
+
+    /// 测试连接：只验证地址与凭据，不进入主界面。
+    pub fn test_connection(&mut self, cx: &mut Context<Self>) {
+        let (server, key, _) = match self.connect_inputs(cx) {
+            Ok(inputs) => inputs,
+            Err(message) => {
+                self.connect.status = Some(ConnectStatus { ok: false, message });
+                self.connect.busy = false;
+                cx.notify();
+                return;
+            }
+        };
 
         self.connect.busy = true;
         self.connect.status = None;
         cx.notify();
 
-        // 首版直接进入主界面：真实实现里这里换成 guyu-client 的握手请求。
-        self.connect.busy = false;
-        self.connect.status = None;
-        self.connected = true;
-        self.route = Route::Theater;
+        let client = match guyu_client::Client::new(&server, &key) {
+            Ok(client) => client,
+            Err(error) => {
+                self.connect.busy = false;
+                self.connect.status = Some(ConnectStatus {
+                    ok: false,
+                    message: format!("连接参数不合法：{error}"),
+                });
+                cx.notify();
+                return;
+            }
+        };
 
-        let (width, height) = super::login::app_window_size(super::platform::Platform::current());
-        window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
-        self.toast("已连接宿主", window, cx);
+        cx.spawn(async move |this, cx| {
+            let result = client.list_tasks().await;
+            this.update(cx, |app, cx| {
+                app.connect.busy = false;
+                app.connect.status = Some(match result {
+                    Ok(tasks) => ConnectStatus {
+                        ok: true,
+                        message: format!("连接正常 · 宿主返回 {} 条任务", tasks.len()),
+                    },
+                    Err(error) => ConnectStatus {
+                        ok: false,
+                        message: format!("连接失败：{error}"),
+                    },
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    /// 处理键盘命令。返回 `true` 表示已消费。
+    /// 连接：验证通过后保存客户端并进入主界面。
+    pub fn connect(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (server, key, name) = match self.connect_inputs(cx) {
+            Ok(inputs) => inputs,
+            Err(message) => {
+                self.connect.status = Some(ConnectStatus { ok: false, message });
+                self.connect.busy = false;
+                cx.notify();
+                return;
+            }
+        };
+
+        let client = match guyu_client::Client::new(&server, &key) {
+            Ok(client) => client,
+            Err(error) => {
+                self.connect.status = Some(ConnectStatus {
+                    ok: false,
+                    message: format!("连接参数不合法：{error}"),
+                });
+                self.connect.busy = false;
+                cx.notify();
+                return;
+            }
+        };
+
+        self.connect.busy = true;
+        self.connect.status = None;
+        cx.notify();
+
+        let display_name = if name.is_empty() {
+            server.clone()
+        } else {
+            name
+        };
+
+        cx.spawn(async move |this, cx| {
+            // 用一次真实请求确认宿主可达；失败留在登录页并保留输入。
+            let result = client.list_tasks().await;
+            this.update_in(cx, |app, window, cx| {
+                app.connect.busy = false;
+                match result {
+                    Ok(_) => {
+                        app.connected = true;
+                        app.route = Route::Theater;
+                        app.client = Some(client);
+                        app.connection = Some((display_name, server));
+                        app.connect.status = None;
+
+                        let (width, height) =
+                            super::login::app_window_size(super::platform::Platform::current());
+                        window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+                    }
+                    Err(error) => {
+                        app.connect.status = Some(ConnectStatus {
+                            ok: false,
+                            message: format!("连接失败：{error}"),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 处理搜索命令：已打开则收起，未打开则打开。
     pub fn handle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Overlay::Search) {
             self.overlay = Overlay::None;
         } else {
             self.open_search(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
-    pub fn dismiss_layer(&mut self) -> bool {
-        if !matches!(self.overlay, Overlay::None) {
-            self.overlay = Overlay::None;
-            return true;
-        }
-        if !matches!(self.route, Route::Theater) {
-            self.route = Route::Theater;
-            return true;
-        }
-        false
-    }
-
-    /// 关闭最上层浮层，并把焦点还给根视图。
-    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dismissed_layer = self.dismiss_layer();
-        if dismissed_layer && matches!(self.overlay, Overlay::None) {
-            self.focus_handle.focus(window, cx);
         }
         cx.notify();
     }
@@ -804,6 +898,28 @@ impl StudioApp {
         if let Some(media_id) = media_id {
             self.open_media(&media_id, window, cx);
         }
+    }
+
+    /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
+    pub fn dismiss_layer(&mut self) -> bool {
+        if !matches!(self.overlay, Overlay::None) {
+            self.overlay = Overlay::None;
+            return true;
+        }
+        if !matches!(self.route, Route::Theater) {
+            self.route = Route::Theater;
+            return true;
+        }
+        false
+    }
+
+    /// 关闭最上层浮层，并把焦点还给根视图。
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dismissed_layer = self.dismiss_layer();
+        if dismissed_layer && matches!(self.overlay, Overlay::None) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
     }
 
     /// 显示一条短提示。首版只记录到状态，界面在底部状态栏展示。

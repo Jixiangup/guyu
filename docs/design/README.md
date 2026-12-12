@@ -6,6 +6,7 @@
 | 文件 | 界面 |
 | --- | --- |
 | `studio-login.png` | 登录窗口（920×600） |
+| `studio-login-error.png` | 登录失败：真实宿主返回 401，错误就地展示 |
 | `studio-theater.png` | 剧场：主视觉、追更中、待补齐、全部影片 |
 | `studio-library.png` | 片库：类型过滤与海报墙 |
 | `studio-detail.png` | 媒体详情：档案头、选集、演职员 |
@@ -31,6 +32,21 @@ GUYU_CONSOLE_WORKBENCH=1 cargo run -p console
 
 `GUYU_STUDIO_ROUTE`、`GUYU_STUDIO_OVERLAY`、`GUYU_STUDIO_THEME` 只在直接运行
 视图中生效，宿主的 HTTP 契约与生产入口不受影响。
+
+联调真实宿主时还有三个变量：`GUYU_STUDIO_SERVER` 与 `GUYU_STUDIO_KEY` 预填登录
+表单，`GUYU_STUDIO_AUTOCONNECT=1` 启动后立即发起一次连接。用它们可以一次性验证
+「登录 → 真实 `guyu-client` 请求 → 进入主界面」这条链路：
+
+```sh
+# 另一个终端先起宿主
+GUYU_API_KEY=local-demo-key-1234 GUYU_LISTEN_ADDR=127.0.0.1:5399 cargo run -p guyu
+
+# 控制台自动连接；换成错误的 Key 会看到就地报错
+GUYU_STUDIO_SERVER=http://127.0.0.1:5399 \
+GUYU_STUDIO_KEY=local-demo-key-1234 \
+GUYU_STUDIO_AUTOCONNECT=1 \
+cargo run -p console
+```
 
 ## 标题栏（桌面端）
 

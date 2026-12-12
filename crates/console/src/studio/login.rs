@@ -115,11 +115,7 @@ pub fn render(
                         .size(ButtonSize::Large)
                         .label("测试连接")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.connect.status = Some(crate::studio::state::ConnectStatus {
-                                ok: true,
-                                message: "连接正常 · 宿主 0.1.0 · abi 0.3.0".to_owned(),
-                            });
-                            cx.notify();
+                            this.test_connection(cx);
                         })),
                 )
                 .child(Button::new("connect-submit").size(ButtonSize::Large).label(
