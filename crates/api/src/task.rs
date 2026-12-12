@@ -291,6 +291,12 @@ pub struct TaskMetadata {
     /// 海报地址。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster_url: Option<String>,
+    /// 这批剧集所属的季号；电影或没有季时省略。
+    ///
+    /// 请求里没指定季时由元数据扩展按最新播出的季给出，创建任务时按它提交，
+    /// 多季剧才不会一直停在第 1 季。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u32>,
     /// 已播出的最新一集；电影或没有集数时省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_aired: Option<u32>,

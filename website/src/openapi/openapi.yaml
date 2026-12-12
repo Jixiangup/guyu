@@ -3088,6 +3088,10 @@ components:
           type: string
           format: uri
           description: 海报地址；控制台按固定尺寸渲染，失败时回退媒体类型图标。
+        season:
+          type: integer
+          minimum: 0
+          description: 这批剧集所属的季号；电影或没有季时省略。请求里没指定季时由扩展按最新播出的季给出。
         latest_aired:
           type: integer
           description: 已播出的最新一集；电影省略。

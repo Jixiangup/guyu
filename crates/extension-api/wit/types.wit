@@ -119,6 +119,11 @@ interface types {
     overview: option<string>,
     /// 海报地址。
     poster-url: option<string>,
+    /// 这批剧集所属的季号；电影为 0。
+    ///
+    /// 请求里没指定季时由扩展决定（取最新已播出的季），宿主按它标记任务与媒体，
+    /// 否则多季剧会被错标成第 1 季。
+    season: u32,
     /// 已播出的最新一集（累计集号）。
     latest-aired: option<u32>,
     /// 已播出的全部集号（升序）。

@@ -125,6 +125,8 @@ pub struct MediaInfo {
     pub year: Option<u32>,
     pub overview: Option<String>,
     pub poster_url: Option<String>,
+    /// 这批剧集所属的季号；电影为 0。请求没指定季时由扩展按最新播出的季给出。
+    pub season: u32,
     /// 已播出的最新一集（累计集号）；电影为空。
     pub latest_aired: Option<u32>,
     /// 已播出的全部集号，升序。

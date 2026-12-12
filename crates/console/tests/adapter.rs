@@ -41,6 +41,7 @@ fn task(title: &str, media_id: &str) -> TaskRow {
             year: Some(2024),
             overview: None,
             poster_url: None,
+            season: Some(1),
             latest_aired: Some(2),
             aired: vec![1, 2],
             error: None,

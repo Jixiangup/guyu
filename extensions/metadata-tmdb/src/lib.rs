@@ -222,6 +222,18 @@ pub fn resolve_title_season(query_season: Option<u32>, title: &str) -> (String, 
     (base, query_season.or(suffix_season).unwrap_or(1))
 }
 
+/// 目标季：请求里指定了就用指定的；没指定时取最新播出的那一季。
+///
+/// 多季动画（例如出到第 7 季的《武动乾坤》）如果一直退回第 1 季，界面上就永远
+/// 只能看到开播那一季。没有播出信息时再退回第 1 季。
+pub fn resolved_season(details: &Value, requested: Option<u32>) -> u32 {
+    requested.unwrap_or_else(|| {
+        last_episode_to_air(details)
+            .map(|(season, _)| season)
+            .unwrap_or(1)
+    })
+}
+
 /// 从搜索结果里挑出所有名称相关的剧，按相似度排序。
 ///
 /// 规则：名称（或原名）规范化后与剧名完全相等的优先，其次是包含剧名的；
@@ -468,6 +480,7 @@ fn no_match(kind: MediaKind, title: &str) -> MediaInfo {
         year: None,
         overview: None,
         poster_url: None,
+        season: 0,
         latest_aired: None,
         aired: Vec::new(),
     }
@@ -530,7 +543,8 @@ fn lookup_show(
     kind: MediaKind,
     overridden: Option<u64>,
 ) -> Result<MediaInfo, String> {
-    let (search_title, season) = resolve_title_season(query_season, title);
+    let (search_title, suffix_season) = split_season_suffix(title);
+    let requested = query_season.or(suffix_season);
     let (id, details) = match overridden {
         Some(id) => {
             let details = get_json(
@@ -556,7 +570,8 @@ fn lookup_show(
             if candidates.is_empty() {
                 return Ok(no_match(kind, title));
             }
-            // 同名剧既有真人版也有动画版：按名称相似度逐个核对，选中真正有这一季的那部。
+            // 指定了季就逐个核对，避免同名动画/真人版选错；没指定季时取名字最像的
+            // 一部，季号稍后交给「最新播出的季」。
             let mut chosen = None;
             let mut first: Option<(String, Value)> = None;
             for (id, name) in candidates.iter().take(SEASON_CANDIDATES) {
@@ -566,7 +581,8 @@ fn lookup_show(
                     &format!("/3/tv/{id}"),
                     &[("language", endpoint.language)],
                 )?;
-                if has_season(&details, season) {
+                let matches = requested.is_none_or(|season| has_season(&details, season));
+                if matches {
                     chosen = Some((*id, details));
                     break;
                 }
@@ -581,12 +597,15 @@ fn lookup_show(
                         .map(|(name, _)| name)
                         .unwrap_or_else(|| search_title.clone());
                     return Err(format!(
-                        "TMDb 上《{name}》没有第 {season} 季；可在 decision_params 里用 tmdb_id 指定剧集，或改为指定集号"
+                        "TMDb 上《{name}》没有第 {} 季；可在 decision_params 里用 tmdb_id 指定剧集，或改为指定集号",
+                        requested.unwrap_or(1)
                     ));
                 }
             }
         }
     };
+
+    let season = resolved_season(&details, requested);
     log::info(&format!(
         "metadata-tmdb：{search_title} → TMDb 剧集 {id}（第 {season} 季）"
     ));
@@ -594,6 +613,11 @@ fn lookup_show(
     let matched_title = text(&details, "name")
         .or_else(|| text(&details, "original_name"))
         .unwrap_or_else(|| title.to_string());
+    if requested.is_some() && !has_season(&details, season) {
+        return Err(format!(
+            "TMDb 上《{matched_title}》没有第 {season} 季；可在 decision_params 里用 tmdb_id 指定剧集，或改为指定集号"
+        ));
+    }
     let last = last_episode_to_air(&details);
     // 季列表里出现过但详情缺失（刚建季或接口抽风）时按「还没有已播出的集」处理，
     // 不要因为一个 404 让整个任务失败。
@@ -623,6 +647,7 @@ fn lookup_show(
         year: release_year(&details, "first_air_date"),
         overview: text(&details, "overview"),
         poster_url: poster_url(endpoint.image_base, &details),
+        season,
         latest_aired,
         aired,
     })
@@ -668,6 +693,7 @@ fn lookup_movie(
         year: release_year(&details, "release_date"),
         overview: text(&details, "overview"),
         poster_url: poster_url(endpoint.image_base, &details),
+        season: 0,
         latest_aired: None,
         aired: Vec::new(),
     })

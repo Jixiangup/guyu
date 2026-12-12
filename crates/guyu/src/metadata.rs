@@ -54,6 +54,7 @@ pub fn to_metadata(info: MediaInfo) -> TaskMetadata {
         year: info.year,
         overview: info.overview,
         poster_url: info.poster_url,
+        season: (info.season > 0).then_some(info.season),
         latest_aired: info.latest_aired,
         aired: info.aired,
         error: None,

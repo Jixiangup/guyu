@@ -2032,6 +2032,8 @@ impl StudioApp {
                 .map(|media_id| format!("{{\"tmdb_id\":{media_id}}}"))
         });
         let kind = selected.as_ref().map(|item| item.kind);
+        // 预览已经解析出「最新播出的季」时按它提交：多季剧不会又退回第 1 季。
+        let season = selected.as_ref().and_then(|item| item.metadata.season);
         // 片名可能相同、版本不同（电视剧/动画/电影）：幂等键必须把版本算进去，
         // 否则第二个版本会撞上同一个键，被宿主当成「同键不同请求」拒绝（409）。
         let key = self.create_key(&title);
@@ -2044,7 +2046,7 @@ impl StudioApp {
                 title: title.clone(),
                 kind,
                 episodes: Vec::new(),
-                season: None,
+                season,
                 decision_strategy: None,
                 share_url: None,
                 decision_params,
@@ -2171,8 +2173,8 @@ impl StudioApp {
 
     /// 这个版本是否已经在剧场里。
     ///
-    /// 同名、同类型、年份也对得上（双方都有年份时）就算同一部；这些版本不再
-    /// 单独提供「创建点播」，只保留上面的片库条目（详情页里有点播入口）。
+    /// 同名、同类型、年份对得上（双方都有年份时），并且**季号一致**才算同一部；
+    /// 同一部剧的新一季（例如动画第 7 季）仍然要给创建入口。
     fn version_in_theater(&self, item: &PreviewMatch) -> bool {
         self.media.iter().any(|media| {
             media.title == item.metadata.matched_title
@@ -2180,6 +2182,13 @@ impl StudioApp {
                 && match (media.year, item.metadata.year) {
                     (Some(left), Some(right)) => left == right,
                     _ => true,
+                }
+                && match item.metadata.season {
+                    Some(season) => {
+                        media.seasons.is_empty()
+                            || media.seasons.iter().any(|entry| entry.number == season)
+                    }
+                    None => true,
                 }
         })
     }
@@ -3188,6 +3197,9 @@ impl PreviewMatch {
         if let Some(year) = metadata.year {
             text.push_str(&format!(" · {year}"));
         }
+        if let Some(season) = metadata.season {
+            text.push_str(&format!(" · 第 {season} 季"));
+        }
         if let Some(latest) = metadata.latest_aired {
             text.push_str(&format!(" · 更新至第 {latest} 集"));
         }
@@ -3318,6 +3330,10 @@ fn media_subtitle(media: &Media) -> String {
         parts.push(year.to_string());
     }
     parts.push(media.kind.label().to_owned());
+    // 多季剧按季分开入库：副标题写清是第几季，避免同名条目分不清。
+    if let Some(season) = media.seasons.first() {
+        parts.push(format!("第 {} 季", season.number));
+    }
     parts.join(" · ")
 }
 

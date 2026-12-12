@@ -2,9 +2,29 @@
 
 use guyu_metadata_tmdb::{
     Credential, aired_episodes, credential, has_season, last_episode_to_air, normalize, pick_show,
-    pick_shows, resolve_title_season, split_season_suffix,
+    pick_shows, resolve_title_season, resolved_season, split_season_suffix,
 };
 use serde_json::json;
+
+/// 没指定季时跟着「最新播出的季」走，避免多季剧永远停在第 1 季。
+#[test]
+fn unspecified_season_follows_the_latest_aired_season() {
+    let details = json!({
+        "last_episode_to_air": {"season_number": 7, "episode_number": 3},
+        "seasons": [
+            {"season_number": 1, "episode_count": 12},
+            {"season_number": 7, "episode_count": 24},
+            {"season_number": 8, "episode_count": 0}
+        ]
+    });
+    assert_eq!(resolved_season(&details, None), 7);
+    assert_eq!(resolved_season(&details, Some(2)), 2, "显式指定季优先");
+    assert_eq!(
+        resolved_season(&json!({}), None),
+        1,
+        "没有播出信息时退回第 1 季"
+    );
+}
 
 #[test]
 fn pick_shows_ranks_same_name_versions_and_checks_seasons() {

@@ -231,6 +231,7 @@ macro_rules! define_conversions {
                     year: v.year,
                     overview: v.overview,
                     poster_url: v.poster_url,
+                    season: v.season,
                     latest_aired: v.latest_aired,
                     aired: v.aired,
                 }
@@ -246,6 +247,7 @@ macro_rules! define_conversions {
                     year: v.year,
                     overview: v.overview,
                     poster_url: v.poster_url,
+                    season: v.season,
                     latest_aired: v.latest_aired,
                     aired: v.aired,
                 }

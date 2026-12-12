@@ -1406,7 +1406,7 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
             );
             assert_eq!(
                 create.subtitle(),
-                "电视剧 · tmdb · 2023 · 更新至第 30 集",
+                "电视剧 · tmdb · 2023 · 第 3 季 · 更新至第 30 集",
                 "副标题要带版本、数据源、年份和更新进度"
             );
             assert_eq!(
@@ -1661,6 +1661,7 @@ fn matched_metadata(poster_url: Option<&str>) -> guyu_api::TaskMetadata {
         year: Some(2023),
         overview: Some("2007 年，地球基础科学出现异常扰动。".to_owned()),
         poster_url: poster_url.map(str::to_owned),
+        season: Some(3),
         latest_aired: Some(30),
         aired: (1..=30).collect(),
         error: None,
