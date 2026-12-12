@@ -7,7 +7,9 @@
 
 use console::studio::{
     platform::{Platform, WindowControls},
-    state::{Overlay, Preset, Route, SessionPayload, StudioApp},
+    state::{
+        Overlay, PendingAction, Preset, PreviewState, Route, SearchItem, SessionPayload, StudioApp,
+    },
 };
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
@@ -1081,8 +1083,8 @@ async fn grant_dialog_blocks_http_fetch_without_configured_hosts(cx: &mut TestAp
             editor
                 .error
                 .as_deref()
-                .is_some_and(|error| error.contains("先")),
-            "应提示先配置地址：{:?}",
+                .is_some_and(|error| error.contains("去配置")),
+            "应提示先去配置地址：{:?}",
             editor.error
         );
     });
@@ -1336,8 +1338,142 @@ async fn search_items_expose_role_and_name(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。
+/// 搜索列表要带上 TMDb 海报：片库条目用自己的海报，创建项用预查结果的海报。
 #[gpui_kit::test]
+async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            // 空搜索词列出片库条目；演示数据没有海报，退回占位。
+            app.query.clear();
+            for item in app.search_items() {
+                assert_eq!(item.poster_url(), None, "演示数据没有海报地址");
+            }
+
+            app.query = "三体".to_owned();
+            app.preview = PreviewState::Ready(Box::new(matched_metadata(Some(
+                "https://image.tmdb.org/t/p/w342/q2sNliRi4j0ncXKUO1x0MldR20A.jpg",
+            ))));
+            let items = app.search_items();
+            let create = items
+                .iter()
+                .find(|item| matches!(item, SearchItem::Create { .. }))
+                .expect("输入片名必须给出创建项");
+            assert_eq!(
+                create.poster_url(),
+                Some("https://image.tmdb.org/t/p/w342/q2sNliRi4j0ncXKUO1x0MldR20A.jpg"),
+                "创建项要用预查结果里的海报"
+            );
+            assert_eq!(
+                create.subtitle(),
+                "tmdb · 2023 · 更新至第 30 集",
+                "副标题要带数据源、年份和更新进度"
+            );
+        });
+    });
+}
+
+/// 授权弹层的「去配置」：打开配置、保留挂起操作；关掉配置则放弃挂起。
+#[gpui_kit::test]
+async fn blocked_grant_offers_configuration_and_keeps_the_pending_action(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.extensions.installed = vec![search_extension()];
+            app.extensions.grants.clear();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_grants_dialog("search-pansou", cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.pending_action = Some(PendingAction::CreateTask);
+            assert!(
+                app.grant_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.blocked)
+            );
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.configure_blocked_extension(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.grant_editor.is_none(), "授权层应先关掉");
+        assert!(
+            matches!(app.overlay, Overlay::ExtensionConfig(ref name) if name == "search-pansou"),
+            "应打开这个扩展的配置弹层"
+        );
+        assert_eq!(
+            app.pending_action,
+            Some(PendingAction::CreateTask),
+            "配置保存后要能回到授权并继续原操作"
+        );
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| app.close_extension_config(cx));
+    });
+    cx.update(|cx| {
+        assert!(
+            app.read(cx).pending_action.is_none(),
+            "直接关掉配置应放弃挂起的操作"
+        );
+    });
+}
+
+/// 一份匹配成功的元数据，供海报相关测试复用。
+fn matched_metadata(poster_url: Option<&str>) -> guyu_api::TaskMetadata {
+    guyu_api::TaskMetadata {
+        status: guyu_api::MetadataStatus::Matched,
+        source: "tmdb".to_owned(),
+        media_id: "204541".to_owned(),
+        matched_title: "三体".to_owned(),
+        year: Some(2023),
+        overview: Some("2007 年，地球基础科学出现异常扰动。".to_owned()),
+        poster_url: poster_url.map(str::to_owned),
+        latest_aired: Some(30),
+        aired: (1..=30).collect(),
+        error: None,
+    }
+}
+
+/// 幂等键必须是可见 ASCII：中文片名直接拼进去会被客户端拒绝。
+#[test]
+fn idempotency_keys_are_visible_ascii_and_stable() {
+    let key = console::studio::state::idempotency_key("studio-title", &["三体"]);
+    assert!(
+        key.bytes().all(|byte| byte.is_ascii_graphic()),
+        "幂等键只能由可见 ASCII 组成：{key}"
+    );
+    assert!(key.len() <= 255, "幂等键不能超过 255 个字符：{key}");
+    // 宿主实测能接受这个键（201），留一个固定值防止摘要算法被无意改掉。
+    assert_eq!(key, "studio-title-70035183f8a4fc65");
+    assert_eq!(
+        key,
+        console::studio::state::idempotency_key("studio-title", &["三体"]),
+        "同一输入必须得到同一个键，重试才会幂等"
+    );
+    assert_ne!(
+        key,
+        console::studio::state::idempotency_key("studio-title", &["三休"]),
+        "不同片名不能共用一个键"
+    );
+}
+
+/// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。#[gpui_kit::test]
 async fn poster_tiles_are_real_buttons(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {

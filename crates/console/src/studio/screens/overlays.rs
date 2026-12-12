@@ -2,7 +2,8 @@
 
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, TextField};
 
@@ -62,6 +63,53 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         )
 }
 
+/// 搜索行的缩略图：有海报就显示海报，否则退回标题首字占位。
+///
+/// 图片绝对定位盖在占位块上：加载中或加载失败时，占位仍然可见，不会出现空白格子。
+fn search_thumb(item: &SearchItem, theme: &guyu_ui::GuyuTheme) -> gpui_kit::AnyElement {
+    let colors = theme.tokens.colors;
+    let placeholder = match item {
+        SearchItem::Open { title, .. } => title
+            .chars()
+            .next()
+            .map(|first| first.to_string())
+            .unwrap_or_default(),
+        SearchItem::Create { .. } => "+".to_owned(),
+    };
+
+    div()
+        .w(px(36.))
+        .h(px(54.))
+        .flex_shrink_0()
+        .relative()
+        .rounded(px(6.))
+        .overflow_hidden()
+        .bg(colors.surface)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(13.))
+        .child(placeholder)
+        .when_some(item.poster_url().map(str::to_owned), |tile, url| {
+            tile.child(
+                gpui_kit::img(url)
+                    .absolute()
+                    .inset_0()
+                    .object_fit(gpui_kit::ObjectFit::Cover),
+            )
+        })
+        .into_any_element()
+}
+
+/// 简介太长时截断，避免把弹层撑高。
+fn clip_text(text: &str, max_chars: usize) -> String {
+    let mut clipped: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        clipped.push('…');
+    }
+    clipped
+}
+
 fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
@@ -108,24 +156,7 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                         } else {
                             theme.status.accent.alpha(0.)
                         })
-                        .child(
-                            div()
-                                .size(px(34.))
-                                .rounded(px(7.))
-                                .bg(colors.surface)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(13.))
-                                .child(match item {
-                                    SearchItem::Open { title, .. } => title
-                                        .chars()
-                                        .next()
-                                        .map(|first| first.to_string())
-                                        .unwrap_or_default(),
-                                    SearchItem::Create { .. } => "+".to_owned(),
-                                }),
-                        )
+                        .child(search_thumb(item, &theme))
                         .child(
                             div()
                                 .flex()
@@ -214,15 +245,45 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 if let Some(latest) = metadata.latest_aired {
                     detail.push_str(&format!(" · 更新至第 {latest} 集"));
                 }
+                let poster = metadata
+                    .poster_url
+                    .clone()
+                    .filter(|url| !url.trim().is_empty());
+                let overview = metadata
+                    .overview
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| clip_text(text.trim(), 120));
+
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
+                    .items_start()
+                    .gap(px(12.))
+                    .when_some(poster, |row, url| {
+                        row.child(
+                            div()
+                                .w(px(56.))
+                                .h(px(84.))
+                                .flex_shrink_0()
+                                .relative()
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .bg(colors.surface)
+                                .child(
+                                    gpui_kit::img(url)
+                                        .absolute()
+                                        .inset_0()
+                                        .object_fit(gpui_kit::ObjectFit::Cover),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(4.))
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -233,7 +294,15 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                                     .text_size(px(10.5))
                                     .text_color(colors.muted_foreground)
                                     .child(detail),
-                            ),
+                            )
+                            .when_some(overview, |column, overview| {
+                                column.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(colors.muted_foreground)
+                                        .child(overview),
+                                )
+                            }),
                     )
                     .into_any_element()
             }
@@ -1047,7 +1116,7 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                         div()
                             .text_size(px(10.5))
                             .text_color(theme.status.parked)
-                            .child("地址还没配置：批准范围来自扩展的地址，先到扩展页填写并保存"),
+                            .child("地址还没配置：点下面的「去配置」填写并保存"),
                     )
                 })
         }));
@@ -1115,6 +1184,17 @@ fn extension_grants_dialog(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                         .child("批准记录保存在宿主；可以随时改回"),
                 )
                 .child(div().flex_1())
+                .when(editor.blocked, |footer| {
+                    footer.child(
+                        Button::new("grant-configure")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Medium)
+                            .label("去配置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.configure_blocked_extension(window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("grant-decline")
                         .variant(ButtonVariant::Ghost)

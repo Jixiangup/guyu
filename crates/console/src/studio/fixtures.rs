@@ -29,6 +29,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("City of the Mist".to_owned()),
             year: Some(2024),
             source: "TMDb".to_owned(),
+            poster_url: None,
             overview: Some(
                 "一场持续四十年的浓雾笼罩着港口城市。失踪的灯塔守夜人、不肯离港的货轮，以及一位只在雾天出现的少女，把三代人的秘密串在一起。\n\n故事的起点是 1984 年的那场海难。守夜人林叙在最后一班渡轮上留下了一本没有署名的航海日志，四十年后，他的孙女在整理遗物时发现，日志里记录的潮汐与今日的雾天完全吻合。\n\n随着调查深入，她遇到了一位自称见过「雾中少女」的老船工，也发现整座城市的排水系统在四十年前被悄悄改道——那些被藏起来的隧道，通向一个不该存在的码头。".to_owned(),
             ),
@@ -83,6 +84,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("Beyond the Orbit".to_owned()),
             year: Some(2023),
             source: "TMDb".to_owned(),
+            poster_url: None,
             overview: Some(
                 "一名轨道维修工在报废卫星里发现了一段不属于任何人的录音，随后整座空间站开始重复同一天。".to_owned(),
             ),
@@ -109,6 +111,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("Rain on the Long Street".to_owned()),
             year: Some(2021),
             source: "TMDb".to_owned(),
+            poster_url: None,
             // 故意留空：验证简介缺失时的降级文案
             overview: None,
             seasons: Vec::new(),
@@ -132,6 +135,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("Garden of Machines".to_owned()),
             year: Some(2025),
             source: "TMDb".to_owned(),
+            poster_url: None,
             overview: Some(
                 "在最后一座会呼吸的城市里，修理工和一台拒绝报废的园艺机器人一起寻找种子库。".to_owned(),
             ),
@@ -167,6 +171,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("Weekend Kitchen".to_owned()),
             year: Some(2025),
             source: "TMDb".to_owned(),
+            poster_url: None,
             overview: Some("六位从不下厨的嘉宾，用一个周末的时间为彼此做一顿饭。".to_owned()),
             seasons: vec![Season {
                 number: 1,
@@ -199,6 +204,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("The Long Wind Ferry".to_owned()),
             year: Some(2020),
             source: "TMDb".to_owned(),
+            poster_url: None,
             overview: Some("渡口、铁路与两代摆渡人，一条江上的七十年。".to_owned()),
             seasons: vec![Season {
                 number: 1,
@@ -236,6 +242,7 @@ pub fn media() -> Vec<Media> {
             original_title: Some("Latitude 30".to_owned()),
             year: Some(2022),
             source: "TMDb".to_owned(),
+            poster_url: None,
             overview: Some("沿着北纬三十度线的一次公路纪录：气候、城市与留下来的人。".to_owned()),
             seasons: vec![Season {
                 number: 1,

@@ -80,6 +80,7 @@ fn media_from_record(record: &MediaRecord) -> Media {
         year: record.year,
         source: record.source.clone(),
         overview: record.overview.clone(),
+        poster_url: record.poster_url.clone(),
         seasons,
         // 是否入库由任务的发布结果决定，`apply_runs` 会补上。
         in_library: false,

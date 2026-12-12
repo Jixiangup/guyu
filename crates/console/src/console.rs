@@ -27,6 +27,10 @@ pub fn run_desktop() {
         .with_assets(assets::ConsoleAssets::new(""))
         .run(|cx| {
             gpui_kit::init(cx);
+            // 海报等远程图片走 reqwest；装不上只影响图片，不影响其它功能。
+            if let Err(error) = studio::image_client::install(cx) {
+                tracing::warn!(%error, "安装图片下载客户端失败，海报将无法显示");
+            }
             studio::run(cx);
         });
 }

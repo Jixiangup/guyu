@@ -235,6 +235,8 @@ pub struct Media {
     pub source: String,
     /// 简介。
     pub overview: Option<String>,
+    /// 海报地址；没有元数据或数据源没给图时为空。
+    pub poster_url: Option<String>,
     /// 季列表；电影为空。
     pub seasons: Vec<Season>,
     /// 是否已在媒体库出现。

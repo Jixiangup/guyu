@@ -6,6 +6,7 @@
 pub mod adapter;
 pub mod fixtures;
 pub mod home;
+pub mod image_client;
 pub mod login;
 pub mod model;
 pub mod platform;

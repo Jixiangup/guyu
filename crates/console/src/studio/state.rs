@@ -183,6 +183,8 @@ pub struct StudioApp {
     pub grant_editor: Option<GrantEditor>,
     /// 等用户授权后要继续的操作。
     pub pending_action: Option<PendingAction>,
+    /// 从授权弹层跳去配置扩展：保存配置后重新读声明，再回到授权。
+    pub resume_after_reload: bool,
     /// 设置页数据：宿主配置与环境信息。
     pub settings: SettingsView,
     /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
@@ -337,6 +339,7 @@ impl StudioApp {
             extension_config: None,
             grant_editor: None,
             pending_action: None,
+            resume_after_reload: false,
             settings: SettingsView::default(),
             preview: PreviewState::Idle,
             preview_generation: 0,
@@ -492,6 +495,16 @@ impl StudioApp {
             app.connect(window, cx);
         }
 
+        // 开发辅助：预填搜索词，便于截图核对海报与匹配信息；配合
+        // `GUYU_STUDIO_SEARCH` 直接打开搜索台。
+        if let Ok(text) = std::env::var("GUYU_STUDIO_QUERY") {
+            app.search_input
+                .update(cx, |state, cx| state.set_value(text, window, cx));
+            if std::env::var_os("GUYU_STUDIO_SEARCH").is_some() {
+                app.overlay = Overlay::Search;
+            }
+        }
+
         app
     }
 
@@ -526,6 +539,10 @@ impl StudioApp {
         app.apply_snapshot(session.tasks, session.media);
         app.save_preferences(cx);
         app.start_event_stream(cx);
+        // 开发辅助：搜索词已在登录窗口预填，连上宿主后再发一次预查（这时才有客户端）。
+        if std::env::var_os("GUYU_STUDIO_QUERY").is_some() {
+            app.schedule_preview(cx);
+        }
         // 扩展列表与能力批准要提前拿到：调用扩展前的授权预检依赖它，
         // 否则「还没读过」会被当成「未授权」，每次操作都白弹一次授权层。
         app.reload_extensions(cx);
@@ -852,7 +869,15 @@ impl StudioApp {
                     force: false,
                 };
                 // 同一个点播请求内的多批任务共用带序号的幂等键，重试不会重复建任务。
-                let key = format!("studio-{media_id}-{season_number}-{index}-{total}");
+                let key = idempotency_key(
+                    "studio",
+                    &[
+                        &media_id,
+                        &season_number.to_string(),
+                        &index.to_string(),
+                        &total.to_string(),
+                    ],
+                );
                 match client.create_task(&request, Some(&key)).await {
                     Ok(row) => match client.start_task(&row.id).await {
                         Ok(started) => created.push(started),
@@ -1096,6 +1121,11 @@ impl StudioApp {
                             app.extensions.installed_error = None;
                             // 批准记录决定扩展能不能调用受控能力，装完就一起读。
                             app.load_grants(cx);
+                            // 从授权弹层跳去配置时，配置保存后会重新读一次声明：
+                            // 这时新地址才进入可批准范围，回到授权弹层继续。
+                            if std::mem::take(&mut app.resume_after_reload) {
+                                app.resume_pending(cx);
+                            }
                         }
                         Err(error) => {
                             app.extensions.installed_error = Some(describe_client_error(&error));
@@ -1503,6 +1533,8 @@ impl StudioApp {
                         app.extension_config = None;
                         // 地址类配置会成为 `http.fetch` 的可批准域名：保存后重新读声明，
                         // 授权弹层才能按新地址显示范围，否则批准永远被宿主判成空范围。
+                        // 如果是从授权弹层跳过来配置的，读完声明后回到授权。
+                        app.resume_after_reload = app.pending_action.is_some();
                         app.reload_extensions(cx);
                     }
                     Err(error) => {
@@ -1828,7 +1860,23 @@ impl StudioApp {
     pub fn close_extension_config(&mut self, cx: &mut Context<Self>) {
         self.extension_config = None;
         self.overlay = Overlay::None;
+        // 从授权弹层跳来配置又直接退出时，挂起的操作一并放弃。
+        self.pending_action = None;
+        self.resume_after_reload = false;
         cx.notify();
+    }
+
+    /// 授权弹层里「去配置」：关掉授权、打开该扩展的配置，挂起的操作保留。
+    ///
+    /// 保存配置后会重读声明并回到授权弹层，地址带来的域名这时才能被批准。
+    pub fn configure_blocked_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.grant_editor.as_ref() else {
+            return;
+        };
+        let extension = editor.extension.clone();
+        self.grant_editor = None;
+        self.overlay = Overlay::None;
+        self.open_extension_config(extension, window, cx);
     }
 
     /// 读取宿主配置。
@@ -1910,7 +1958,8 @@ impl StudioApp {
                 decision_params,
                 force: false,
             };
-            let key = format!("studio-title-{title}");
+            // 片名可能是中文，幂等键只能是可见 ASCII：按内容摘要生成，同一片名重试仍是同一个键。
+            let key = idempotency_key("studio-title", &[&title]);
             let result = match client.create_task(&request, Some(&key)).await {
                 Ok(row) => client
                     .start_task(&row.id)
@@ -1981,6 +2030,7 @@ impl StudioApp {
                 media_id: media.id.clone(),
                 title: media.title.clone(),
                 subtitle: media_subtitle(media),
+                poster_url: media.poster_url.clone(),
             })
             .collect();
 
@@ -1989,9 +2039,25 @@ impl StudioApp {
             items.push(SearchItem::Create {
                 title: self.preview_title(raw),
                 subtitle: self.preview_subtitle(),
+                poster_url: self.preview_poster(),
             });
         }
         items
+    }
+
+    /// 预查结果里的海报地址；没匹配到或数据源没给图时为空。
+    fn preview_poster(&self) -> Option<String> {
+        match &self.preview {
+            PreviewState::Ready(metadata)
+                if metadata.status == guyu_api::MetadataStatus::Matched =>
+            {
+                metadata
+                    .poster_url
+                    .clone()
+                    .filter(|url| !url.trim().is_empty())
+            }
+            _ => None,
+        }
     }
 
     /// 「创建」这一条要提交的片名：优先用预查匹配到的标题。
@@ -2008,6 +2074,8 @@ impl StudioApp {
     }
 
     /// 「创建」这一条的副标题：说明会按哪条元数据入库。
+    ///
+    /// 标题里已经写了「创建点播」，这里只放数据源、年份和更新进度。
     fn preview_subtitle(&self) -> String {
         match &self.preview {
             PreviewState::Ready(metadata) => match metadata.status {
@@ -2019,17 +2087,15 @@ impl StudioApp {
                     if let Some(latest) = metadata.latest_aired {
                         text.push_str(&format!(" · 更新至第 {latest} 集"));
                     }
-                    format!("创建点播 · {text}")
+                    text
                 }
-                guyu_api::MetadataStatus::NoMatch => "创建点播 · 元数据源没有匹配".to_owned(),
-                guyu_api::MetadataStatus::NoExtension => {
-                    "创建点播 · 宿主没有安装元数据扩展".to_owned()
-                }
-                _ => "创建点播".to_owned(),
+                guyu_api::MetadataStatus::NoMatch => "元数据源没有匹配".to_owned(),
+                guyu_api::MetadataStatus::NoExtension => "宿主没有安装元数据扩展".to_owned(),
+                _ => "正在查询元数据…".to_owned(),
             },
-            PreviewState::Loading => "创建点播 · 正在查询元数据…".to_owned(),
-            PreviewState::Failed(message) => format!("创建点播 · 元数据查询失败：{message}"),
-            PreviewState::Idle => "创建点播".to_owned(),
+            PreviewState::Loading => "正在查询元数据…".to_owned(),
+            PreviewState::Failed(message) => format!("元数据查询失败：{message}"),
+            PreviewState::Idle => "按片名创建，不依赖片库条目".to_owned(),
         }
     }
 
@@ -2615,6 +2681,8 @@ pub enum SearchItem {
         title: String,
         /// 副标题：原名、年份、类型。
         subtitle: String,
+        /// 海报地址；没有元数据或数据源没给图时为空。
+        poster_url: Option<String>,
     },
     /// 用当前输入创建点播。
     Create {
@@ -2622,6 +2690,8 @@ pub enum SearchItem {
         title: String,
         /// 副标题：匹配到的数据源信息，或「未匹配」。
         subtitle: String,
+        /// 预查匹配到的海报地址；没匹配到时为空。
+        poster_url: Option<String>,
     },
 }
 
@@ -2638,6 +2708,15 @@ impl SearchItem {
     pub fn subtitle(&self) -> &str {
         match self {
             Self::Open { subtitle, .. } | Self::Create { subtitle, .. } => subtitle,
+        }
+    }
+
+    /// 海报地址；列表里有图时按图显示，否则退回首字占位。
+    pub fn poster_url(&self) -> Option<&str> {
+        match self {
+            Self::Open { poster_url, .. } | Self::Create { poster_url, .. } => {
+                poster_url.as_deref()
+            }
         }
     }
 
@@ -2713,7 +2792,7 @@ impl GrantEditor {
                 .join("、")
         };
         Some(format!(
-            "{} 的访问范围来自{field}：先在扩展页填写并保存，再回来授权。",
+            "{} 的访问范围来自{field}：点「去配置」填写并保存，保存后会自动回到这里授权。",
             self.label
         ))
     }
@@ -2877,6 +2956,30 @@ pub fn describe_client_error(error: &guyu_client::ClientError) -> String {
 }
 
 /// 搜索结果的副标题：原名、年份与类型，空项自动省略。
+/// 生成幂等键：宿主只接受 1 到 255 个可见 ASCII 字符。
+///
+/// 片名等中文内容不能直接拼进键里（客户端会拒绝「幂等键须由 1 到 255 个可见
+/// ASCII 字符组成」），这里按 FNV-1a 64 位摘要压成十六进制；同一组输入总是得到
+/// 同一个键，重试仍然幂等。
+pub fn idempotency_key(prefix: &str, parts: &[&str]) -> String {
+    /// FNV-1a 64 位的 offset basis。
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    /// FNV-1a 64 位的素数。
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = OFFSET_BASIS;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        // 组分隔，避免 ("ab", "c") 与 ("a", "bc") 得到同一个键。
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{prefix}-{hash:016x}")
+}
+
 fn media_subtitle(media: &Media) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(original) = media
