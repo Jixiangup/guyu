@@ -13,6 +13,7 @@ pub mod screens;
 pub mod shell;
 pub mod snapshot;
 pub mod state;
+pub mod store;
 
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement,
@@ -23,6 +24,7 @@ use gpui_kit::{
 use guyu_ui::GuyuTheme;
 use platform::Platform;
 use state::StudioApp;
+use store::atomic_write;
 
 impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

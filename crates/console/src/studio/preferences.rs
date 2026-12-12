@@ -68,12 +68,9 @@ pub fn load_from(path: &std::path::Path) -> std::io::Result<Preferences> {
 ///
 /// 创建目录失败或写入失败时返回错误。
 pub fn save_to(path: &std::path::Path, preferences: &Preferences) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(preferences)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    std::fs::write(path, format!("{text}\n"))
+    super::atomic_write(path, &format!("{text}\n"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,12 +101,9 @@ fn write(preferences: &Preferences) -> std::io::Result<()> {
     let Some(path) = preferences_path() else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(preferences)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    std::fs::write(path, format!("{text}\n"))
+    super::atomic_write(&path, &format!("{text}\n"))
 }
 
 #[cfg(target_arch = "wasm32")]

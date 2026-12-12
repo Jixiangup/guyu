@@ -100,6 +100,9 @@ pub struct Snapshot {
     /// 按媒体 ID 索引的静态元数据。
     #[serde(default)]
     pub media: BTreeMap<String, MediaSnapshot>,
+    /// 上次载入是否失败。失败时下一次 `record` 必须重写，才能修好损坏的文件。
+    #[serde(skip)]
+    needs_rewrite: bool,
 }
 
 impl Snapshot {
@@ -109,8 +112,11 @@ impl Snapshot {
             Ok(Some(text)) => match serde_json::from_str(&text) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    warn!(%error, "元数据快照解析失败，按空快照处理");
-                    Self::default()
+                    warn!(%error, "元数据快照已损坏，按空快照处理并在下次写入时修复");
+                    Self {
+                        needs_rewrite: true,
+                        ..Self::default()
+                    }
                 }
             },
             Ok(None) => Self::default(),
@@ -132,10 +138,11 @@ impl Snapshot {
                 next.insert(entry.id.clone(), snapshot);
             }
         }
-        if next == self.media {
+        if next == self.media && !self.needs_rewrite {
             return;
         }
         self.media = next;
+        self.needs_rewrite = false;
         if let Err(error) = write(self) {
             warn!(%error, "元数据快照写入失败");
         }
@@ -148,6 +155,46 @@ impl Snapshot {
                 snapshot.fill_missing(entry);
             }
         }
+    }
+
+    /// 从指定路径载入快照，供测试与自定义位置使用。
+    ///
+    /// 内容损坏时返回空快照，并标记为需要重写。
+    ///
+    /// # Errors
+    ///
+    /// 文件存在但无法读取时返回错误。
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, std::io::Error> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(match serde_json::from_str(&text) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    warn!(%error, "元数据快照已损坏，按空快照处理并在下次写入时修复");
+                    Self {
+                        needs_rewrite: true,
+                        ..Self::default()
+                    }
+                }
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 把快照写到指定路径，供测试与自定义位置使用。
+    ///
+    /// # Errors
+    ///
+    /// 写入失败时返回错误。
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        super::atomic_write(path, &format!("{text}\n"))
+    }
+
+    /// 载入时是否发现文件损坏：为真时下一次 `record` 会强制重写。
+    pub fn needs_rewrite(&self) -> bool {
+        self.needs_rewrite
     }
 
     /// 快照里是否记录过这部媒体。
@@ -184,12 +231,9 @@ fn write(snapshot: &Snapshot) -> Result<(), std::io::Error> {
     let Some(path) = snapshot_path() else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(snapshot)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    std::fs::write(path, format!("{text}\n"))
+    super::atomic_write(&path, &format!("{text}\n"))
 }
 
 #[cfg(target_arch = "wasm32")]
