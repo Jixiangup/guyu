@@ -10,7 +10,7 @@ use super::{
     super::{
         model::{Media, Run, RunItemState},
         shell::run_pill,
-        state::{Overlay, StudioApp},
+        state::{Overlay, PreviewState, StudioApp},
     },
     detail::avatar,
 };
@@ -60,6 +60,89 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         )
 }
 
+/// 数据源预查：让用户先看到宿主匹配到了什么，再决定要不要点播。
+fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let status = theme.status;
+
+    let line = match &app.preview {
+        PreviewState::Idle => div().into_any_element(),
+        PreviewState::Loading => div()
+            .text_size(px(11.5))
+            .text_color(colors.muted_foreground)
+            .child("正在查询元数据源…")
+            .into_any_element(),
+        PreviewState::Failed(message) => div()
+            .text_size(px(11.5))
+            .text_color(status.danger)
+            .child(format!("元数据查询失败：{message}"))
+            .into_any_element(),
+        PreviewState::Ready(metadata) => match metadata.status {
+            guyu_api::MetadataStatus::Matched => {
+                let mut detail = format!(
+                    "{} · {}",
+                    metadata.source,
+                    metadata
+                        .year
+                        .map(|year| year.to_string())
+                        .unwrap_or_else(|| "年份未知".to_owned())
+                );
+                if let Some(latest) = metadata.latest_aired {
+                    detail.push_str(&format!(" · 更新至第 {latest} 集"));
+                }
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .child(format!("元数据匹配：{}", metadata.matched_title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(colors.muted_foreground)
+                                    .child(detail),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            guyu_api::MetadataStatus::NoMatch => div()
+                .text_size(px(11.5))
+                .text_color(colors.muted_foreground)
+                .child("元数据源没有匹配到这部剧")
+                .into_any_element(),
+            guyu_api::MetadataStatus::NoExtension => div()
+                .text_size(px(11.5))
+                .text_color(colors.muted_foreground)
+                .child("宿主没有安装元数据扩展，无法预查")
+                .into_any_element(),
+            _ => div()
+                .text_size(px(11.5))
+                .text_color(colors.muted_foreground)
+                .child("正在查询元数据源…")
+                .into_any_element(),
+        },
+    };
+
+    div()
+        .px(px(16.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .border_b_1()
+        .border_color(colors.border)
+        .child(div().flex_1().min_w_0().child(line))
+}
+
 fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
@@ -80,6 +163,7 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                 }))
                 .child(TextField::new("search-field", &app.search_input).height(44.)),
         )
+        .child(preview_row(app, cx))
         .child(div().h(px(1.)).bg(colors.border))
         .child(
             div()

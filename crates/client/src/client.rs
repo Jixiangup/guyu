@@ -37,12 +37,14 @@ use guyu_api::{
 pub use guyu_api::{
     Candidate, CatalogVersion, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
     ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
-    ExtensionSummary, Grant, InstallResult, MediaKind, MediaList, MediaRecord, MetadataStatus,
-    Page, Profile, PublishExtensionResult, ReloadExtensionsResult, RunStatus, StoreExtension,
-    TaskActions, TaskEvent, TaskMetadata, TaskRow,
+    ExtensionSummary, Grant, InstallResult, MediaKind, MediaList, MediaRecord,
+    MetadataPreviewRequest, MetadataStatus, Page, Profile, PublishExtensionResult,
+    ReloadExtensionsResult, RunStatus, StoreExtension, TaskActions, TaskEvent, TaskMetadata,
+    TaskRow,
 };
 
 const MEDIA_PATH: &str = "/api/v1/media";
+const METADATA_PREVIEW_PATH: &str = "/api/v1/metadata/preview";
 const TASKS_PATH: &str = "/api/v1/tasks";
 const EVENTS_PATH: &str = "/api/v1/events/stream";
 const EXTENSIONS_PATH: &str = "/api/v1/extensions";
@@ -207,6 +209,23 @@ impl Client {
             return Err(ClientError::InvalidTaskId);
         }
         request_json(self.request(Method::GET, self.url(&format!("{MEDIA_PATH}/{media_id}")))).await
+    }
+
+    /// 在创建任务之前预查一次元数据。
+    ///
+    /// 与任务元数据查询走同一条扩展调用，但不创建任务、不入队。
+    ///
+    /// # Errors
+    /// 请求失败、HTTP 状态异常或响应无法解析时返回错误。
+    pub async fn preview_metadata(
+        &self,
+        request: &MetadataPreviewRequest,
+    ) -> Result<TaskMetadata, ClientError> {
+        request_json(
+            self.request(Method::POST, self.url(METADATA_PREVIEW_PATH))
+                .json(request),
+        )
+        .await
     }
 
     /// 读取服务端默认排序下的前 20 条任务。

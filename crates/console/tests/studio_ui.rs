@@ -451,3 +451,52 @@ async fn successful_connect_persists_the_connection(cx: &mut TestAppContext) {
 
     std::fs::remove_dir_all(&home).ok();
 }
+
+/// 提示条必须可见且能关闭：之前 `notice` 根本没有渲染，用户看到的全是「没反应」。
+#[gpui_kit::test]
+async fn notice_bar_shows_and_dismisses(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.notice = Some("创建点播失败：宿主返回 HTTP 400".to_owned());
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("notice-dismiss", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert!(app.read(cx).notice.is_none(), "点「知道了」应关闭提示条");
+    });
+}
+
+/// 没有输入或没有连接时，搜索台不发起元数据预查。
+#[gpui_kit::test]
+async fn preview_stays_idle_without_input_or_client(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.query.clear();
+            app.schedule_preview(cx);
+            assert!(
+                matches!(app.preview, console::studio::state::PreviewState::Idle),
+                "空输入不应发起预查"
+            );
+
+            // 有输入但没有 client：同样不查，避免连不上宿主时反复报错。
+            app.query = "凡人修仙传".to_owned();
+            app.schedule_preview(cx);
+            assert!(
+                matches!(app.preview, console::studio::state::PreviewState::Idle),
+                "未连接时不应发起预查"
+            );
+        });
+    });
+}

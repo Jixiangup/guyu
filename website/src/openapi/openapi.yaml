@@ -122,6 +122,35 @@ paths:
                 $ref: '#/components/schemas/MediaList'
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /api/v1/metadata/preview:
+    post:
+      tags: [媒体]
+      operationId: previewMetadata
+      summary: 预查一次元数据
+      description: |
+        在创建任务之前看看数据源能匹配到什么。走的是与任务元数据查询相同的扩展调用，
+        但不创建任务、不入队，仅供界面展示与确认。
+
+        与 `GET /api/v1/media` 不同：这里查的是**数据源**（例如 TMDb），
+        后者返回的是宿主片库里已有的记录。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MetadataPreviewRequest'
+      responses:
+        '200':
+          description: 查询结果。查询状态见 `status`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskMetadata'
+        '400':
+          $ref: '#/components/responses/InvalidField'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /api/v1/media/{media_id}:
     get:
       tags: [媒体]
@@ -2905,6 +2934,16 @@ components:
           description: 当前速率，字节/秒；没有有效采样时省略。
         phase:
           $ref: '#/components/schemas/TransferPhase'
+
+    MetadataPreviewRequest:
+      x-rust-type: guyu_api::MetadataPreviewRequest
+      type: object
+      required: [title]
+      properties:
+        title: { type: string }
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        season: { type: integer, minimum: 1 }
 
     MediaList:
       x-rust-type: guyu_api::MediaList

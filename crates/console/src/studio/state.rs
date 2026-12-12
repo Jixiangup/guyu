@@ -162,6 +162,10 @@ pub struct StudioApp {
     pub bootstrap_data: bool,
     /// 点播提交中的提示；为空表示空闲。
     pub demanding: Option<String>,
+    /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
+    pub preview: PreviewState,
+    /// 预查的批次号：输入变化后旧结果直接丢弃。
+    pub preview_generation: u64,
     /// 最近一次从宿主读到的任务。
     pub host_tasks: Vec<guyu_api::TaskRow>,
     /// 最近一次从宿主读到的媒体；媒体由宿主持有，这里只是显示用的快照。
@@ -297,6 +301,8 @@ impl StudioApp {
             connected: false,
             bootstrap_data: false,
             demanding: None,
+            preview: PreviewState::Idle,
+            preview_generation: 0,
             host_tasks: Vec::new(),
             host_media: Vec::new(),
             events_live: false,
@@ -388,6 +394,8 @@ impl StudioApp {
             |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
                 app.query = app.search_input.read(cx).value().to_string();
                 app.search_index = 0;
+                // 输入停下后自动查一次数据源，让用户先看到匹配结果再决定点播。
+                app.schedule_preview(cx);
                 cx.notify();
             },
         )
@@ -935,6 +943,8 @@ impl StudioApp {
         .detach();
     }
 
+    /// 输入变化后预查一次元数据（防抖 350ms），不创建任务。
+    ///
     /// 用搜索台里的片名直接创建点播。
     ///
     /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
@@ -950,6 +960,20 @@ impl StudioApp {
             return;
         };
 
+        // 预查已经匹配到具体条目时把它的 ID 固定下来，避免创建后又匹配到别的片子。
+        let decision_params = match &self.preview {
+            PreviewState::Ready(metadata)
+                if metadata.status == guyu_api::MetadataStatus::Matched
+                    && !metadata.media_id.is_empty() =>
+            {
+                match metadata.media_id.parse::<u64>() {
+                    Ok(media_id) => Some(format!("{{\"tmdb_id\":{media_id}}}")),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+
         self.demanding = Some(format!("正在提交《{title}》…"));
         cx.notify();
 
@@ -961,7 +985,7 @@ impl StudioApp {
                 season: None,
                 decision_strategy: None,
                 share_url: None,
-                decision_params: None,
+                decision_params,
                 force: false,
             };
             let key = format!("studio-title-{title}");
@@ -983,7 +1007,8 @@ impl StudioApp {
                         app.toast(&format!("已提交《{title}》"), window, cx);
                     }
                     Err(error) => {
-                        app.notice = Some(format!("创建点播失败：{error}"));
+                        app.notice =
+                            Some(format!("创建点播失败：{}", describe_client_error(&error)));
                     }
                 }
                 cx.notify();
@@ -1327,6 +1352,54 @@ impl StudioApp {
         cx.notify();
     }
 
+    /// 用户看到的是「数据源匹配到了什么」，确认后才会真的点播，避免按错片子。
+    pub fn schedule_preview(&mut self, cx: &mut Context<Self>) {
+        let title = self.query.trim().to_owned();
+        let generation = self.preview_generation + 1;
+        self.preview_generation = generation;
+
+        if title.is_empty() {
+            self.preview = PreviewState::Idle;
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.preview = PreviewState::Idle;
+            cx.notify();
+            return;
+        };
+
+        self.preview = PreviewState::Loading;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            // 防抖：连续输入时只有最后一次真正发出请求。
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(350))
+                .await;
+
+            let request = guyu_api::MetadataPreviewRequest {
+                title: title.clone(),
+                kind: None,
+                season: None,
+            };
+            let result = client.preview_metadata(&request).await;
+
+            this.update(cx, |app, cx| {
+                if app.preview_generation != generation {
+                    return;
+                }
+                app.preview = match result {
+                    Ok(metadata) => PreviewState::Ready(Box::new(metadata)),
+                    Err(error) => PreviewState::Failed(describe_client_error(&error)),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 打开搜索台当前选中项。
     pub fn activate_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.overlay, Overlay::Search) {
@@ -1418,6 +1491,20 @@ impl StudioApp {
         self.notice = Some(message.to_owned());
         cx.notify();
     }
+}
+
+/// 搜索台的元数据预查状态。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PreviewState {
+    /// 没有输入或还没查。
+    #[default]
+    Idle,
+    /// 正在查数据源。
+    Loading,
+    /// 查到了结果（可能没有匹配）。
+    Ready(Box<guyu_api::TaskMetadata>),
+    /// 查询本身失败。
+    Failed(String),
 }
 
 /// 快捷选择预设。

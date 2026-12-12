@@ -178,6 +178,7 @@ impl AppState {
 pub fn router(app: AppState) -> Router {
     let api = Router::new()
         .route("/media", get(media::list_media))
+        .route("/metadata/preview", post(media::preview_metadata))
         .route("/media/{media_id}", get(media::get_media))
         .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
         .route("/tasks/batch-create", post(tasks::batch_create))

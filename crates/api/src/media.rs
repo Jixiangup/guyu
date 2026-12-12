@@ -115,3 +115,16 @@ pub struct MediaList {
     /// 当前页的媒体。
     pub items: Vec<MediaRecord>,
 }
+
+/// 元数据预查请求：在创建任务之前先看看数据源能匹配到什么。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataPreviewRequest {
+    /// 用户输入的片名。
+    pub title: String,
+    /// 媒体类型；缺省时由扩展按片名推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MediaKind>,
+    /// 目标季。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u32>,
+}

@@ -36,6 +36,8 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .bg(colors.background)
         .text_color(colors.foreground)
         .child(chrome(app, platform, cx))
+        // 提示条：操作结果与错误必须看得见，否则用户会以为「点了没反应」。
+        .children(notice_bar(app, cx))
         // 内容区是唯一的滚动所有层：页面自己不滚动，避免嵌套滚动。
         .child(
             div()
@@ -47,6 +49,44 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .child(div().w_full().max_w(px(1560.)).mx_auto().child(body)),
         )
         .children(overlay_layer(app, cx))
+}
+
+/// 顶部提示条：显示最近一次操作结果或错误，可手动关闭。
+fn notice_bar(app: &StudioApp, cx: &mut Context<StudioApp>) -> Option<impl IntoElement> {
+    let message = app.notice.clone()?;
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .flex_shrink_0()
+            .px(px(20.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(theme.status.accent)
+                    .child(message),
+            )
+            .child(
+                Button::new("notice-dismiss")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::XSmall)
+                    .label("知道了")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    })),
+            ),
+    )
 }
 
 /// 标题栏：桌面端把品牌、导航、操作与窗口控件放在同一条 52px 横条上。

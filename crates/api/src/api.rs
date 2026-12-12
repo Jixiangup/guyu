@@ -30,7 +30,10 @@ pub use extension::{
     ConfigValueType, ConsoleDecl, ExtensionAction, ExtensionDeclaration, Grant, HostFact,
     ManifestError, Profile, ProfileError, ProfileStep, authorize, resolve_config, validate_grant,
 };
-pub use media::{AiringInfo, AiringStatus, CastMember, MediaList, MediaRecord, SeasonRecord};
+pub use media::{
+    AiringInfo, AiringStatus, CastMember, MediaList, MediaRecord, MetadataPreviewRequest,
+    SeasonRecord,
+};
 pub use response::{
     ActionResult, ConfigPatch, ConfigService, ConfigTestRequest, ConfigTestResponse, ConfigView,
     ErrorCode, ErrorEnvelope, ErrorObject, ExtensionConfigStatus, ExtensionGrants, Page, Webhook,
