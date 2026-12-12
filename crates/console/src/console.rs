@@ -13,6 +13,7 @@ mod extensions;
 pub mod http_client;
 mod settings;
 mod store;
+pub mod studio;
 #[cfg(target_arch = "wasm32")]
 mod task;
 #[cfg(not(target_arch = "wasm32"))]
