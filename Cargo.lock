@@ -1315,6 +1315,7 @@ dependencies = [
  "guyu-client",
  "guyu-ui",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

@@ -32,27 +32,29 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 
 - 浏览器版只能同源请求：地址固定为当前页面来源且不可编辑。
 - 地址与 API Key 只保存在进程内存，不写偏好文件、不写日志。
-- 主题选择会写入本机偏好：桌面 `~/.config/guyu/console.json`（尊重 `XDG_CONFIG_HOME`／`APPDATA`），浏览器 `localStorage`。偏好里只有外观，没有凭据。
+- 主题选择会写入本机偏好：桌面 `~/.guyu/console.json`，浏览器 `localStorage`。偏好里只有外观，没有凭据与业务数据。
 
 ## 数据来源
 
-宿主目前只提供任务（`GET /api/v1/tasks`）与任务上的元数据快照，没有媒体实体。`src/studio/adapter.rs` 负责把任务聚合成界面需要的「媒体」：聚合键优先用元数据 `media_id`，退化到「片名 + 季」；分集状态从每条任务的 `items` 合并。
+**媒体属于宿主。** 控制台通过 `GET /api/v1/media` 读取片库，通过 `GET /api/v1/tasks` 读取任务；不在本地保存媒体副本，也不自己从任务里拼媒体——否则同一部影片会在不同客户端显示出不同的集数。
 
-这一层的字段名与目标契约 `GET /api/v1/media/{id}` 对齐——宿主补上媒体接口后**只换数据源、界面不动**。
+宿主侧的 `crates/guyu/src/media.rs` 负责把任务上的元数据聚合成媒体记录，`State::list_media` 提供数据，`/api/v1/media` 与 `/api/v1/media/{id}` 对外暴露。等宿主有了独立的媒体表与入库流程，只需要换掉 `list_media` 的实现，HTTP 契约不变。
 
-**默认从空开始。** 不设置 `GUYU_STUDIO_DEMO` 时，界面不载入任何演示数据；连上宿主后看到的就是宿主上的真实任务与元数据。
+控制台侧只有一个形状转换（`studio/adapter.rs`）：宿主的 `MediaRecord` → 界面用的 `Media`，再用任务（运行）补上「哪些集已入库、失败、待选源」。
 
-### 元数据快照
+写操作走真实接口：点播 `create_task` + `start_task`，重试 `retry_task`，候选确认 `confirm_candidate`；连接后订阅 `subscribe_tasks` 更新进度。
 
-为了在宿主这次没返回元数据时（扩展被卸载、换了机器）仍能显示海报与简介，控制台把**不随时间变化的字段**缓存到本机：`~/.config/guyu/snapshot.json`（浏览器为 `localStorage`）。
+### 本机只存软件设置
 
-只缓存标题、原名、年份、简介、来源与演职员。**季与集一律不缓存**——那些会随宿主更新，缓存会让界面停在旧的一集上。宿主给出的值总是优先于快照。
+`~/.guyu/console.json` 里只有软件设置：主题，以及上次成功连接的地址、名称与 API Key（登录页「记住连接」默认开启，可取消）。文件权限是 `0600`，只有当前用户能读。
 
-写操作已经接真实接口：点播走 `create_task` + `start_task`，重试走 `retry_task`，候选确认走 `confirm_candidate`；连接后订阅 `subscribe_tasks` 事件流更新进度，断流时标题栏标「离线」。
+`GUYU_HOME` 可以整体换掉这个目录，便于便携使用与测试隔离；Windows 上没有 `HOME` 时退回 `USERPROFILE`。
+
+**业务数据一律不放本机**：媒体、季、集、运行进度都由宿主持有，控制台重装或换机器后数据不会丢。
 
 ## 主题
 
-主题由 `guyu-ui` 的 `GuyuTheme` 描述，可序列化成 JSON 主题包，字段由 `crates/ui/theme.schema.json` 校验。当前支持夜与纸两套调色板，切换后写入本机偏好。主题只改视觉令牌，不改组件结构与宿主契约。
+主题由 `guyu-ui` 的 `GuyuTheme` 描述，可序列化成 JSON 主题包，字段由 `crates/ui/theme.schema.json` 校验。当前支持夜与纸两套调色板，切换后写入 `~/.guyu/console.json`。主题只改视觉令牌，不改组件结构与宿主契约。
 
 ## 开发辅助
 

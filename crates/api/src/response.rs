@@ -67,6 +67,8 @@ pub enum ErrorCode {
     PayloadTooLarge,
     /// 指定的任务不存在。
     TaskNotFound,
+    /// 指定的媒体不存在。
+    MediaNotFound,
     /// 指定的扩展未加载。
     ExtensionNotFound,
     /// 官方扩展目录没有该扩展或版本。
@@ -157,7 +159,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// 此类型支持的全部错误码。
-    pub const ALL: [ErrorCode; 53] = [
+    pub const ALL: [ErrorCode; 54] = [
         ErrorCode::InvalidJson,
         ErrorCode::InvalidField,
         ErrorCode::InvalidCursor,
@@ -168,6 +170,7 @@ impl ErrorCode {
         ErrorCode::MethodNotAllowed,
         ErrorCode::PayloadTooLarge,
         ErrorCode::TaskNotFound,
+        ErrorCode::MediaNotFound,
         ErrorCode::ExtensionNotFound,
         ErrorCode::StoreExtensionNotFound,
         ErrorCode::ExtensionCatalogChanged,
@@ -226,6 +229,7 @@ impl ErrorCode {
             ErrorCode::MethodNotAllowed => "method_not_allowed",
             ErrorCode::PayloadTooLarge => "payload_too_large",
             ErrorCode::TaskNotFound => "task_not_found",
+            ErrorCode::MediaNotFound => "media_not_found",
             ErrorCode::ExtensionNotFound => "extension_not_found",
             ErrorCode::StoreExtensionNotFound => "store_extension_not_found",
             ErrorCode::ExtensionCatalogChanged => "extension_catalog_changed",

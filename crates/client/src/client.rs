@@ -37,11 +37,12 @@ use guyu_api::{
 pub use guyu_api::{
     Candidate, CatalogVersion, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
     ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
-    ExtensionSummary, Grant, InstallResult, MediaKind, MetadataStatus, Page, Profile,
-    PublishExtensionResult, ReloadExtensionsResult, RunStatus, StoreExtension, TaskActions,
-    TaskEvent, TaskMetadata, TaskRow,
+    ExtensionSummary, Grant, InstallResult, MediaKind, MediaList, MediaRecord, MetadataStatus,
+    Page, Profile, PublishExtensionResult, ReloadExtensionsResult, RunStatus, StoreExtension,
+    TaskActions, TaskEvent, TaskMetadata, TaskRow,
 };
 
+const MEDIA_PATH: &str = "/api/v1/media";
 const TASKS_PATH: &str = "/api/v1/tasks";
 const EVENTS_PATH: &str = "/api/v1/events/stream";
 const EXTENSIONS_PATH: &str = "/api/v1/extensions";
@@ -183,6 +184,29 @@ impl Client {
             http,
             authorization,
         })
+    }
+
+    /// 读取片库里的全部媒体。
+    ///
+    /// 媒体由宿主聚合与持有，客户端不保存媒体副本；界面需要最新集数时重新调用。
+    ///
+    /// # Errors
+    /// 请求失败、HTTP 状态异常或响应无法解析时返回错误。
+    pub async fn list_media(&self) -> Result<Vec<MediaRecord>, ClientError> {
+        let response: MediaList =
+            request_json(self.request(Method::GET, self.url(MEDIA_PATH))).await?;
+        Ok(response.items)
+    }
+
+    /// 读取一部媒体。
+    ///
+    /// # Errors
+    /// 媒体 ID 不合法、媒体不存在或请求失败时返回错误。
+    pub async fn get_media(&self, media_id: &str) -> Result<MediaRecord, ClientError> {
+        if !valid_segment(media_id) {
+            return Err(ClientError::InvalidTaskId);
+        }
+        request_json(self.request(Method::GET, self.url(&format!("{MEDIA_PATH}/{media_id}")))).await
     }
 
     /// 读取服务端默认排序下的前 20 条任务。

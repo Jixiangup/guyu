@@ -43,10 +43,6 @@ async fn open_studio_without_demo(cx: &mut TestAppContext) -> (AnyWindowHandle, 
     .expect("测试窗口应能创建")
 }
 
-fn window_handle_of(handle: AnyWindowHandle) -> AnyWindowHandle {
-    handle
-}
-
 fn enter_detail(app: &Entity<StudioApp>, cx: &mut TestAppContext) {
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -190,10 +186,7 @@ async fn demand_without_a_client_reports_instead_of_faking_success(cx: &mut Test
 
     cx.update(|cx| {
         let app = app.read(cx);
-        assert!(
-            app.routes_to_runs() == false,
-            "没有 client 时不应跳到运行页"
-        );
+        assert!(!app.routes_to_runs(), "没有 client 时不应跳到运行页");
         assert!(
             app.notice.is_some(),
             "没有 client 时应给出提示而不是静默失败"
@@ -411,4 +404,50 @@ async fn search_shortcut_opens_the_search_overlay(cx: &mut TestAppContext) {
             "按 {shortcut} 应打开搜索台"
         );
     });
+}
+
+/// 记住连接打开时，连接成功会把地址、名称、Key 写进本机设置。
+///
+/// 用临时 `GUYU_HOME` 隔离，不碰真实 `~/.guyu`。
+#[gpui_kit::test]
+async fn successful_connect_persists_the_connection(cx: &mut TestAppContext) {
+    let home = std::env::temp_dir().join(format!(
+        "guyu-console-home-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    // SAFETY: 本测试在单个进程内独占设置该变量，且在创建视图之前完成。
+    unsafe { std::env::set_var("GUYU_HOME", &home) };
+
+    let (handle, app) = open_studio(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connect.remember = true;
+            app.connect.server.update(cx, |state, cx| {
+                state.set_value("http://127.0.0.1:5266", window, cx);
+            });
+            app.connect.key.update(cx, |state, cx| {
+                state.set_value("secret-key", window, cx);
+            });
+            app.connect.name.update(cx, |state, cx| {
+                state.set_value("客厅 NAS", window, cx);
+            });
+            app.save_preferences(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let path = home.join("console.json");
+    let preferences = console::studio::preferences::load_from(&path).expect("设置应能读回");
+    let saved = preferences.connection.expect("应保存连接");
+    assert_eq!(saved.server, "http://127.0.0.1:5266");
+    assert_eq!(saved.name, "客厅 NAS");
+    assert_eq!(saved.api_key, "secret-key");
+
+    std::fs::remove_dir_all(&home).ok();
 }

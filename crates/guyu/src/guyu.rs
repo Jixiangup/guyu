@@ -40,6 +40,7 @@ pub mod http;
 pub mod installer;
 pub mod logging;
 pub mod manifests;
+pub mod media;
 pub mod metadata;
 pub mod state;
 pub mod transport;

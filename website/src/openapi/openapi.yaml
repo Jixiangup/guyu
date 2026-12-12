@@ -102,6 +102,54 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
 
+  /api/v1/media:
+    get:
+      tags: [媒体]
+      operationId: listMedia
+      summary: 列出片库里的媒体
+      description: |
+        媒体是宿主的数据：宿主聚合与持久化，客户端只读取，不保存副本。
+        返回宿主当前片库的全部媒体，按标题排序；片库很大时由宿主决定上限。
+
+        同一部影片只有一条记录，多次点播（补集、重下）不会产生重复媒体。
+        集数、已播集与播出信息来自元数据扩展的最新一次查询。
+      responses:
+        '200':
+          description: 媒体列表。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/media/{media_id}:
+    get:
+      tags: [媒体]
+      operationId: getMedia
+      summary: 读取一部媒体
+      description: |
+        `media_id` 是列表里返回的 `id`，已经做 URL 编码。不存在返回 404 `media_not_found`。
+      parameters:
+        - name: media_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 媒体详情。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaRecord'
+        '404':
+          description: 媒体不存在。`error.code` 为 `media_not_found`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /api/v1/tasks:
     get:
       tags: [任务]
@@ -2858,6 +2906,83 @@ components:
         phase:
           $ref: '#/components/schemas/TransferPhase'
 
+    MediaList:
+      x-rust-type: guyu_api::MediaList
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/MediaRecord' }
+
+    MediaRecord:
+      x-rust-type: guyu_api::MediaRecord
+      type: object
+      description: |
+        片库里的一部媒体。宿主是唯一来源；控制台只读，不保存副本。
+      required: [id, kind, title, airing]
+      properties:
+        id:
+          type: string
+          description: 媒体 ID。元数据源给出稳定 ID 时用它，否则是宿主生成的标题键。
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        title: { type: string }
+        original_title: { type: string }
+        year: { type: integer }
+        source:
+          type: string
+          description: 元数据来源名，例如 `tmdb`。
+        overview: { type: string }
+        poster_url: { type: string, format: uri }
+        director: { type: string }
+        writers: { type: string }
+        cast:
+          type: array
+          items: { $ref: '#/components/schemas/CastMember' }
+        airing:
+          $ref: '#/components/schemas/AiringInfo'
+        seasons:
+          type: array
+          description: 季列表；电影为空。
+          items: { $ref: '#/components/schemas/SeasonRecord' }
+
+    CastMember:
+      x-rust-type: guyu_api::CastMember
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        role: { type: string }
+
+    AiringInfo:
+      x-rust-type: guyu_api::AiringInfo
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ended, returning, released]
+        total_episodes: { type: integer }
+        latest_aired:
+          type: integer
+          description: 已播出的最新一集。
+        next_air_date:
+          type: string
+          description: 下集播出日期，形如 `2026-12-18`；元数据通常不给。
+
+    SeasonRecord:
+      x-rust-type: guyu_api::SeasonRecord
+      type: object
+      required: [number, total_episodes]
+      properties:
+        number: { type: integer, minimum: 1 }
+        total_episodes: { type: integer }
+        aired:
+          type: array
+          description: 已播出集号，升序。
+          items: { type: integer, minimum: 0 }
+
     TaskMetadata:
       x-rust-type: guyu_api::TaskMetadata
       type: object
@@ -3534,6 +3659,7 @@ components:
         - method_not_allowed
         - payload_too_large
         - task_not_found
+        - media_not_found
         - extension_not_found
         - store_extension_not_found
         - extension_catalog_changed

@@ -9,6 +9,7 @@
 
 mod catalog;
 pub mod error;
+pub mod media;
 pub mod settings;
 mod store;
 pub mod stream;
@@ -176,6 +177,8 @@ impl AppState {
 /// 组装公开的 `/healthz` 和要求 Bearer 认证的 `/api/v1/*`。
 pub fn router(app: AppState) -> Router {
     let api = Router::new()
+        .route("/media", get(media::list_media))
+        .route("/media/{media_id}", get(media::get_media))
         .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
         .route("/tasks/batch-create", post(tasks::batch_create))
         .route("/tasks/batch-update", post(tasks::batch_update))

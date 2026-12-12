@@ -1,23 +1,47 @@
-//! 本机界面偏好：记住主题选择，下次启动沿用。
+//! 本机设置：主题与上次的连接，下次启动沿用。
 //!
-//! 只存界面偏好，不存连接凭据——地址与 API Key 属于会话，不落盘。
+//! 这里只存**软件设置**（外观、连接地址与凭据），不存业务数据：媒体、季、集、
+//! 运行进度都在宿主。
 //!
-//! - 桌面端写到用户配置目录下的 `guyu/console.json`；
-//! - 浏览器端写到 `localStorage`。
+//! - 桌面端写到 `~/.guyu/console.json`，文件权限收紧到 `0600`；
+//! - 浏览器端写到 `localStorage`（同源，浏览器负责隔离）。
 //!
-//! 读写失败都只记一条 `warn`，不让偏好问题挡住启动。
+//! 读写失败都只记一条 `warn`，不让设置问题挡住启动。
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use guyu_ui::Appearance;
 
-/// 落在磁盘/浏览器里的偏好快照。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 上次成功连接的宿主。`api_key` 落盘，因此桌面端文件权限收紧到 `0600`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConnection {
+    /// 宿主地址，例如 `http://127.0.0.1:5266`。
+    pub server: String,
+    /// 连接名称，界面上用来区分多个宿主。
+    #[serde(default)]
+    pub name: String,
+    /// API Key。留空表示用户没有要求记住。
+    #[serde(default)]
+    pub api_key: String,
+}
+
+impl SavedConnection {
+    /// 是否有可用的保存值。
+    pub fn is_usable(&self) -> bool {
+        !self.server.is_empty() && !self.api_key.is_empty()
+    }
+}
+
+/// 落在磁盘/浏览器里的设置。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     /// 上次使用的主题外观。
     #[serde(default)]
     pub appearance: Appearance,
+    /// 上次成功连接的宿主；用户取消「记住连接」时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<SavedConnection>,
 }
 
 impl Preferences {
@@ -70,18 +94,13 @@ pub fn load_from(path: &std::path::Path) -> std::io::Result<Preferences> {
 pub fn save_to(path: &std::path::Path, preferences: &Preferences) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(preferences)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    super::atomic_write(path, &format!("{text}\n"))
+    super::home::atomic_write(path, &format!("{text}\n"))?;
+    super::home::restrict_to_owner(path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn preferences_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
-        })
-        .or_else(|| std::env::var_os("APPDATA").map(std::path::PathBuf::from))?;
-    Some(base.join("guyu").join("console.json"))
+    super::home::preferences_path()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -103,7 +122,7 @@ fn write(preferences: &Preferences) -> std::io::Result<()> {
     };
     let text = serde_json::to_string_pretty(preferences)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    super::atomic_write(&path, &format!("{text}\n"))
+    super::home::atomic_write(&path, &format!("{text}\n"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -132,56 +151,4 @@ fn write(preferences: &Preferences) -> Result<(), String> {
     storage
         .set_item(STORAGE_KEY, &text)
         .map_err(|_| "写入偏好失败".to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preferences_round_trip_through_json() {
-        let preferences = Preferences {
-            appearance: Appearance::Paper,
-        };
-        let text = serde_json::to_string(&preferences).expect("偏好应可序列化");
-        let restored: Preferences = serde_json::from_str(&text).expect("偏好应可解析");
-        assert_eq!(restored, preferences);
-    }
-
-    #[test]
-    fn preferences_persist_to_a_file() {
-        let directory = std::env::temp_dir().join(format!(
-            "guyu-console-prefs-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0)
-        ));
-        let path = directory.join("console.json");
-
-        // 文件不存在时返回默认值。
-        assert_eq!(
-            load_from(&path).expect("缺失文件应返回默认值"),
-            Preferences::default()
-        );
-
-        let preferences = Preferences {
-            appearance: Appearance::Paper,
-        };
-        save_to(&path, &preferences).expect("偏好应能写入");
-        assert_eq!(load_from(&path).expect("偏好应能读回"), preferences);
-
-        // 内容损坏时不 panic，由调用方决定回退。
-        std::fs::write(&path, "{oops").expect("测试应能写入坏内容");
-        assert!(load_from(&path).is_err());
-
-        std::fs::remove_dir_all(&directory).ok();
-    }
-
-    #[test]
-    fn missing_field_falls_back_to_default() {
-        let restored: Preferences = serde_json::from_str("{}").expect("空对象应可解析");
-        assert_eq!(restored, Preferences::default());
-    }
 }

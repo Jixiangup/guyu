@@ -101,6 +101,37 @@ pub fn render(
             "连接名称",
             TextField::new("connect-name", &app.connect.name),
         ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    Button::new("connect-remember")
+                        .variant(if app.connect.remember {
+                            ButtonVariant::Default
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .size(ButtonSize::XSmall)
+                        .selected(app.connect.remember)
+                        .label(if app.connect.remember {
+                            "✓ 记住连接"
+                        } else {
+                            "记住连接"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect.remember = !this.connect.remember;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(colors.muted_foreground)
+                        .child("地址与 Key 保存在 ~/.guyu/console.json（仅当前用户可读）"),
+                ),
+        )
         // 状态区固定高度：提示出现或消失都不改变按钮位置，避免布局跳动。
         // 状态区固定高度、限宽换行：提示出现或消失都不改变按钮位置，
         // 长错误也不会溢出到窗口外。

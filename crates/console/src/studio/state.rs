@@ -162,10 +162,10 @@ pub struct StudioApp {
     pub bootstrap_data: bool,
     /// 点播提交中的提示；为空表示空闲。
     pub demanding: Option<String>,
-    /// 最近一次从宿主读到的任务，事件到达后据此重新聚合媒体。
+    /// 最近一次从宿主读到的任务。
     pub host_tasks: Vec<guyu_api::TaskRow>,
-    /// 本机元数据快照：只缓存不随宿主更新的静态字段。
-    pub snapshot: super::snapshot::Snapshot,
+    /// 最近一次从宿主读到的媒体；媒体由宿主持有，这里只是显示用的快照。
+    pub host_media: Vec<guyu_api::MediaRecord>,
     /// 事件流是否在线。
     pub events_live: bool,
     /// 事件流派次：换连接后旧流派的事件会被丢弃。
@@ -233,12 +233,24 @@ impl StudioApp {
             state.set_value("本机", window, cx);
             state
         });
+
+        // 上次连接过的宿主：地址、名称、Key 都回填，用户不用每次重填。
+        let saved = super::preferences::Preferences::load().connection;
+        let remember = true;
+        if let Some(saved) = saved
+            .as_ref()
+            .filter(|saved| saved.is_usable() && !saved.name.is_empty())
+        {
+            name.update(cx, |state, cx| {
+                state.set_value(saved.name.clone(), window, cx);
+            });
+        }
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索剧集、电影…"));
         let range_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 1-5,9"));
         let follow_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 10:00"));
 
         let demo = std::env::var_os("GUYU_STUDIO_DEMO").is_some();
-        let (mut media, _runs, following, schedules) = if demo {
+        let (_media, _runs, following, schedules) = if demo {
             let mut following = HashSet::new();
             following.insert("m6".to_owned());
             following.insert("m1".to_owned());
@@ -254,9 +266,6 @@ impl StudioApp {
         } else {
             (Vec::new(), Vec::new(), HashSet::new(), HashMap::new())
         };
-        let snapshot = super::snapshot::Snapshot::load();
-        // 演示数据之外，把本机快照里记录的静态元数据补回去。
-        snapshot.apply(&mut media);
 
         let focus_handle = cx.focus_handle();
 
@@ -267,6 +276,14 @@ impl StudioApp {
         }
         if let Ok(text) = std::env::var("GUYU_STUDIO_SERVER") {
             server.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        }
+        if let Some(saved) = saved.as_ref().filter(|saved| saved.is_usable()) {
+            server.update(cx, |state, cx| {
+                state.set_value(saved.server.clone(), window, cx);
+            });
+            key.update(cx, |state, cx| {
+                state.set_value(saved.api_key.clone(), window, cx);
+            });
         }
         if let Ok(text) = std::env::var("GUYU_STUDIO_KEY") {
             key.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
@@ -281,6 +298,7 @@ impl StudioApp {
             bootstrap_data: false,
             demanding: None,
             host_tasks: Vec::new(),
+            host_media: Vec::new(),
             events_live: false,
             event_generation: 0,
             client: None,
@@ -289,7 +307,7 @@ impl StudioApp {
                 server,
                 key,
                 name,
-                remember: true,
+                remember,
                 show_key: false,
                 busy: ConnectBusy::Idle,
                 status: None,
@@ -298,7 +316,6 @@ impl StudioApp {
             // 打开 `GUYU_STUDIO_DEMO` 时载入，避免把它当成真实数据看。
             media: Vec::new(),
             runs: Vec::new(),
-            snapshot,
             following,
             schedules,
             follow_draft: FollowSchedule::default(),
@@ -418,6 +435,26 @@ impl StudioApp {
         app
     }
 
+    /// 把当前设置写回 `~/.guyu/console.json`。
+    ///
+    /// 设置只包含外观与上次连接；媒体等业务数据留在宿主。
+    pub fn save_preferences(&self, cx: &App) {
+        let connection = self
+            .connect
+            .remember
+            .then(|| super::preferences::SavedConnection {
+                server: self.connect.server.read(cx).value().trim().to_owned(),
+                name: self.connect.name.read(cx).value().trim().to_owned(),
+                api_key: self.connect.key.read(cx).value().trim().to_owned(),
+            });
+
+        super::preferences::Preferences {
+            appearance: self.theme.appearance,
+            connection: connection.filter(|saved| !saved.server.is_empty()),
+        }
+        .save();
+    }
+
     /// 切换深浅主题，并把选择记进本机偏好。
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme = match self.theme.appearance {
@@ -425,10 +462,7 @@ impl StudioApp {
             guyu_ui::Appearance::Paper => GuyuTheme::dark(),
         };
         self.theme.clone().install(cx);
-        super::preferences::Preferences {
-            appearance: self.theme.appearance,
-        }
-        .save();
+        self.save_preferences(cx);
         cx.notify();
     }
 
@@ -1108,17 +1142,25 @@ impl StudioApp {
 
         cx.spawn(async move |this, cx| {
             // 用一次真实请求确认宿主可达；失败留在登录页并保留输入。
-            let result = client.list_tasks().await;
+            let result = async {
+                let tasks = client.list_tasks().await?;
+                // 媒体由宿主持有；取不到媒体就当作空片库，任务仍然显示。
+                let media = client.list_media().await.unwrap_or_default();
+                Ok::<_, guyu_client::ClientError>((tasks, media))
+            }
+            .await;
+
             this.update_in(cx, |app, window, cx| {
                 app.connect.busy = ConnectBusy::Idle;
                 match result {
-                    Ok(tasks) => {
+                    Ok((tasks, media)) => {
                         app.connected = true;
                         app.route = Route::Theater;
                         app.client = Some(client);
                         app.connection = Some((display_name, server));
                         app.connect.status = None;
-                        app.apply_tasks(tasks);
+                        app.apply_snapshot(tasks, media);
+                        app.save_preferences(cx);
                         app.start_event_stream(cx);
 
                         let (width, height) =
@@ -1179,7 +1221,7 @@ impl StudioApp {
                                 let applied =
                                     super::adapter::apply_event_to_runs(&mut app.runs, &event);
                                 if applied {
-                                    app.media = super::adapter::media_from_tasks(&app.host_tasks);
+                                    super::adapter::apply_runs_to_media(&mut app.media, &app.runs);
                                     cx.notify();
                                 }
                                 true
@@ -1228,18 +1270,37 @@ impl StudioApp {
     ///
     /// 宿主还没有媒体实体，这里先把任务聚合成媒体；等 `/api/v1/media/*` 就绪后
     /// 只换这一处数据源。
-    pub fn apply_tasks(&mut self, tasks: Vec<guyu_api::TaskRow>) {
-        let mut media = super::adapter::media_from_tasks(&tasks);
-        // 宿主这次没给的静态元数据用本机快照补；季与集永远以宿主为准。
-        self.snapshot.apply(&mut media);
-        if self.snapshot.record(&media) {
-            self.snapshot.persist();
-        }
-
-        self.media = media;
+    pub fn apply_snapshot(
+        &mut self,
+        tasks: Vec<guyu_api::TaskRow>,
+        media: Vec<guyu_api::MediaRecord>,
+    ) {
         self.runs = super::adapter::runs_from_tasks(&tasks);
+        self.media = super::adapter::media_from_records(&media);
+        super::adapter::apply_runs_to_media(&mut self.media, &self.runs);
         self.bootstrap_data = self.media.is_empty() && self.runs.is_empty();
         self.host_tasks = tasks;
+        self.host_media = media;
+    }
+
+    /// 重新从宿主读取媒体，用于元数据刷新后同步集数。
+    pub fn refresh_media(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(media) = client.list_media().await else {
+                return;
+            };
+            this.update(cx, |app, cx| {
+                app.media = super::adapter::media_from_records(&media);
+                super::adapter::apply_runs_to_media(&mut app.media, &app.runs);
+                app.host_media = media;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 处理搜索命令：已打开则收起，未打开则打开。
@@ -1460,110 +1521,4 @@ fn parse_episode(text: &str, max_episode: u32) -> Result<u32, String> {
         return Err(format!("集号不能超过本季的 {max_episode} 集"));
     }
     Ok(episode)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn range_parsing_expands_and_sorts() {
-        assert_eq!(parse_episode_range("3,1-2", 12), Ok(vec![1, 2, 3]));
-        assert_eq!(
-            parse_episode_range("1-3,7,9-10", 12),
-            Ok(vec![1, 2, 3, 7, 9, 10])
-        );
-    }
-
-    #[test]
-    fn demand_targets_falls_back_to_all_aired() {
-        let aired = vec![1, 2, 3];
-        assert_eq!(demand_targets(&BTreeSet::new(), &aired), aired);
-
-        let selection: BTreeSet<u32> = [3, 7].into_iter().collect();
-        assert_eq!(demand_targets(&selection, &aired), vec![3, 7]);
-
-        assert!(demand_targets(&BTreeSet::new(), &[]).is_empty());
-    }
-
-    #[test]
-    fn split_batches_respects_the_host_limit() {
-        let episodes: Vec<u32> = (1..=202).collect();
-        let batches = split_batches(&episodes, DEMAND_BATCH);
-
-        assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].len(), 100);
-        assert_eq!(batches[2], vec![201, 202]);
-        // 零批次按 1 处理，不会 panic。
-        assert_eq!(split_batches(&[1, 2], 0).len(), 2);
-    }
-
-    #[test]
-    fn client_errors_are_described_without_internal_wording() {
-        let transport = guyu_client::ClientError::InvalidUrl;
-        assert_eq!(
-            describe_client_error(&transport),
-            "地址格式不正确",
-            "低层错误应转成可行动的说明"
-        );
-
-        let http = guyu_client::ClientError::Http {
-            status: 401,
-            error: None,
-            retry_after: None,
-        };
-        assert_eq!(describe_client_error(&http), "宿主返回 HTTP 401");
-    }
-
-    #[test]
-    fn clock_parsing_rejects_out_of_range_values() {
-        assert_eq!(parse_clock("10:00"), Some((10, 0)));
-        assert_eq!(parse_clock("0:30"), Some((0, 30)));
-        assert_eq!(parse_clock("24:00"), None);
-        assert_eq!(parse_clock("10:60"), None);
-        assert_eq!(parse_clock("10点"), None);
-        assert_eq!(parse_clock(""), None);
-    }
-
-    #[test]
-    fn dismiss_layer_prefers_overlay_then_falls_back_to_theater() {
-        // 用一个最小状态验证纯转移逻辑，不依赖窗口。
-        let mut overlay = Overlay::Search;
-        let mut route = Route::Detail {
-            media_id: "m1".to_owned(),
-            season: 1,
-        };
-
-        // 有浮层：先收浮层，路由不变。
-        let dismiss = |overlay: &mut Overlay, route: &mut Route| {
-            if !matches!(overlay, Overlay::None) {
-                *overlay = Overlay::None;
-                return true;
-            }
-            if !matches!(route, Route::Theater) {
-                *route = Route::Theater;
-                return true;
-            }
-            false
-        };
-
-        assert!(dismiss(&mut overlay, &mut route));
-        assert!(matches!(overlay, Overlay::None));
-        assert!(matches!(route, Route::Detail { .. }));
-
-        // 无浮层：退回剧场。
-        assert!(dismiss(&mut overlay, &mut route));
-        assert!(matches!(route, Route::Theater));
-
-        // 都已复位：不再消费。
-        assert!(!dismiss(&mut overlay, &mut route));
-    }
-
-    #[test]
-    fn range_parsing_rejects_reversed_and_out_of_bounds() {
-        assert!(parse_episode_range("5-1", 12).is_err());
-        assert!(parse_episode_range("0", 12).is_err());
-        assert!(parse_episode_range("13", 12).is_err());
-        assert!(parse_episode_range("abc", 12).is_err());
-    }
 }

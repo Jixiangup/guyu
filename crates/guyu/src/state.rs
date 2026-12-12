@@ -272,6 +272,9 @@ pub struct StoredResponse {
     pub body: String,
 }
 
+/// 聚合媒体时最多回看的任务数：片库条目远少于任务数，取最近的足够覆盖。
+const MEDIA_TASK_LIMIT: usize = 2000;
+
 /// 幂等键的有效期：24 小时。
 pub const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -1614,6 +1617,28 @@ impl State {
             out.push(record_from_row(row)?);
         }
         Ok(out)
+    }
+
+    /// 片库里的媒体：按任务上的元数据聚合。
+    ///
+    /// 宿主是媒体数据的唯一来源，客户端不再各自聚合，避免同一部影片在不同客户端
+    /// 显示不同的集数。等有了独立的媒体表，换掉这里的实现即可。
+    ///
+    /// # Errors
+    ///
+    /// 读取任务记录失败时返回错误。
+    pub fn list_media(&self) -> Result<Vec<guyu_api::MediaRecord>, TaskError> {
+        // 片库规模有限，一次取全量后聚合；超出时按更新时间保留最近的。
+        let query = TaskListQuery {
+            status: None,
+            title_contains: None,
+            sort: SortField::UpdatedAt,
+            descending: true,
+            after: None,
+            limit: MEDIA_TASK_LIMIT,
+        };
+        let tasks = self.list_tasks(&query)?;
+        Ok(crate::media::from_tasks(&tasks))
     }
 
     /// 事件总线补发快照用：按最近更新倒序取最多 `limit` 条，再翻成正序返回。

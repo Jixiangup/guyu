@@ -171,6 +171,14 @@ impl ApiError {
         )
     }
 
+    /// 只读查询失败时的映射：这类调用没有任务语义，存储故障统一按 500 处理。
+    pub fn from_storage(error: TaskError) -> Self {
+        match error {
+            TaskError::Storage(error) => Self::internal(error),
+            other => Self::internal(anyhow::Error::msg(other.to_string())),
+        }
+    }
+
     /// 把任务状态转换错误映射为对应的 404 / 409，`task_id` 只用于生成给人看的 message。
     pub fn from_task(error: TaskError, task_id: &str) -> Self {
         match error {
