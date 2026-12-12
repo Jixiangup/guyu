@@ -1244,3 +1244,38 @@ async fn poster_tiles_are_real_buttons(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// 在搜索框里打字必须真的驱动结果列表：这是「输入 → 列表」的端到端路径。
+#[gpui_kit::test]
+async fn typing_in_the_search_field_updates_the_list(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_search(window, cx));
+        window.render_frame(cx);
+        window.input("zzz", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.query, "zzz", "输入必须同步到 query");
+        let items = app.search_items();
+        assert_eq!(
+            items.len(),
+            1,
+            "片库没有匹配时应只剩「创建点播」一条，实际：{items:?}"
+        );
+        assert!(matches!(
+            items[0],
+            console::studio::state::SearchItem::Create { .. }
+        ));
+    });
+}

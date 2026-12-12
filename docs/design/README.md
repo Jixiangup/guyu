@@ -15,7 +15,7 @@
 | `studio-detail.png` | 媒体详情：档案头、选集、演职员 |
 | `studio-runs.png` | 运行：待处理事项与六条泳道 |
 | `studio-drawer.png` | 运行抽屉：步骤、候选选择 |
-| `studio-search.png` | 搜索台 |
+| `studio-search.png` | 搜索台：片库匹配与「创建点播」在同一张可选列表里 |
 | `studio-cast.png` | 演职员弹层 |
 | `studio-overview.png` | 简介弹层（长简介按段展示） |
 | `studio-extensions.png` | 扩展页：已安装、官方目录、离线安装 |

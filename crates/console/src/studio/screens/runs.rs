@@ -93,6 +93,7 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.))
+                                    .w_full()
                                     .p(px(11.))
                                     .rounded(theme.tokens.radius.sm)
                                     .bg(colors.secondary)

@@ -380,6 +380,14 @@ impl StudioApp {
         };
 
         // 开发辅助：只用于截图与本地核对，不改变正常启动路径。
+        // 预置搜索台内容：打开搜索型浮层并填好输入框。
+        if let Ok(query) = std::env::var("GUYU_STUDIO_QUERY") {
+            app.query = query.clone();
+            app.overlay = Overlay::Search;
+            app.search_input.update(cx, |state, cx| {
+                state.set_value(query, window, cx);
+            });
+        }
         if std::env::var("GUYU_STUDIO_THEME").as_deref() == Ok("paper") {
             app.theme = GuyuTheme::paper();
         }
@@ -2480,7 +2488,7 @@ impl StudioApp {
 /// 来不及打开，看起来就是闪退。
 /// 浏览器端只有一个画布，原地 resize 即可。
 ///
-/// 由 [`StudioApp::render`] 在下一帧调用：关闭当前窗口不能发生在正在更新的同一帧里。
+/// 由 `StudioApp` 的 `Render` 实现在下一帧调用：关闭当前窗口不能发生在正在更新的同一帧里。
 pub fn switch_to_main_window(
     cx: &mut Context<StudioApp>,
     window: &mut Window,

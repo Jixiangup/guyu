@@ -93,6 +93,7 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                         .flex()
                         .items_center()
                         .gap(px(12.))
+                        .w_full()
                         .px(px(16.))
                         .py(px(10.))
                         // 选中态用背景 + 左侧竖条两路表达，不只靠颜色。
