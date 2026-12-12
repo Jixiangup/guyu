@@ -7,4 +7,31 @@ pub mod fixtures;
 pub mod login;
 pub mod model;
 pub mod platform;
+pub mod screens;
+pub mod shell;
 pub mod state;
+
+use gpui_kit::{Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div};
+
+use platform::Platform;
+use state::StudioApp;
+
+impl Render for StudioApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.theme.clone().install(cx);
+        let platform = Platform::current();
+        if self.connected {
+            div()
+                .w_full()
+                .h_full()
+                .child(shell::render(self, cx))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h_full()
+                .child(login::render(self, platform, cx))
+                .into_any_element()
+        }
+    }
+}
