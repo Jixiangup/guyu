@@ -69,4 +69,4 @@ pub use empty_state::EmptyState;
 pub use pill::{Pill, PillTone};
 pub use poster::PosterTile;
 pub use text_field::TextField;
-pub use theme::{ActiveTheme as _, Appearance, GuyuTheme, StatusColors};
+pub use theme::{ActiveTheme, Appearance, GuyuTheme, StatusColors};

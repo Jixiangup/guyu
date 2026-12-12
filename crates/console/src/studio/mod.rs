@@ -4,5 +4,7 @@
 //! styled component 层。旧的工作台界面在迁移完成前保留，完成后删除。
 
 pub mod fixtures;
+pub mod login;
 pub mod model;
+pub mod platform;
 pub mod state;

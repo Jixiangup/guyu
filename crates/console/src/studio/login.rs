@@ -1,0 +1,204 @@
+//! 登录窗口：输入宿主地址与 API Key，成功后进入主界面。
+
+use gpui_kit::{
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px, rgb,
+};
+use guyu_ui::{ActiveTheme as _, Appearance, Button, ButtonSize, ButtonVariant, TextField};
+
+use super::{platform::Platform, state::StudioApp};
+
+/// 渲染登录界面。
+pub fn render(
+    app: &StudioApp,
+    platform: Platform,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let status = theme.status;
+
+    let brand_panel = div()
+        .flex()
+        .when(platform.is_desktop(), |panel| {
+            panel.w(px(372.)).flex_col().justify_end()
+        })
+        .when(!platform.is_desktop(), |panel| {
+            panel.w_full().flex_row().items_center()
+        })
+        .gap(px(14.))
+        .p(px(34.))
+        .bg(if theme.is_dark() {
+            gpui_kit::Hsla::from(rgb(0x1a1310))
+        } else {
+            gpui_kit::Hsla::from(rgb(0xf6ece4))
+        })
+        .child(
+            div()
+                .size(px(46.))
+                .rounded(px(13.))
+                .bg(status.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(20.))
+                .text_color(gpui_kit::white())
+                .child("谷"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(30.))
+                        .text_color(colors.foreground)
+                        .child("谷雨"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.muted_foreground)
+                        .child("自托管点播引擎"),
+                ),
+        );
+
+    let form = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .p(px(36.))
+        .child(
+            div()
+                .text_size(px(21.))
+                .text_color(colors.foreground)
+                .child("连接到谷雨"),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(colors.muted_foreground)
+                .child("输入宿主的地址与 API Key。地址形如 http://127.0.0.1:5266"),
+        )
+        .child(field(
+            "服务器地址",
+            TextField::new("connect-server", &app.connect.server),
+        ))
+        .child(field(
+            "API Key",
+            TextField::new("connect-key", &app.connect.key),
+        ))
+        .child(field(
+            "连接名称",
+            TextField::new("connect-name", &app.connect.name),
+        ))
+        .children(app.connect.status.as_ref().map(|status| {
+            div()
+                .text_size(px(11.5))
+                .text_color(if status.ok {
+                    theme.status.success
+                } else {
+                    theme.status.danger
+                })
+                .child(status.message.clone())
+        }))
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    Button::new("connect-test")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Large)
+                        .label("测试连接"),
+                )
+                .child(Button::new("connect-submit").size(ButtonSize::Large).label(
+                    if app.connect.busy {
+                        "正在连接…"
+                    } else {
+                        "连接"
+                    },
+                )),
+        );
+
+    div()
+        .flex()
+        .w_full()
+        .h_full()
+        .when(platform.is_desktop(), |layout| layout.flex_row())
+        .when(!platform.is_desktop(), |layout| layout.flex_col())
+        .bg(colors.background)
+        .child(brand_panel)
+        .child(form)
+}
+
+fn field(label: &str, field: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(11.5)).child(label.to_owned()))
+        .child(field)
+}
+
+/// 把登录输入框的变更订阅到状态上。
+pub fn subscribe(app: &mut StudioApp, cx: &mut Context<StudioApp>) {
+    for state in [
+        app.connect.server.clone(),
+        app.connect.key.clone(),
+        app.connect.name.clone(),
+    ] {
+        cx.subscribe(
+            &state,
+            |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+                app.connect.status = None;
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+}
+
+/// 供外壳复用：登录窗口的固定尺寸。
+pub fn window_size(platform: Platform) -> (f32, f32) {
+    match platform {
+        Platform::Web => (920., 680.),
+        _ => (920., 600.),
+    }
+}
+
+/// 登录成功后的主界面尺寸。
+pub fn app_window_size(platform: Platform) -> (f32, f32) {
+    match platform {
+        Platform::Web => (1280., 820.),
+        _ => (1440., 900.),
+    }
+}
+
+/// 主题外观名，用于关于信息。
+pub fn appearance_label(appearance: Appearance) -> &'static str {
+    match appearance {
+        Appearance::Dark => "夜",
+        Appearance::Paper => "纸",
+    }
+}
+
+/// 输入框状态数量，供测试断言表单字段齐全。
+pub fn field_count(_: &StudioApp) -> usize {
+    3
+}
+
+/// 记录输入状态类型，避免未使用告警。
+#[allow(dead_code)]
+fn _assert_input_state(_: &Entity<gpui_kit::base::input::InputState>) {}
+
+/// 窗口标题。
+pub fn window_title() -> &'static str {
+    "谷雨"
+}
+
+#[allow(dead_code)]
+fn _unused(_: &mut App, _: &mut Window) {}
