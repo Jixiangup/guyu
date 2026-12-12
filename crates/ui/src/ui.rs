@@ -5,8 +5,8 @@
 //! 本 crate 只依赖 `gpui-kit`，不依赖 `guyu-api`、`guyu-client` 或任何宿主业务
 //! 类型：组件只描述布局与反馈语义，状态、请求、键盘命令和业务文案全部由调用方
 //! 持有。`console` 依赖本 crate 并负责页面的会话与数据生命周期，`guyu-ui` 永远
-//! 不反向依赖控制台。颜色、间距和圆角读取 `gpui_kit::component::ActiveTheme`
-//! 的语义令牌，因此浅色、深色与自定义主题会一起生效。
+//! 不反向依赖控制台。颜色、间距和圆角读取 [`theme::GuyuTheme`] 的语义令牌，
+//! 因此「夜 / 纸」两套主题与未来的主题包会一起生效。
 //!
 //! # 组件
 //!
@@ -20,14 +20,8 @@
 //! # Examples
 //!
 //! ```rust
-//! use gpui_kit::{
-//!     ParentElement as _, Styled as _,
-//!     component::{
-//!         button::{Button, ButtonVariants as _},
-//!         v_flex,
-//!     },
-//!     div,
-//! };
+//! use gpui_kit::base::{ParentElement as _, Styled as _, v_flex};
+//! use gpui_kit::div;
 //! use guyu_ui::{Feedback, MutedText, PageHeader, Workspace};
 //!
 //! let page = Workspace::new(
@@ -36,7 +30,7 @@
 //!         .gap_4()
 //!         .child(
 //!             PageHeader::new("extensions-header", "扩展")
-//!                 .action(Button::new("refresh").ghost().label("刷新")),
+//!                 .action(div().text_sm().child("刷新")),
 //!         )
 //!         .child(MutedText::new("extensions-empty", "这台服务器没有已加载的扩展。"))
 //!         .child(Feedback::error("extensions-error", "无法读取扩展列表。")),
@@ -62,3 +56,6 @@ pub use list_row::ListRow;
 pub use muted_text::MutedText;
 pub use page_header::PageHeader;
 pub use workspace::Workspace;
+
+pub mod theme;
+pub use theme::{ActiveTheme as _, Appearance, GuyuTheme, StatusColors};

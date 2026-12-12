@@ -1,10 +1,8 @@
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, Styled as _, Window,
-    component::{scroll::ScrollableElement as _, v_flex},
-    div,
-    prelude::FluentBuilder as _,
+    RenderOnce, StatefulInteractiveElement as _, Styled as _, Window,
 };
+use gpui_kit::{base::v_flex, div, prelude::FluentBuilder as _};
 
 /// 页面外壳：固定头部与唯一的纵向滚动内容区。
 ///
@@ -58,7 +56,7 @@ impl RenderOnce for Workspace {
                     .id(scroll_id)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
                     .child(div().w_full().px_5().py_4().child(self.content)),
             )
     }

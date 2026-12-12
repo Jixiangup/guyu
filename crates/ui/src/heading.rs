@@ -1,8 +1,10 @@
+use gpui_kit::div;
 use gpui_kit::{
     App, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    component::ActiveTheme as _, div,
 };
+
+use crate::theme::ActiveTheme as _;
 
 /// 标题在页面结构中的层级。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,11 +68,12 @@ impl Heading {
 
 impl RenderOnce for Heading {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.guyu_theme();
         let element = div()
             .id(self.id)
             .role(Role::Heading)
             .aria_label(self.text.clone())
-            .text_color(cx.theme().foreground)
+            .text_color(theme.tokens.colors.foreground)
             .font_weight(FontWeight::SEMIBOLD);
 
         match self.level {

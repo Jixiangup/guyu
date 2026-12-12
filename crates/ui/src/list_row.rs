@@ -1,13 +1,15 @@
+use gpui_kit::base::v_flex;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement, RenderOnce,
     Styled as _, Window,
-    component::{ActiveTheme as _, v_flex},
 };
+
+use crate::theme::ActiveTheme as _;
 
 /// 列表中的重复条目容器：顶部细线、统一纵向内边距与内容间距。
 ///
-/// 条目内容由调用方组装；需要点击行为的条目应在内部使用语义组件
-/// （如 `gpui_kit::component::button::Button`），不要给本容器挂点击回调。
+/// 条目内容由调用方组装；需要点击行为的条目应在内部使用语义组件，
+/// 不要给本容器挂点击回调。
 #[derive(IntoElement)]
 pub struct ListRow {
     id: ElementId,
@@ -49,7 +51,7 @@ impl RenderOnce for ListRow {
             .gap_2()
             .py_3()
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.guyu_theme().tokens.colors.border)
             .children(self.children)
     }
 }

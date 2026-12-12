@@ -1,6 +1,7 @@
+use gpui_kit::base::h_flex;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, SharedString, Styled as _, Window, component::h_flex,
+    RenderOnce, SharedString, Styled as _, Window,
 };
 
 use crate::heading::Heading;

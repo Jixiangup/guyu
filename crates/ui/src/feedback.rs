@@ -1,7 +1,10 @@
+use gpui_kit::div;
 use gpui_kit::{
-    App, ElementId, IntoElement, RenderOnce, SharedString, Styled as _, Window,
-    component::{ActiveTheme as _, live_region::LiveRegion},
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
+
+use crate::theme::ActiveTheme as _;
 
 /// 反馈文本的语气，决定语义颜色与朗读场景。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,8 +20,8 @@ pub enum FeedbackTone {
 
 /// 动态状态或错误反馈行，交给辅助技术按状态播报。
 ///
-/// 内容随状态变化时应由调用方保留 [`Feedback`]，并用稳定的 `id` 重新渲染；
-/// `id` 变化会被辅助技术当作新的状态节点再次播报。空白文本不产生播报。
+/// 内容随状态变化时应由调用方保留 [`Feedback`]，并用稳定的 `id` 重新渲染。
+/// 空白文本不产生播报。
 #[derive(IntoElement)]
 pub struct Feedback {
     id: ElementId,
@@ -70,14 +73,19 @@ impl Feedback {
 
 impl RenderOnce for Feedback {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.guyu_theme();
         let color = match self.tone {
-            FeedbackTone::Muted => cx.theme().muted_foreground,
-            FeedbackTone::Success => cx.theme().success,
-            FeedbackTone::Error => cx.theme().danger,
+            FeedbackTone::Muted => theme.tokens.colors.muted_foreground,
+            FeedbackTone::Success => theme.status.success,
+            FeedbackTone::Error => theme.status.danger,
         };
 
-        LiveRegion::new(self.id, self.text)
+        div()
+            .id(self.id)
+            .role(Role::Status)
+            .aria_label(self.text.clone())
             .text_sm()
             .text_color(color)
+            .child(self.text)
     }
 }
