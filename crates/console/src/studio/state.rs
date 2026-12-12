@@ -126,6 +126,10 @@ pub struct StudioApp {
     pub following: HashSet<String>,
     /// 追更排期覆盖。
     pub schedules: HashMap<String, FollowSchedule>,
+    /// 追更设置弹层里的草稿排期，保存时才写回。
+    pub follow_draft: FollowSchedule,
+    /// 追更时刻输入框，形如 `10:00`。
+    pub follow_time_input: Entity<InputState>,
     /// 当前页面。
     pub route: Route,
     /// 当前浮层。
@@ -176,6 +180,7 @@ impl StudioApp {
         });
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索剧集、电影…"));
         let range_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 1-5,9"));
+        let follow_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 10:00"));
 
         let mut following = HashSet::new();
         following.insert("m6".to_owned());
@@ -208,6 +213,8 @@ impl StudioApp {
             runs: fixtures::runs(),
             following,
             schedules,
+            follow_draft: FollowSchedule::default(),
+            follow_time_input,
             route: Route::Theater,
             overlay: Overlay::None,
             selection: BTreeSet::new(),
@@ -585,6 +592,56 @@ impl StudioApp {
         );
     }
 
+    /// 打开追更设置弹层，把已有排期载入草稿。
+    pub fn open_follow_dialog(
+        &mut self,
+        media_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_draft = self.schedules.get(media_id).cloned().unwrap_or_default();
+        let text = self.follow_draft.time.clone().unwrap_or_default();
+        self.follow_time_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.overlay = Overlay::Follow(media_id.to_owned());
+        cx.notify();
+    }
+
+    /// 在草稿里切换每周几。
+    pub fn set_follow_weekday(&mut self, weekday: &str, cx: &mut Context<Self>) {
+        self.follow_draft.weekday = if self.follow_draft.weekday.as_deref() == Some(weekday) {
+            None
+        } else {
+            Some(weekday.to_owned())
+        };
+        cx.notify();
+    }
+
+    /// 保存追更草稿并开启追更。
+    pub fn save_follow(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.follow_time_input.read(cx).value().to_string();
+        let time = raw.trim().to_owned();
+        if !time.is_empty() && parse_clock(&time).is_none() {
+            self.notice = Some("播出时刻需要形如 10:00".to_owned());
+            cx.notify();
+            return;
+        }
+        self.follow_draft.time = (!time.is_empty()).then_some(time);
+        let schedule = self.follow_draft.clone();
+        self.set_following(media_id, true, Some(schedule), cx);
+        self.overlay = Overlay::None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// 取消追更并关闭弹层。
+    pub fn unfollow(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_following(media_id, false, None, cx);
+        self.overlay = Overlay::None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     /// 切换追更。
     pub fn set_following(
         &mut self,
@@ -769,6 +826,16 @@ pub enum Preset {
     Clear,
 }
 
+/// 解析 `HH:MM` 形式的播出时刻，返回 (时, 分)。
+///
+/// 只接受 24 小时制两位小时与两位分钟，超出范围返回 `None`。
+pub fn parse_clock(text: &str) -> Option<(u32, u32)> {
+    let (hour, minute) = text.split_once(':')?;
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = minute.trim().parse().ok()?;
+    (hour < 24 && minute < 60).then_some((hour, minute))
+}
+
 /// 解析 `1-5,9` 形式的集号区间。
 ///
 /// # Errors
@@ -823,6 +890,16 @@ mod tests {
     }
 
     #[test]
+    fn clock_parsing_rejects_out_of_range_values() {
+        assert_eq!(parse_clock("10:00"), Some((10, 0)));
+        assert_eq!(parse_clock("0:30"), Some((0, 30)));
+        assert_eq!(parse_clock("24:00"), None);
+        assert_eq!(parse_clock("10:60"), None);
+        assert_eq!(parse_clock("10点"), None);
+        assert_eq!(parse_clock(""), None);
+    }
+
+    #[test]
     fn dismiss_layer_prefers_overlay_then_falls_back_to_theater() {
         // 用一个最小状态验证纯转移逻辑，不依赖窗口。
         let mut overlay = Overlay::Search;
@@ -832,7 +909,7 @@ mod tests {
         };
 
         // 有浮层：先收浮层，路由不变。
-        let mut dismiss = |overlay: &mut Overlay, route: &mut Route| {
+        let dismiss = |overlay: &mut Overlay, route: &mut Route| {
             if !matches!(overlay, Overlay::None) {
                 *overlay = Overlay::None;
                 return true;

@@ -10,7 +10,7 @@ use super::{
     super::{
         model::{Media, Run, RunItemState},
         shell::run_pill,
-        state::{FollowSchedule, Overlay, StudioApp},
+        state::{Overlay, StudioApp},
     },
     detail::avatar,
 };
@@ -430,16 +430,19 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
         .next_air_date
         .clone()
         .unwrap_or_else(|| "元数据没有给出日期".to_owned());
-    let time = schedule.time.clone().unwrap_or_else(|| "未指定".to_owned());
+    let _time = schedule.time.clone().unwrap_or_else(|| "未指定".to_owned());
 
     let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+    let draft = app.follow_draft.clone();
     let weekday_row = div()
         .flex()
         .flex_wrap()
         .gap(px(6.))
         .children(weekdays.iter().map(|day| {
-            let selected = schedule.weekday.as_deref() == Some(*day);
-            Button::new(format!("follow-day-{day}"))
+            let selected = draft.weekday.as_deref() == Some(*day);
+            let day = (*day).to_owned();
+            let button_id = format!("follow-day-{day}");
+            Button::new(gpui_kit::ElementId::from(button_id))
                 .variant(if selected {
                     ButtonVariant::Default
                 } else {
@@ -447,6 +450,9 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
                 })
                 .size(ButtonSize::XSmall)
                 .label(format!("每周{day}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_follow_weekday(&day, cx);
+                }))
         }));
 
     div()
@@ -481,7 +487,11 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
                     Button::new("follow-close")
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::XSmall)
-                        .label("关闭"),
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.overlay = Overlay::None;
+                            cx.notify();
+                        })),
                 ),
         )
         .child(
@@ -498,9 +508,26 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
                 .child(weekday_row)
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(colors.muted_foreground)
-                        .child(format!("播出时刻：{time}")),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(colors.muted_foreground)
+                                .child("播出时刻"),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .child(TextField::new("follow-time", &app.follow_time_input).height(28.)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(colors.muted_foreground)
+                                .child("选填；填了会让首次查找更贴近真实更新时间"),
+                        ),
                 )
                 .child(
                     div()
@@ -522,10 +549,8 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
                             .variant(ButtonVariant::Danger)
                             .size(ButtonSize::Small)
                             .label("取消追更")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_following(&media_id_unfollow, false, None, cx);
-                                this.overlay = Overlay::None;
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.unfollow(&media_id_unfollow, window, cx);
                             })),
                     )
                 })
@@ -534,18 +559,8 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
                     Button::new("follow-save")
                         .size(ButtonSize::Small)
                         .label("保存")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_following(
-                                &media_id,
-                                true,
-                                Some(FollowSchedule {
-                                    weekday: None,
-                                    time: None,
-                                }),
-                                cx,
-                            );
-                            this.overlay = Overlay::None;
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.save_follow(&media_id, window, cx);
                         })),
                 ),
         )

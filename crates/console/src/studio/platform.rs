@@ -107,10 +107,13 @@ impl Platform {
         52.
     }
 
-    /// 标题栏左侧为窗口控件预留的宽度（macOS 红绿灯）。
+    /// 标题栏左侧为窗口控件预留的宽度。
+    ///
+    /// macOS 红绿灯从 x=20 开始，三个 14px 圆点加 8px 间距占到 78，
+    /// 再留 14px 呼吸空间给品牌文字。
     pub fn titlebar_leading_inset(self) -> f32 {
         match self {
-            Self::Macos => 78.,
+            Self::Macos => 92.,
             _ => 16.,
         }
     }

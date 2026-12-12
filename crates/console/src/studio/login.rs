@@ -143,8 +143,8 @@ pub fn render(
             .pr(px(platform.titlebar_trailing_inset()))
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(colors.muted_foreground)
+                    .text_size(px(13.))
+                    .text_color(colors.foreground.alpha(0.82))
                     .child("连接到谷雨"),
             )
             .on_mouse_down(

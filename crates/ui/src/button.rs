@@ -41,6 +41,9 @@ pub enum ButtonSize {
     Large,
 }
 
+/// 点击回调签名：与 GPUI 的 `cx.listener` 返回值一致，避免在字段上写完整类型。
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
 /// 谷雨风格的按钮。
 ///
 /// # Examples
@@ -63,7 +66,7 @@ pub struct Button {
     disabled: bool,
     selected: bool,
     style: gpui_kit::StyleRefinement,
-    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    on_click: Option<ClickHandler>,
 }
 
 impl Button {

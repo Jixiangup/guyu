@@ -88,8 +88,9 @@ pub fn run(cx: &mut App) {
             // 桌面端隐藏系统标题栏，导航与窗口控件都由 studio 自己画，
             // 避免「系统标题栏 + 应用顶栏」两层堆叠。
             appears_transparent: platform.is_desktop(),
-            // 红绿灯垂直居中于我们 52px 的标题栏。
-            traffic_light_position: None,
+            // 红绿灯的容器高度 = 按钮高 + 2 × y，因此 y = (52 − 12) / 2 = 20
+            // 让系统把三个圆点垂直居中在我们这条 52px 标题栏里。
+            traffic_light_position: (platform == Platform::Macos).then(|| point(px(20.), px(20.))),
         }),
         ..Default::default()
     };

@@ -251,14 +251,12 @@ fn head(
                                             } else {
                                                 "追更"
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 let Some(media) = this.current_media() else {
                                                     return;
                                                 };
                                                 let media_id = media.id.clone();
-                                                this.overlay =
-                                                    super::super::state::Overlay::Follow(media_id);
-                                                cx.notify();
+                                                this.open_follow_dialog(&media_id, window, cx);
                                             })),
                                     )
                                 }),
