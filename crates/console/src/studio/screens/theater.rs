@@ -78,7 +78,12 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElem
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme.status.accent)
-                                    .child(format!("本周入库 · {}", media.source)),
+                                    // 宿主没给数据源名时只显示前半句，不留悬空的分隔符。
+                                    .child(if media.source.is_empty() {
+                                        "本周入库".to_owned()
+                                    } else {
+                                        format!("本周入库 · {}", media.source)
+                                    }),
                             )
                             .child(div().text_size(px(46.)).child(media.title.clone()))
                             .child(
@@ -87,6 +92,13 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElem
                                     .text_color(colors.muted_foreground)
                                     .child(if media.kind.is_movie() {
                                         "电影".to_owned()
+                                    } else if aired == 0 {
+                                        // 没有元数据时集数未知，不能显示「已入库 0/0 集」。
+                                        format!(
+                                            "{} · {}",
+                                            media.kind.label(),
+                                            media.airing.summary(0)
+                                        )
                                     } else {
                                         format!(
                                             "{} · {} · 已入库 {library}/{aired} 集",

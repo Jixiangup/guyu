@@ -8,7 +8,7 @@ description = "Guyu 控制台共享界面组件：页面外壳、标题栏、反
 repository = "https://github.com/Jixiangup/guyu"
 readme = "README.md"
 # 主题包 schema 作为发布物的一部分：用户按 schema 写 theme.json 即可获得校验与补全。
-include = ["src/**/*.rs", "theme.schema.json", "README.md"]
+include = ["src/**/*.rs", "assets/**/*.svg", "theme.schema.json", "README.md"]
 rust-version = "1.100"
 
 [lib]

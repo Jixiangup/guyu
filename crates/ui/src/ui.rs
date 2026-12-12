@@ -60,6 +60,7 @@ pub use workspace::Workspace;
 
 mod button;
 mod empty_state;
+mod icon;
 mod pill;
 mod poster;
 mod spinner;
@@ -68,6 +69,7 @@ mod text_field;
 pub mod theme;
 pub use button::{Button, ButtonSize, ButtonVariant};
 pub use empty_state::EmptyState;
+pub use icon::Icon;
 pub use pill::{Pill, PillTone};
 pub use poster::PosterTile;
 pub use spinner::{Spinner, SpinnerSize};

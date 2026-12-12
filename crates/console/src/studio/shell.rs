@@ -149,44 +149,46 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
                             })),
                     )
                 })
-                .child(
-                    Button::new("chrome-search")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Small)
-                        .label("搜索")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_search(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("chrome-theme")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::XSmall)
-                        .label(if theme.is_dark() { "纸" } else { "夜" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_theme(cx);
-                        })),
-                )
-                .child(
-                    Button::new("chrome-extensions")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::XSmall)
-                        .selected(matches!(app.route, Route::Extensions))
-                        .label("扩展")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_extensions(cx);
-                        })),
-                )
-                .child(
-                    Button::new("chrome-settings")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::XSmall)
-                        .selected(matches!(app.route, Route::Settings))
-                        .label("设置")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings(cx);
-                        })),
-                ),
+                .child(icon_button(
+                    "chrome-search",
+                    "search",
+                    "搜索（⌘K）",
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.open_search(window, cx);
+                    }),
+                ))
+                .child(icon_button(
+                    "chrome-theme",
+                    if theme.is_dark() { "sun" } else { "moon" },
+                    if theme.is_dark() {
+                        "切换到纸主题"
+                    } else {
+                        "切换到夜主题"
+                    },
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_theme(cx);
+                    }),
+                ))
+                .child(icon_button(
+                    "chrome-extensions",
+                    "blocks",
+                    "扩展",
+                    matches!(app.route, Route::Extensions),
+                    cx.listener(|this, _, _, cx| {
+                        this.open_extensions(cx);
+                    }),
+                ))
+                .child(icon_button(
+                    "chrome-settings",
+                    "settings-2",
+                    "设置",
+                    matches!(app.route, Route::Settings),
+                    cx.listener(|this, _, _, cx| {
+                        this.open_settings(cx);
+                    }),
+                )),
         )
         .when(
             matches!(controls, super::platform::WindowControls::ButtonsRight),
@@ -196,6 +198,26 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
             matches!(controls, super::platform::WindowControls::RoundRight),
             |bar| bar.child(round_window_buttons(cx)),
         )
+}
+
+/// 标题栏的图标按钮：只画图标，悬停显示说明。
+///
+/// 图标按钮必须带 tooltip 与可访问名：没有文字时，光看图形无法判断功能，
+/// 读屏也拿不到标签。
+fn icon_button(
+    id: &'static str,
+    icon: &'static str,
+    tooltip: &'static str,
+    selected: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    Button::new(id)
+        .variant(ButtonVariant::Ghost)
+        .size(ButtonSize::Small)
+        .icon(icon)
+        .selected(selected)
+        .tooltip(tooltip)
+        .on_click(on_click)
 }
 
 /// 标题栏空白区：按下即拖动窗口。

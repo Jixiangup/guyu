@@ -57,6 +57,17 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .flex()
         .flex_col()
         .gap(px(8.))
+        .when(
+            view.store.is_empty() && view.store_error.is_none(),
+            |list| {
+                list.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child("官方目录暂时没有可安装的扩展"),
+                )
+            },
+        )
         .children(view.store.iter().map(|extension| {
             let name = extension.name.clone();
             let version = extension
@@ -156,8 +167,18 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                     .child(error),
             )
         })
-        .child(section("已安装", installed))
-        .child(section("官方目录", store))
+        .child(section_with_error(
+            "已安装",
+            view.installed_error.clone(),
+            installed,
+            &theme,
+        ))
+        .child(section_with_error(
+            "官方目录",
+            view.store_error.clone(),
+            store,
+            &theme,
+        ))
         .child(platform_block(app, cx))
 }
 
@@ -202,13 +223,40 @@ fn platform_block(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElem
         )
 }
 
-fn section(title: &str, content: impl IntoElement) -> impl IntoElement {
+/// 带错误说明的分区。
+///
+/// 官方目录与已安装列表是两条独立的数据线：一条失败只影响自己那一块，
+/// 不能因为镜像不可用就让「已安装」也显示成空的。
+fn section_with_error(
+    title: &str,
+    error: Option<String>,
+    content: impl IntoElement,
+    theme: &guyu_ui::GuyuTheme,
+) -> impl IntoElement {
+    let colors = theme.tokens.colors;
+
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
         .child(div().text_size(px(14.)).child(title.to_owned()))
+        .when_some(error, |section, error| {
+            section.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.status.danger)
+                    .child(error),
+            )
+        })
         .child(content)
+        .when(title == "官方目录", |section| {
+            section.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(colors.muted_foreground)
+                    .child("目录为空时可用下面的离线安装"),
+            )
+        })
 }
 
 /// 浏览器端的空状态说明，避免整页只有一句禁用按钮。

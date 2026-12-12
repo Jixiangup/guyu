@@ -166,6 +166,8 @@ pub struct StudioApp {
     pub bootstrap_data: bool,
     /// 点播提交中的提示；为空表示空闲。
     pub demanding: Option<String>,
+    /// 等待切到主窗口的会话；由渲染阶段消费。
+    pub pending_session: Option<SessionPayload>,
     /// 扩展页数据：已安装扩展与官方目录。
     pub extensions: ExtensionsView,
     /// 设置页数据：宿主配置与环境信息。
@@ -309,6 +311,7 @@ impl StudioApp {
             connected: false,
             bootstrap_data: false,
             demanding: None,
+            pending_session: None,
             extensions: ExtensionsView::default(),
             settings: SettingsView::default(),
             preview: PreviewState::Idle,
@@ -450,6 +453,26 @@ impl StudioApp {
             app.connect(window, cx);
         }
 
+        app
+    }
+
+    /// 用已完成的连接创建主界面实例。
+    ///
+    /// 与 [`StudioApp::new`] 的区别只在于一上来就是已连接状态：登录窗口关掉后，
+    /// 主窗口直接从宿主数据开始渲染，不再经历一次登录界面。
+    pub fn new_connected(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: SessionPayload,
+    ) -> Self {
+        let mut app = Self::new(window, cx);
+        app.connected = true;
+        app.route = Route::Theater;
+        app.client = Some(session.client);
+        app.connection = Some(session.connection);
+        app.apply_snapshot(session.tasks, session.media);
+        app.save_preferences(cx);
+        app.start_event_stream(cx);
         app
     }
 
@@ -983,21 +1006,43 @@ impl StudioApp {
         self.extensions.error = None;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let installed = client.list_extensions(100, None).await;
-            let store = client.list_store_extensions(100, None).await;
-            this.update(cx, |app, cx| {
-                app.extensions.loading = false;
-                match (installed, store) {
-                    (Ok(installed), Ok(store)) => {
-                        app.extensions.installed = installed.items;
-                        app.extensions.store = store.items;
-                        app.extensions.error = None;
+        // 两个请求彼此独立且并发：官方目录要回源、常常慢到秒级，串行会让
+        // 「已安装」跟着一起等；一条失败也只影响自己那一块。
+        {
+            let client = client.clone();
+            cx.spawn(async move |this, cx| {
+                let result = client.list_extensions(100, None).await;
+                this.update(cx, |app, cx| {
+                    match result {
+                        Ok(page) => {
+                            app.extensions.installed = page.items;
+                            app.extensions.installed_error = None;
+                        }
+                        Err(error) => {
+                            app.extensions.installed_error = Some(describe_client_error(&error));
+                        }
                     }
-                    (Err(error), _) | (_, Err(error)) => {
-                        app.extensions.error = Some(describe_client_error(&error));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = client.list_store_extensions(100, None).await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(page) => {
+                        app.extensions.store = page.items;
+                        app.extensions.store_error = None;
+                    }
+                    Err(error) => {
+                        app.extensions.store_error = Some(describe_client_error(&error));
                     }
                 }
+                // 目录是最后返回的那条：它落地后整页才算加载完。
+                app.extensions.loading = false;
                 cx.notify();
             })
             .ok();
@@ -1373,22 +1418,25 @@ impl StudioApp {
             }
             .await;
 
-            this.update_in(cx, |app, window, cx| {
+            this.update(cx, |app, cx| {
                 app.connect.busy = ConnectBusy::Idle;
                 match result {
                     Ok((tasks, media)) => {
+                        app.connect.status = None;
+                        // 先把连接结果落进状态与偏好，再在下一帧切窗口：
+                        // 切窗口会关掉当前窗口，不能在渲染/更新的同一栈帧里做。
                         app.connected = true;
                         app.route = Route::Theater;
-                        app.client = Some(client);
-                        app.connection = Some((display_name, server));
-                        app.connect.status = None;
-                        app.apply_snapshot(tasks, media);
+                        app.client = Some(client.clone());
+                        app.connection = Some((display_name.clone(), server.clone()));
+                        app.apply_snapshot(tasks.clone(), media.clone());
                         app.save_preferences(cx);
-                        app.start_event_stream(cx);
-
-                        let (width, height) =
-                            super::login::app_window_size(super::platform::Platform::current());
-                        window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+                        app.pending_session = Some(SessionPayload {
+                            client,
+                            connection: (display_name, server),
+                            tasks,
+                            media,
+                        });
                     }
                     Err(error) => {
                         app.connect.status = Some(ConnectStatus {
@@ -1581,7 +1629,10 @@ impl StudioApp {
                 kind: None,
                 season: None,
             };
-            let result = client.preview_metadata(&request).await;
+            // 8 秒够宿主调一次数据源；超时说明扩展不可达或没配置，早说早好。
+            let result = client
+                .preview_metadata_with_timeout(&request, std::time::Duration::from_secs(8))
+                .await;
 
             this.update(cx, |app, cx| {
                 if app.preview_generation != generation {
@@ -1589,6 +1640,10 @@ impl StudioApp {
                 }
                 app.preview = match result {
                     Ok(metadata) => PreviewState::Ready(Box::new(metadata)),
+                    Err(guyu_client::ClientError::Transport(_))
+                    | Err(guyu_client::ClientError::StreamTimeout) => PreviewState::Failed(
+                        "元数据查询超时：宿主可能没配置元数据扩展或数据源不可达".to_owned(),
+                    ),
                     Err(error) => PreviewState::Failed(describe_client_error(&error)),
                 };
                 cx.notify();
@@ -1691,6 +1746,45 @@ impl StudioApp {
     }
 }
 
+/// 把登录窗口换成主界面窗口。
+///
+/// 桌面端新开一个按主界面尺寸居中的窗口，再关掉登录窗口：GPUI 只提供 `resize`，
+/// 没有移动窗口的接口，原地放大后位置仍停在登录窗左上角，右侧会顶出屏幕。
+/// 浏览器端只有一个画布，原地 resize 即可。
+///
+/// 由 [`StudioApp::render`] 在下一帧调用：关闭当前窗口不能发生在正在更新的同一帧里。
+pub fn switch_to_main_window(
+    cx: &mut Context<StudioApp>,
+    window: &mut Window,
+    session: SessionPayload,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        super::open_app_window(cx, session);
+        window.remove_window();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (width, height) = super::login::app_window_size(super::platform::Platform::current());
+        window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+        let _ = session;
+    }
+}
+
+/// 登录成功后带进主窗口的会话数据。
+///
+/// 主界面窗口是新开的（见 [`super::open_app_window`]），因此连接结果要跨窗口传过去。
+pub struct SessionPayload {
+    /// 已构造好的宿主客户端。
+    pub client: guyu_client::Client,
+    /// 展示名与宿主地址。
+    pub connection: (String, String),
+    /// 连接时读到的任务。
+    pub tasks: Vec<guyu_api::TaskRow>,
+    /// 连接时读到的媒体。
+    pub media: Vec<guyu_api::MediaRecord>,
+}
+
 /// 扩展页的数据。
 #[derive(Default)]
 pub struct ExtensionsView {
@@ -1702,7 +1796,11 @@ pub struct ExtensionsView {
     pub installing: Option<String>,
     /// 是否正在读取列表。
     pub loading: bool,
-    /// 上一次操作的错误。
+    /// 读取已安装列表失败的原因。
+    pub installed_error: Option<String>,
+    /// 读取官方目录失败的原因（离线或镜像不可用）。
+    pub store_error: Option<String>,
+    /// 安装操作的错误。
     pub error: Option<String>,
 }
 

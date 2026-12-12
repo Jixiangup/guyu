@@ -2,7 +2,6 @@ use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     Application, ApplicationHandle,
-    assets::Assets,
     web::{CanvasFontFallback, WebBackendPreference, WebPlatform},
 };
 use wasm_bindgen::prelude::*;
@@ -31,7 +30,7 @@ pub fn start(dark: bool) -> Result<(), JsValue> {
     let http_client = Arc::new(platform.fetch_http_client());
     let app = Application::with_platform(platform)
         .with_http_client(http_client)
-        .with_assets(Assets::new(origin.clone()));
+        .with_assets(crate::assets::ConsoleAssets::new(origin.clone()));
 
     let handle = app.run_embedded(move |cx| {
         gpui_kit::init(cx);

@@ -28,6 +28,15 @@ impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme.clone().install(cx);
 
+        // 连接成功后换窗口：等这一帧结束再动窗口，避免在更新途中关掉自己。
+        if self.pending_session.is_some() {
+            cx.defer_in(window, |this, window, cx| {
+                if let Some(session) = this.pending_session.take() {
+                    state::switch_to_main_window(cx, window, session);
+                }
+            });
+        }
+
         // 首帧之后聚焦根视图，键盘命令才有派发路径；之后不再抢焦点，避免打断输入框。
         if !self.focus_ready {
             self.focus_ready = true;
@@ -95,6 +104,72 @@ pub fn bind_keys(cx: &mut App) {
 /// 把窗口居中到主显示器可用区域（排除菜单栏与 Dock）。
 ///
 /// 拿不到显示器信息时退回左上角留白，避免窗口跑到屏幕外。
+/// 构造 studio 窗口选项：尺寸、位置与自绘标题栏设置。
+fn window_options(
+    platform: Platform,
+    origin: gpui_kit::Point<gpui_kit::Pixels>,
+    width: f32,
+    height: f32,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin,
+            size: size(px(width), px(height)),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some(login::window_title().into()),
+            // 桌面端隐藏系统标题栏，导航与窗口控件都由 studio 自己画，
+            // 避免「系统标题栏 + 应用顶栏」两层堆叠。
+            appears_transparent: platform.is_desktop(),
+            // 红绿灯的容器高度 = 按钮高 + 2 × y，因此 y = (52 − 12) / 2 = 20
+            // 让系统把三个圆点垂直居中在我们这条 52px 标题栏里。
+            traffic_light_position: (platform == Platform::Macos).then(|| point(px(20.), px(20.))),
+        }),
+        ..Default::default()
+    }
+}
+
+/// 连接成功后打开主界面窗口。
+///
+/// # 为什么新开窗口而不是原地放大
+///
+/// GPUI 只提供 `resize`，没有移动窗口的接口。登录窗口是 920×600 居中，原地放大到
+/// 1440×900 后位置仍停在登录窗的左上角，窗口右侧会顶出屏幕（顶栏操作与窗口按钮全看不见）。
+/// 因此连接成功后新开一个按主界面尺寸居中的窗口，再关掉登录窗口。
+///
+/// 浏览器端只有一个画布，仍走原地 resize。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_app_window(cx: &mut App, session: state::SessionPayload) {
+    let platform = Platform::current();
+    let (width, height) = login::app_window_size(platform);
+    let (width, height) = clamp_to_display(cx, width, height);
+    let origin = centered_origin(cx, width, height);
+    let options = window_options(platform, origin, width, height);
+
+    let opening = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| StudioApp::new_connected(window, cx, session))
+    });
+    opening.detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+/// 把窗口尺寸钳制到主显示器可用区内，并留出边距。
+///
+/// 目标尺寸是按常见笔记本屏幕定的；接小屏幕或分屏时不能直接把窗口开到比屏幕还大，
+/// 否则右侧与底部内容永久不可见，用户也没法用鼠标拖回来。
+fn clamp_to_display(cx: &App, width: f32, height: f32) -> (f32, f32) {
+    /// 窗口与屏幕边缘之间至少保留的间距。
+    const MARGIN: f32 = 24.;
+
+    let Some(display) = cx.primary_display() else {
+        return (width, height);
+    };
+    let bounds = display.visible_bounds();
+    let available_width = f32::from(bounds.size.width) - MARGIN * 2.;
+    let available_height = f32::from(bounds.size.height) - MARGIN * 2.;
+    (width.min(available_width), height.min(available_height))
+}
+
 fn centered_origin(cx: &App, width: f32, height: f32) -> gpui_kit::Point<gpui_kit::Pixels> {
     let Some(display) = cx.primary_display() else {
         return point(px(40.), px(40.));
@@ -123,6 +198,7 @@ pub fn run(cx: &mut App) {
     } else {
         login::window_size(platform)
     };
+    let (width, height) = clamp_to_display(cx, width, height);
     let origin = match std::env::var("GUYU_STUDIO_ORIGIN").ok().as_deref() {
         Some(value) => {
             let mut parts = value
@@ -135,22 +211,7 @@ pub fn run(cx: &mut App) {
         None => centered_origin(cx, width, height),
     };
 
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin,
-            size: size(px(width), px(height)),
-        })),
-        titlebar: Some(TitlebarOptions {
-            title: Some(login::window_title().into()),
-            // 桌面端隐藏系统标题栏，导航与窗口控件都由 studio 自己画，
-            // 避免「系统标题栏 + 应用顶栏」两层堆叠。
-            appears_transparent: platform.is_desktop(),
-            // 红绿灯的容器高度 = 按钮高 + 2 × y，因此 y = (52 − 12) / 2 = 20
-            // 让系统把三个圆点垂直居中在我们这条 52px 标题栏里。
-            traffic_light_position: (platform == Platform::Macos).then(|| point(px(20.), px(20.))),
-        }),
-        ..Default::default()
-    };
+    let options = window_options(platform, origin, width, height);
 
     bind_keys(cx);
 

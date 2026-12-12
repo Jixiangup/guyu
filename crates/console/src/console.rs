@@ -11,6 +11,7 @@
 
 #![deny(missing_docs)]
 
+mod assets;
 pub mod studio;
 
 #[cfg(target_arch = "wasm32")]
@@ -23,7 +24,7 @@ use gpui_kit::App;
 /// 启动原生窗口。
 pub fn run_desktop() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::ConsoleAssets::new(""))
         .run(|cx| {
             gpui_kit::init(cx);
             studio::run(cx);

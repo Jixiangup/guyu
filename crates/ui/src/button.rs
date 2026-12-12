@@ -5,9 +5,10 @@
 
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Refineable as _, RenderOnce, Styled as _, Window,
+    ParentElement as _, Refineable as _, RenderOnce, SharedString, Styled as _, Window,
     base::Button as BaseButton,
 };
+use gpui_kit::{AppContext as _, StatefulInteractiveElement as _};
 
 use crate::theme::ActiveTheme as _;
 
@@ -41,6 +42,32 @@ pub enum ButtonSize {
     Large,
 }
 
+/// 只有一行文字的 tooltip 内容。
+struct TooltipLabel {
+    text: &'static str,
+}
+
+impl gpui_kit::Render for TooltipLabel {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let theme = cx.guyu_theme();
+        let colors = theme.tokens.colors;
+        gpui_kit::div()
+            .px(gpui_kit::px(8.))
+            .py(gpui_kit::px(4.))
+            .rounded(theme.tokens.radius.sm)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .text_size(gpui_kit::px(11.))
+            .text_color(colors.foreground)
+            .child(self.text)
+    }
+}
+
 /// 点击回调签名：与 GPUI 的 `cx.listener` 返回值一致，避免在字段上写完整类型。
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -66,6 +93,9 @@ pub struct Button {
     disabled: bool,
     selected: bool,
     loading: bool,
+    icon: Option<SharedString>,
+    tooltip: Option<&'static str>,
+    accessibility_label: Option<SharedString>,
     style: gpui_kit::StyleRefinement,
     on_click: Option<ClickHandler>,
 }
@@ -81,6 +111,9 @@ impl Button {
             disabled: false,
             selected: false,
             loading: false,
+            icon: None,
+            tooltip: None,
+            accessibility_label: None,
             style: gpui_kit::StyleRefinement::default(),
             on_click: None,
         }
@@ -107,6 +140,26 @@ impl Button {
     /// 设为禁用。禁用按钮不参与 Tab 遍历，也不响应指针与键盘。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 在文字前放一个图标，取自本 crate 的 `assets/icons/`。
+    pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
+        self.icon = Some(name.into());
+        self
+    }
+
+    /// 悬停时显示一行说明。
+    ///
+    /// 只有图标的按钮必须设置：没有文字时图形无法自解释，读屏也拿不到标签。
+    pub fn tooltip(mut self, text: &'static str) -> Self {
+        self.tooltip = Some(text);
+        self
+    }
+
+    /// 供读屏使用的可访问名；缺省时用 tooltip 文案。
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
         self
     }
 
@@ -141,7 +194,10 @@ impl gpui_kit::Styled for Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    // 返回具体的 `AnyElement` 而不是 `impl IntoElement`：tooltip 包装层与纯按钮
+    // 是两种元素，需要在同一个返回类型下统一。
+    #[allow(refining_impl_trait)]
+    fn render(self, _: &mut Window, cx: &mut App) -> AnyElement {
         let theme = cx.guyu_theme();
         let colors = theme.tokens.colors;
         let status = theme.status;
@@ -192,14 +248,21 @@ impl RenderOnce for Button {
         let label = self
             .label
             .unwrap_or_else(|| gpui_kit::div().into_any_element());
-        // 加载中时把指示器拼在文本前面；没有文本时单独显示指示器。
-        let content = if self.loading {
-            gpui_kit::base::h_flex()
+        // 图标与加载指示器都排在文字前面；只有文字的按钮不额外包一层。
+        let has_leading = self.loading || self.icon.is_some();
+        let tooltip_id = format!("{}::tooltip", self.id);
+        let content = if has_leading {
+            let mut row = gpui_kit::base::h_flex()
                 .gap(gpui_kit::px(6.))
-                .items_center()
-                .child(crate::Spinner::new("button-spinner").size(crate::SpinnerSize::Small))
-                .child(label)
-                .into_any_element()
+                .items_center();
+            if self.loading {
+                row = row
+                    .child(crate::Spinner::new("button-spinner").size(crate::SpinnerSize::Small));
+            }
+            if let Some(icon) = self.icon.clone() {
+                row = row.child(crate::Icon::new(icon).size(text_size + 3.));
+            }
+            row.child(label).into_any_element()
         } else {
             label
         };
@@ -216,6 +279,14 @@ impl RenderOnce for Button {
             .disabled(inactive)
             .child(content);
 
+        if let Some(label) = self
+            .accessibility_label
+            .clone()
+            .or_else(|| self.tooltip.map(SharedString::from))
+        {
+            button = button.accessibility_label(label);
+        }
+
         if !inactive {
             button = button.hover(move |style| style.bg(hover_background));
         }
@@ -227,6 +298,19 @@ impl RenderOnce for Button {
             button = button.on_click(move |event, window, cx| handler(event, window, cx));
         }
 
-        button
+        // BaseButton 没暴露 tooltip 通道，因此在外层包一个同尺寸的 div 承载提示。
+        // 包装层不拦截指针事件：点击、悬停样式仍由内层按钮处理。
+        match self.tooltip {
+            Some(text) => gpui_kit::div()
+                .id(tooltip_id)
+                // 包装层必须自己参与布局：裸 `div()` 没有尺寸策略，
+                // 里面的按钮会塌成 0 宽，界面上整个按钮就"消失"了。
+                .flex()
+                .items_center()
+                .tooltip(move |_, cx| cx.new(|_| TooltipLabel { text }).into())
+                .child(button)
+                .into_any_element(),
+            None => button.into_any_element(),
+        }
     }
 }

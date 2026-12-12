@@ -234,6 +234,26 @@ impl Client {
         .await
     }
 
+    /// 预查元数据，使用独立超时。
+    ///
+    /// 界面上的输入联动需要快速反馈：数据源没配置或不可达时，宁可早点告诉用户，
+    /// 也不要让搜索框一直转圈等满 [`REQUEST_TIMEOUT`]。
+    ///
+    /// # Errors
+    /// 请求失败、超时、HTTP 状态异常或响应无法解析时返回错误。
+    pub async fn preview_metadata_with_timeout(
+        &self,
+        request: &MetadataPreviewRequest,
+        timeout: Duration,
+    ) -> Result<TaskMetadata, ClientError> {
+        request_json_with_timeout(
+            self.request(Method::POST, self.url(METADATA_PREVIEW_PATH))
+                .json(request),
+            timeout,
+        )
+        .await
+    }
+
     /// 在创建任务之前预查一次元数据。
     ///
     /// 与任务元数据查询走同一条扩展调用，但不创建任务、不入队。

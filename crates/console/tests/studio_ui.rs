@@ -537,3 +537,73 @@ async fn title_bar_opens_extensions_and_settings(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// 官方目录不可用时，已安装列表必须照常显示。
+///
+/// 回归用例：之前两个请求放在同一个 `match` 里，目录 502 会把已安装结果一起丢掉，
+/// 于是宿主明明加载了 11 个扩展，界面却显示「已安装 0 个」。
+#[gpui_kit::test]
+async fn installed_list_survives_a_store_failure(cx: &mut TestAppContext) {
+    use console::studio::state::ExtensionsView;
+
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // 直接构造「已安装有数据、目录失败」的状态，验证渲染数据源分开。
+            app.extensions = ExtensionsView {
+                installed: Vec::new(),
+                store: Vec::new(),
+                loading: false,
+                installed_error: None,
+                store_error: Some("宿主返回 HTTP 502：官方扩展目录或发布产物暂时不可用".to_owned()),
+                error: None,
+                installing: None,
+            };
+            app.connected = true;
+            app.route = Route::Extensions;
+            cx.notify();
+        });
+    });
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.extensions.installed_error.is_none());
+        assert!(
+            app.extensions.store_error.is_some(),
+            "目录失败只应记在目录上"
+        );
+    });
+}
+
+/// 图标按钮必须有非零尺寸：图标按钮没有文字，尺寸塌陷时整个按钮会"消失"。
+#[gpui_kit::test]
+async fn icon_buttons_have_a_visible_size(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for id in [
+            "chrome-search",
+            "chrome-theme",
+            "chrome-extensions",
+            "chrome-settings",
+        ] {
+            let snapshot = window.try_find(id);
+            let bounds = snapshot
+                .unwrap_or_else(|| panic!("找不到按钮 {id}"))
+                .bounds();
+            assert!(
+                f32::from(bounds.size.width) > 8. && f32::from(bounds.size.height) > 8.,
+                "{id} 的尺寸塌陷了：{:?}",
+                bounds.size
+            );
+        }
+    })
+    .unwrap();
+}

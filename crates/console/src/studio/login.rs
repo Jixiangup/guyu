@@ -217,11 +217,12 @@ pub fn render(
                 .child(form),
         );
 
+    // 桌面端：窗口本身就是这张卡片（920×600 固定小窗）。
     if platform.is_desktop() {
         return card.into_any_element();
     }
 
-    // 浏览器里没有窗口：页面给一层背景，登录部分是一块居中的卡片。
+    // 浏览器里没有窗口边界：页面背景上居中一块卡片。
     div()
         .flex()
         .items_center()

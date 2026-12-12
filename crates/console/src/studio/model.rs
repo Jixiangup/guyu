@@ -83,11 +83,14 @@ impl Airing {
     /// 播出状态的一句话描述，直接用于详情页头部。
     pub fn summary(&self, aired: usize) -> String {
         match self.status {
-            AiringStatus::Ended => match self.total {
+            // 集数来自元数据源；宿主没配扩展时是 0，不能写成「全 0 集」。
+            AiringStatus::Ended => match self.total.filter(|total| *total > 0) {
                 Some(total) => format!("已完结 · 全 {total} 集"),
-                None => format!("已完结 · 共 {aired} 集"),
+                None if aired > 0 => format!("已完结 · 共 {aired} 集"),
+                None => "集数未知".to_owned(),
             },
-            AiringStatus::Returning => format!("连载中 · 更新至第 {aired} 集"),
+            AiringStatus::Returning if aired > 0 => format!("连载中 · 更新至第 {aired} 集"),
+            AiringStatus::Returning => "连载中 · 集数未知".to_owned(),
             AiringStatus::Released => String::new(),
         }
     }
