@@ -94,7 +94,7 @@ impl Airing {
 }
 
 /// 演职员条目。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Person {
     /// 姓名。
     pub name: String,

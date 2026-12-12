@@ -44,6 +44,7 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         }))
         .child(
             div()
+                .id("overlay-panel")
                 .flex()
                 .flex_col()
                 .rounded(theme.tokens.radius.lg)
@@ -51,6 +52,10 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
                 .border_color(theme.tokens.colors.border)
                 .bg(theme.tokens.colors.surface)
                 .shadow_lg()
+                // 面板内的点击不再冒泡到背景，否则点输入框会把浮层关掉。
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
                 .child(content),
         )
 }
@@ -66,7 +71,13 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
         .w(px(720.))
         .child(
             div()
+                .id("search-field-row")
                 .p(px(14.))
+                // 点输入框周围的留白也应该聚焦到输入框，而不是关掉浮层。
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_search_input(window, cx);
+                    cx.stop_propagation();
+                }))
                 .child(TextField::new("search-field", &app.search_input).height(44.)),
         )
         .child(div().h(px(1.)).bg(colors.border))

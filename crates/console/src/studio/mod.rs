@@ -11,11 +11,13 @@ pub mod platform;
 pub mod preferences;
 pub mod screens;
 pub mod shell;
+pub mod snapshot;
 pub mod state;
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, IntoElement, ParentElement as _, Render, Styled as _,
-    TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, size,
+    App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, TaskExt as _, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, point, px, size,
 };
 
 use guyu_ui::GuyuTheme;
@@ -32,19 +34,42 @@ impl Render for StudioApp {
             self.focus_handle.focus(window, cx);
         }
         let platform = Platform::current();
-        if self.connected {
-            div()
-                .w_full()
-                .h_full()
-                .child(shell::render(self, cx))
-                .into_any_element()
+        let body = if self.connected {
+            shell::render(self, cx).into_any_element()
         } else {
-            div()
-                .w_full()
-                .h_full()
-                .child(login::render(self, platform, cx))
-                .into_any_element()
-        }
+            login::render(self, platform, cx).into_any_element()
+        };
+
+        // 键盘命令必须挂在带焦点与键上下文的根节点上，否则 keybinding 找不到派发目标。
+        div()
+            .id("studio-root")
+            .w_full()
+            .h_full()
+            .track_focus(&self.focus_handle)
+            .key_context("Studio")
+            .on_action(cx.listener(|this, _: &state::StudioSearch, window, cx| {
+                this.handle_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioDismiss, window, cx| {
+                this.dismiss(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioNext, _, cx| {
+                this.move_search(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioPrev, _, cx| {
+                this.move_search(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioActivate, window, cx| {
+                this.activate_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioSelectAll, _, cx| {
+                this.select_all_aired(cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioClearSelection, _, cx| {
+                this.clear_selection(cx);
+            }))
+            .child(body)
+            .into_any_element()
     }
 }
 
@@ -65,6 +90,23 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-enter", state::StudioActivate, None),
         KeyBinding::new(state::SELECT_ALL_SHORTCUT, state::StudioSelectAll, None),
     ]);
+}
+
+/// 把窗口居中到主显示器可用区域（排除菜单栏与 Dock）。
+///
+/// 拿不到显示器信息时退回左上角留白，避免窗口跑到屏幕外。
+fn centered_origin(cx: &App, width: f32, height: f32) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let Some(display) = cx.primary_display() else {
+        return point(px(40.), px(40.));
+    };
+    let bounds = display.visible_bounds();
+    let center = bounds.center();
+    let x = f32::from(center.x) - width / 2.0;
+    let y = f32::from(center.y) - height / 2.0;
+    point(
+        px(x.max(f32::from(bounds.origin.x))),
+        px(y.max(f32::from(bounds.origin.y))),
+    )
 }
 
 /// 启动新的控制台窗口。
@@ -90,7 +132,7 @@ pub fn run(cx: &mut App) {
             let y = parts.next().unwrap_or(40.);
             point(px(x), px(y))
         }
-        None => point(px(40.), px(40.)),
+        None => centered_origin(cx, width, height),
     };
 
     let options = WindowOptions {
@@ -116,4 +158,8 @@ pub fn run(cx: &mut App) {
         cx.new(|cx| StudioApp::new(window, cx))
     });
     opening.detach_and_log_err(cx);
+
+    // 启动后主动激活：否则从终端或其它应用启动时窗口可能停在后台，
+    // 看起来像「点了没反应」。
+    cx.activate(true);
 }

@@ -28,7 +28,7 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 
 ## 连接
 
-登录窗口是 920×600 的固定小窗，连接成功后放大为 1440×900。输入宿主地址与 API Key，「测试连接」只验证凭据，「连接」验证通过后才进入主界面；失败留在原窗口并保留输入。
+登录窗口是 920×600 的固定小窗，启动时居中于主显示器可用区域，并主动激活到前台；连接成功后放大为 1440×900。输入宿主地址与 API Key，「测试连接」只验证凭据，「连接」验证通过后才进入主界面；失败留在原窗口并保留输入。
 
 - 浏览器版只能同源请求：地址固定为当前页面来源且不可编辑。
 - 地址与 API Key 只保存在进程内存，不写偏好文件、不写日志。
@@ -39,6 +39,14 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 宿主目前只提供任务（`GET /api/v1/tasks`）与任务上的元数据快照，没有媒体实体。`src/studio/adapter.rs` 负责把任务聚合成界面需要的「媒体」：聚合键优先用元数据 `media_id`，退化到「片名 + 季」；分集状态从每条任务的 `items` 合并。
 
 这一层的字段名与目标契约 `GET /api/v1/media/{id}` 对齐——宿主补上媒体接口后**只换数据源、界面不动**。
+
+**默认从空开始。** 不设置 `GUYU_STUDIO_DEMO` 时，界面不载入任何演示数据；连上宿主后看到的就是宿主上的真实任务与元数据。
+
+### 元数据快照
+
+为了在宿主这次没返回元数据时（扩展被卸载、换了机器）仍能显示海报与简介，控制台把**不随时间变化的字段**缓存到本机：`~/.config/guyu/snapshot.json`（浏览器为 `localStorage`）。
+
+只缓存标题、原名、年份、简介、来源与演职员。**季与集一律不缓存**——那些会随宿主更新，缓存会让界面停在旧的一集上。宿主给出的值总是优先于快照。
 
 写操作已经接真实接口：点播走 `create_task` + `start_task`，重试走 `retry_task`，候选确认走 `confirm_candidate`；连接后订阅 `subscribe_tasks` 事件流更新进度，断流时标题栏标「离线」。
 
@@ -52,7 +60,8 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 
 | 变量 | 作用 |
 | --- | --- |
-| `GUYU_STUDIO_ROUTE` | 直接进入 `library`／`runs`／`detail:<media_id>` |
+| `GUYU_STUDIO_DEMO` | 载入演示数据。**不加这个变量时界面从空开始，只显示宿主的真实数据** |
+| `GUYU_STUDIO_ROUTE` | 直接进入 `library`／`runs`／`detail:<media_id>`（配合 `GUYU_STUDIO_DEMO` 使用） |
 | `GUYU_STUDIO_OVERLAY` | 打开浮层：`search`／`drawer`／`cast`／`overview`／`follow` |
 | `GUYU_STUDIO_THEME` | `paper` 启动即用纸主题 |
 | `GUYU_STUDIO_PLATFORM` | `windows`／`macos`／`linux`／`web`，在单机上核对四端标题栏 |

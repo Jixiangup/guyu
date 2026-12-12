@@ -164,6 +164,8 @@ pub struct StudioApp {
     pub demanding: Option<String>,
     /// 最近一次从宿主读到的任务，事件到达后据此重新聚合媒体。
     pub host_tasks: Vec<guyu_api::TaskRow>,
+    /// 本机元数据快照：只缓存不随宿主更新的静态字段。
+    pub snapshot: super::snapshot::Snapshot,
     /// 事件流是否在线。
     pub events_live: bool,
     /// 事件流派次：换连接后旧流派的事件会被丢弃。
@@ -224,11 +226,8 @@ impl StudioApp {
             state.set_value("http://127.0.0.1:5266", window, cx);
             state
         });
-        let key = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("GUYU_API_KEY");
-            state.set_value("local-demo-key", window, cx);
-            state
-        });
+        // 默认留空：演示用的 Key 不能预填，否则用户会以为连的是真实宿主。
+        let key = cx.new(|cx| InputState::new(window, cx).placeholder("GUYU_API_KEY"));
         let name = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("例如 客厅 NAS");
             state.set_value("本机", window, cx);
@@ -238,18 +237,26 @@ impl StudioApp {
         let range_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 1-5,9"));
         let follow_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 10:00"));
 
-        let mut following = HashSet::new();
-        following.insert("m6".to_owned());
-        following.insert("m1".to_owned());
-
-        let mut schedules = HashMap::new();
-        schedules.insert(
-            "m1".to_owned(),
-            FollowSchedule {
-                weekday: Some("三".to_owned()),
-                time: Some("18:00".to_owned()),
-            },
-        );
+        let demo = std::env::var_os("GUYU_STUDIO_DEMO").is_some();
+        let (mut media, _runs, following, schedules) = if demo {
+            let mut following = HashSet::new();
+            following.insert("m6".to_owned());
+            following.insert("m1".to_owned());
+            let mut schedules = HashMap::new();
+            schedules.insert(
+                "m1".to_owned(),
+                FollowSchedule {
+                    weekday: Some("三".to_owned()),
+                    time: Some("18:00".to_owned()),
+                },
+            );
+            (fixtures::media(), fixtures::runs(), following, schedules)
+        } else {
+            (Vec::new(), Vec::new(), HashSet::new(), HashMap::new())
+        };
+        let snapshot = super::snapshot::Snapshot::load();
+        // 演示数据之外，把本机快照里记录的静态元数据补回去。
+        snapshot.apply(&mut media);
 
         let focus_handle = cx.focus_handle();
 
@@ -287,8 +294,11 @@ impl StudioApp {
                 busy: ConnectBusy::Idle,
                 status: None,
             },
-            media: fixtures::media(),
-            runs: fixtures::runs(),
+            // 默认从空开始，连上宿主后只显示宿主的真实数据。演示数据只在显式
+            // 打开 `GUYU_STUDIO_DEMO` 时载入，避免把它当成真实数据看。
+            media: Vec::new(),
+            runs: Vec::new(),
+            snapshot,
             following,
             schedules,
             follow_draft: FollowSchedule::default(),
@@ -314,6 +324,10 @@ impl StudioApp {
             app.theme = GuyuTheme::paper();
         }
         if let Ok(route) = std::env::var("GUYU_STUDIO_ROUTE") {
+            // 截图与联调入口：没有演示数据时这些页面没有内容，因此一并载入。
+            if !demo {
+                app.load_demo_data();
+            }
             app.connected = true;
             app.route = match route.as_str() {
                 "library" => Route::Library,
@@ -950,9 +964,18 @@ impl StudioApp {
         self.overlay = Overlay::Search;
         self.query.clear();
         self.search_index = 0;
-        self.search_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            // 打开即聚焦：用户点 ☰ 或按 ⌘K 之后可以直接打字。
+            state.focus(window, cx);
+        });
         cx.notify();
+    }
+
+    /// 把焦点放到搜索输入框。
+    pub fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// 搜索框内容变化后的结果过滤。
@@ -1182,12 +1205,36 @@ impl StudioApp {
         .detach();
     }
 
+    /// 载入演示数据。
+    ///
+    /// 只给测试与 `GUYU_STUDIO_DEMO` 使用：正常启动从空开始，只显示宿主真实数据。
+    pub fn load_demo_data(&mut self) {
+        self.media = fixtures::media();
+        self.runs = fixtures::runs();
+        self.bootstrap_data = false;
+
+        self.following.insert("m1".to_owned());
+        self.following.insert("m6".to_owned());
+        self.schedules.insert(
+            "m1".to_owned(),
+            FollowSchedule {
+                weekday: Some("三".to_owned()),
+                time: Some("18:00".to_owned()),
+            },
+        );
+    }
+
     /// 用宿主返回的任务替换界面数据。
     ///
     /// 宿主还没有媒体实体，这里先把任务聚合成媒体；等 `/api/v1/media/*` 就绪后
     /// 只换这一处数据源。
     pub fn apply_tasks(&mut self, tasks: Vec<guyu_api::TaskRow>) {
-        self.media = super::adapter::media_from_tasks(&tasks);
+        let mut media = super::adapter::media_from_tasks(&tasks);
+        // 宿主这次没给的静态元数据用本机快照补；季与集永远以宿主为准。
+        self.snapshot.apply(&mut media);
+        self.snapshot.record(&media);
+
+        self.media = media;
         self.runs = super::adapter::runs_from_tasks(&tasks);
         self.bootstrap_data = self.media.is_empty() && self.runs.is_empty();
         self.host_tasks = tasks;

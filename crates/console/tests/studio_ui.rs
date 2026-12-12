@@ -15,6 +15,15 @@ use gpui_kit::{
 };
 
 async fn open_studio(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<StudioApp>) {
+    let opened = open_studio_without_demo(cx).await;
+    // 演示数据只为构造可控的测试上下文；生产默认从空开始、只显示宿主真实数据。
+    cx.update(|cx| {
+        opened.1.update(cx, |app, _| app.load_demo_data());
+    });
+    opened
+}
+
+async fn open_studio_without_demo(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<StudioApp>) {
     cx.update(gpui_kit::init);
     cx.update(console::studio::bind_keys);
     cx.update(|cx| {
@@ -266,6 +275,9 @@ async fn test_connection_enters_loading_and_blocks_connect(cx: &mut TestAppConte
             app.connect.server.update(cx, |state, cx| {
                 state.set_value("https://192.0.2.1:5266", window, cx)
             });
+            app.connect.key.update(cx, |state, cx| {
+                state.set_value("local-demo-key", window, cx)
+            });
             cx.notify();
         });
     })
@@ -319,5 +331,84 @@ async fn connect_is_blocked_while_testing(cx: &mut TestAppContext) {
         );
         assert!(app.connect.status.is_none(), "不应产生新的校验提示");
         assert!(!app.connected, "不应进入主界面");
+    });
+}
+
+/// 打开搜索台后焦点必须已经落在输入框上，用户可以直接打字。
+///
+/// 这里不测「点浮层内部不关闭」的命中路径：无头窗口只给 `Button` 建命中盒，
+/// 纯 div 的输入行无法定位点击（见文件头说明）。那条由实现上的
+/// `cx.stop_propagation()` 保证，并在真窗口里人工核对。
+#[gpui_kit::test]
+async fn opening_search_focuses_the_input(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app.update(cx, |app, cx| {
+            app.open_search(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        // 输入框的焦点句柄由 `presentation()` 暴露，用它判断焦点是否在搜索框里。
+        let focus = app
+            .read(cx)
+            .search_input
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .clone();
+        assert!(
+            focus.is_focused(window),
+            "打开搜索台后焦点应在搜索输入框上，用户可以直接打字"
+        );
+    })
+    .unwrap();
+}
+
+/// ⌘K / Ctrl+K 必须真的打开搜索台。
+///
+/// 这条覆盖「快捷键没生效」的回归：键绑定注册了、但根节点没挂 `key_context`
+/// 与 `on_action` 时，命令没有派发目标，按下去毫无反应。
+#[gpui_kit::test]
+async fn search_shortcut_opens_the_search_overlay(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app.update(cx, |app, cx| app.focus_handle.focus(window, cx));
+        window.render_frame(cx);
+        window.press(shortcut, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(
+            matches!(app.overlay, console::studio::state::Overlay::Search),
+            "按 {shortcut} 应打开搜索台"
+        );
     });
 }
