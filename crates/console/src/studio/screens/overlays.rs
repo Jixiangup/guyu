@@ -4,13 +4,13 @@ use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, TextField};
+use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, TextField};
 
 use super::{
     super::{
         model::{Media, Run, RunItemState},
         shell::run_pill,
-        state::{Overlay, PreviewState, StudioApp},
+        state::{Overlay, PreviewState, SearchItem, StudioApp},
     },
     detail::avatar,
 };
@@ -59,6 +59,126 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
                     cx.stop_propagation();
                 }))
                 .child(content),
+        )
+}
+
+fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let items = app.search_items();
+    let selected_index = app.search_index.min(items.len().saturating_sub(1));
+
+    let rows = div()
+        // 列表语义：读屏会把这一组当成可选项，而不是散落的文字。
+        .id("search-results")
+        .role(gpui_kit::Role::List)
+        .aria_label("搜索结果")
+        .flex()
+        .flex_col()
+        .children(items.iter().enumerate().map(|(index, item)| {
+            let selected = index == selected_index;
+            let label = item.accessible_label();
+            let subtitle = item.subtitle().to_owned();
+            let item_id = item.element_id();
+
+            // 用真按钮承载：指针、Tab、Enter 与读屏激活走同一条路径。
+            CardButton::new(item_id.clone(), label)
+                .description(subtitle.clone())
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate_search_item(index, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(10.))
+                        // 选中态用背景 + 左侧竖条两路表达，不只靠颜色。
+                        .bg(if selected {
+                            colors.secondary
+                        } else {
+                            colors.background.alpha(0.)
+                        })
+                        .border_l_2()
+                        .border_color(if selected {
+                            theme.status.accent
+                        } else {
+                            theme.status.accent.alpha(0.)
+                        })
+                        .child(
+                            div()
+                                .size(px(34.))
+                                .rounded(px(7.))
+                                .bg(colors.surface)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.))
+                                .child(match item {
+                                    SearchItem::Open { title, .. } => title
+                                        .chars()
+                                        .next()
+                                        .map(|first| first.to_string())
+                                        .unwrap_or_default(),
+                                    SearchItem::Create { .. } => "+".to_owned(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .flex_1()
+                                .min_w_0()
+                                .child(match item {
+                                    SearchItem::Open { title, .. } => {
+                                        div().text_size(px(13.)).child(title.clone())
+                                    }
+                                    SearchItem::Create { title, .. } => div()
+                                        .text_size(px(13.))
+                                        .text_color(theme.status.accent)
+                                        .child(format!("创建点播「{title}」")),
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted_foreground)
+                                        .child(subtitle.clone()),
+                                ),
+                        ),
+                )
+        }));
+
+    div()
+        .flex()
+        .flex_col()
+        .w(px(720.))
+        .child(
+            div()
+                .id("search-field-row")
+                .p(px(14.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_search_input(window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    TextField::new("search-field", &app.search_input)
+                        .height(44.)
+                        .aria_label("搜索或点播"),
+                ),
+        )
+        .child(preview_row(app, cx))
+        .child(div().h(px(1.)).bg(colors.border))
+        .child(rows)
+        .child(
+            div()
+                .px(px(16.))
+                .py(px(10.))
+                .text_size(px(10.5))
+                .text_color(colors.muted_foreground)
+                .child("↑↓ 选择 · Enter 打开或创建 · Esc 关闭"),
         )
 }
 
@@ -143,120 +263,6 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
         .border_b_1()
         .border_color(colors.border)
         .child(div().flex_1().min_w_0().child(line))
-}
-
-fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
-    let theme = cx.guyu_theme();
-    let colors = theme.tokens.colors;
-    let results = app.search_results();
-
-    div()
-        .flex()
-        .flex_col()
-        .w(px(720.))
-        .child(
-            div()
-                .id("search-field-row")
-                .p(px(14.))
-                // 点输入框周围的留白也应该聚焦到输入框，而不是关掉浮层。
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.focus_search_input(window, cx);
-                    cx.stop_propagation();
-                }))
-                .child(TextField::new("search-field", &app.search_input).height(44.)),
-        )
-        .child(preview_row(app, cx))
-        .child(div().h(px(1.)).bg(colors.border))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .children(results.into_iter().map(|media| {
-                    let media_id = media.id.clone();
-                    div()
-                        .id(gpui_kit::ElementId::Name(
-                            format!("search-{media_id}").into(),
-                        ))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(16.))
-                        .py(px(10.))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_media(&media_id, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .size(px(34.))
-                                .rounded(px(7.))
-                                .bg(colors.secondary)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(13.))
-                                .child(
-                                    media
-                                        .title
-                                        .chars()
-                                        .next()
-                                        .map(|c| c.to_string())
-                                        .unwrap_or_default(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(div().text_size(px(13.)).child(media.title.clone()))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.muted_foreground)
-                                        .child(format!(
-                                            "{} · {} · {}",
-                                            media.original_title.clone().unwrap_or_default(),
-                                            media
-                                                .year
-                                                .map(|year| year.to_string())
-                                                .unwrap_or_default(),
-                                            media.kind.label()
-                                        )),
-                                ),
-                        )
-                })),
-        )
-        .when(!app.query.trim().is_empty(), |panel| {
-            panel.child(
-                div()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .child(
-                        Button::new("search-create-by-title")
-                            .variant(ButtonVariant::Outline)
-                            .size(ButtonSize::Small)
-                            .disabled(app.demanding.is_some())
-                            .label(
-                                app.demanding.clone().unwrap_or_else(|| {
-                                    format!("用「{}」创建点播", app.query.trim())
-                                }),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_by_title(window, cx);
-                            })),
-                    ),
-            )
-        })
-        .child(
-            div()
-                .px(px(16.))
-                .py(px(10.))
-                .text_size(px(10.5))
-                .text_color(colors.muted_foreground)
-                .child("Enter 打开第一条 · Esc 关闭"),
-        )
 }
 
 fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl IntoElement {

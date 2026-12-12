@@ -94,6 +94,10 @@
 - 对于预期行为仍然有效、原本应成功却因改动失败的测试用例，应排查并修正实现或测试中的问题，使其重新通过；不得通过删除、忽略测试或削弱断言来掩盖问题。
 - 每个 crate 的根目录都必须包含独立的 `README.md`。
 
+## 无障碍
+
+所有界面代码必须满足 [`.agents/rules/accessibility.md`](.agents/rules/accessibility.md)：可点击元素用真按钮（`guyu_ui::Button` 或 `guyu_ui::CardButton`），名字写「动作 + 对象」，图标按钮与输入框必须有可访问名，选中态要给语义而不是只给颜色。纳入前用无头语义断言覆盖 role 与名字；宣称「支持无障碍」之前必须真机辅助技术实测，未实测就明确写未实测。该文件是无障碍要求的唯一来源。
+
 ## 控制台与 crate 边界
 
 - 修改原生或浏览器控制台前，加载 `guyu-console`、`gpui-kit` 和 `gpui-kit-design-guides`，遵循 [GPUI 控制台开发约定](.agents/rules/gpui-console.md)。

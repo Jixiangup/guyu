@@ -1308,6 +1308,7 @@ dependencies = [
 name = "console"
 version = "0.1.0"
 dependencies = [
+ "accesskit 0.24.1",
  "anyhow",
  "console_error_panic_hook",
  "gpui-kit",

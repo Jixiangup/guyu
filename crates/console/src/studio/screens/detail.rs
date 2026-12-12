@@ -5,7 +5,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{
-    ActiveTheme as _, Button, ButtonSize, ButtonVariant, EmptyState, PosterTile, TextField,
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, EmptyState, PosterTile,
+    TextField,
 };
 
 use super::super::shell::run_pill;
@@ -499,31 +500,39 @@ fn episode_cell(
     };
     let episode_id = episode;
 
-    div()
-        .id(gpui_kit::ElementId::Name(format!("ep-{episode_id}").into()))
-        .on_click(
-            cx.listener(move |this, event: &ClickEvent, _: &mut Window, cx| {
-                this.toggle_episode(episode_id, event.modifiers().shift, cx);
-            }),
-        )
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(54.))
-        .h(px(44.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(if selected {
-            status.accent
-        } else {
-            colors.border
-        })
-        .bg(background)
-        .text_size(px(12.5))
-        .text_color(foreground)
-        .when(state == EpisodeState::Unaired, |cell| cell.opacity(0.45))
-        .child(episode.to_string())
-        .into_any_element()
+    // 集格子用真正的按钮：Tab 能到、Enter/Space 能选、读屏能念出「第几集、什么状态」。
+    CardButton::new(
+        format!("ep-{episode_id}"),
+        format!("第 {episode} 集，{}", state.label()),
+    )
+    .selected(selected)
+    .disabled(state == EpisodeState::Unaired)
+    .on_click(
+        cx.listener(move |this, event: &ClickEvent, _: &mut Window, cx| {
+            this.toggle_episode(episode_id, event.modifiers().shift, cx);
+        }),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(54.))
+            .h(px(44.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if selected {
+                status.accent
+            } else {
+                colors.border
+            })
+            .bg(background)
+            .text_size(px(12.5))
+            .text_color(foreground)
+            .when(state == EpisodeState::Unaired, |cell| cell.opacity(0.45))
+            .child(episode.to_string()),
+    )
+    .into_any_element()
 }
 
 fn legend(cx: &mut Context<StudioApp>) -> impl IntoElement {

@@ -1835,7 +1835,8 @@ impl StudioApp {
 
     /// 真正提交「用片名创建点播」。
     fn create_by_title_now(&mut self, cx: &mut Context<Self>) {
-        let title = self.query.trim().to_owned();
+        let fallback = self.query.trim().to_owned();
+        let title = self.preview_title(&fallback);
         if title.is_empty() {
             return;
         }
@@ -1923,22 +1924,77 @@ impl StudioApp {
     }
 
     /// 搜索框内容变化后的结果过滤。
-    pub fn search_results(&self) -> Vec<&Media> {
-        let query = self.query.trim().to_lowercase();
-        if query.is_empty() {
-            return self.media.iter().take(5).collect();
-        }
-        self.media
+    pub fn search_items(&self) -> Vec<SearchItem> {
+        let raw = self.query.trim();
+        let query = raw.to_lowercase();
+
+        let mut items: Vec<SearchItem> = self
+            .media
             .iter()
             .filter(|media| {
-                media.title.to_lowercase().contains(&query)
+                query.is_empty()
+                    || media.title.to_lowercase().contains(&query)
                     || media
                         .original_title
                         .as_deref()
                         .map(|title| title.to_lowercase().contains(&query))
                         .unwrap_or(false)
             })
-            .collect()
+            .take(if query.is_empty() { 5 } else { usize::MAX })
+            .map(|media| SearchItem::Open {
+                media_id: media.id.clone(),
+                title: media.title.clone(),
+                subtitle: media_subtitle(media),
+            })
+            .collect();
+
+        // 输入了片名就一定给出「创建」这一条：片库没有也能直接点播。
+        if !raw.is_empty() {
+            items.push(SearchItem::Create {
+                title: self.preview_title(raw),
+                subtitle: self.preview_subtitle(),
+            });
+        }
+        items
+    }
+
+    /// 「创建」这一条要提交的片名：优先用预查匹配到的标题。
+    fn preview_title(&self, fallback: &str) -> String {
+        match &self.preview {
+            PreviewState::Ready(metadata)
+                if metadata.status == guyu_api::MetadataStatus::Matched
+                    && !metadata.matched_title.is_empty() =>
+            {
+                metadata.matched_title.clone()
+            }
+            _ => fallback.to_owned(),
+        }
+    }
+
+    /// 「创建」这一条的副标题：说明会按哪条元数据入库。
+    fn preview_subtitle(&self) -> String {
+        match &self.preview {
+            PreviewState::Ready(metadata) => match metadata.status {
+                guyu_api::MetadataStatus::Matched => {
+                    let mut text = metadata.source.clone();
+                    if let Some(year) = metadata.year {
+                        text.push_str(&format!(" · {year}"));
+                    }
+                    if let Some(latest) = metadata.latest_aired {
+                        text.push_str(&format!(" · 更新至第 {latest} 集"));
+                    }
+                    format!("创建点播 · {text}")
+                }
+                guyu_api::MetadataStatus::NoMatch => "创建点播 · 元数据源没有匹配".to_owned(),
+                guyu_api::MetadataStatus::NoExtension => {
+                    "创建点播 · 宿主没有安装元数据扩展".to_owned()
+                }
+                _ => "创建点播".to_owned(),
+            },
+            PreviewState::Loading => "创建点播 · 正在查询元数据…".to_owned(),
+            PreviewState::Failed(message) => format!("创建点播 · 元数据查询失败：{message}"),
+            PreviewState::Idle => "创建点播".to_owned(),
+        }
     }
 
     /// 校验表单里的地址与 Key，返回 `(server, key, name)`。
@@ -2232,7 +2288,7 @@ impl StudioApp {
         if !matches!(self.overlay, Overlay::Search) {
             return;
         }
-        let count = self.search_results().len();
+        let count = self.search_items().len();
         if count == 0 {
             return;
         }
@@ -2310,16 +2366,30 @@ impl StudioApp {
     }
 
     /// 打开搜索台当前选中项。
+    /// 激活搜索台的某一项；鼠标点击与键盘 Enter 走同一条路径。
+    pub fn activate_search_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.overlay, Overlay::Search) {
+            return;
+        }
+        self.search_index = index;
+        self.activate_search(window, cx);
+    }
+
+    /// 打开搜索台当前选中项。
     pub fn activate_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.overlay, Overlay::Search) {
             return;
         }
-        let media_id = self
-            .search_results()
-            .get(self.search_index)
-            .map(|media| media.id.clone());
-        if let Some(media_id) = media_id {
-            self.open_media(&media_id, window, cx);
+        let item = self.search_items().get(self.search_index).cloned();
+        match item {
+            Some(SearchItem::Open { media_id, .. }) => self.open_media(&media_id, window, cx),
+            Some(SearchItem::Create { .. }) => self.create_by_title(window, cx),
+            None => {}
         }
     }
 
@@ -2499,6 +2569,52 @@ impl ExtensionConfigEditor {
     /// 字段是否有可编辑的输入框（布尔与枚举走按钮）。
     pub fn text_field(&self, key: &str) -> Option<&Entity<InputState>> {
         self.inputs.get(key)
+    }
+}
+
+/// 搜索台里的一条结果。键盘与鼠标走同一个入口，不再额外放一个「创建」按钮。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchItem {
+    /// 打开片库里已有的媒体。
+    Open {
+        /// 媒体 ID。
+        media_id: String,
+        /// 标题，作为可访问名的主干。
+        title: String,
+        /// 副标题：原名、年份、类型。
+        subtitle: String,
+    },
+    /// 用当前输入创建点播。
+    Create {
+        /// 提交给宿主的片名。
+        title: String,
+        /// 副标题：匹配到的数据源信息，或「未匹配」。
+        subtitle: String,
+    },
+}
+
+impl SearchItem {
+    /// 读屏用的一句话名称。
+    pub fn accessible_label(&self) -> String {
+        match self {
+            Self::Open { title, .. } => format!("打开 {title}"),
+            Self::Create { title, .. } => format!("创建点播 {title}"),
+        }
+    }
+
+    /// 副标题，作为可访问描述。
+    pub fn subtitle(&self) -> &str {
+        match self {
+            Self::Open { subtitle, .. } | Self::Create { subtitle, .. } => subtitle,
+        }
+    }
+
+    /// 稳定的元素 ID。
+    pub fn element_id(&self) -> String {
+        match self {
+            Self::Open { media_id, .. } => format!("search-open-{media_id}"),
+            Self::Create { .. } => "search-create".to_owned(),
+        }
     }
 }
 
@@ -2730,6 +2846,23 @@ pub fn describe_client_error(error: &guyu_client::ClientError) -> String {
         ClientError::Http { status, .. } => format!("宿主返回 HTTP {status}"),
         other => other.to_string(),
     }
+}
+
+/// 搜索结果的副标题：原名、年份与类型，空项自动省略。
+fn media_subtitle(media: &Media) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(original) = media
+        .original_title
+        .as_ref()
+        .filter(|title| !title.is_empty())
+    {
+        parts.push(original.clone());
+    }
+    if let Some(year) = media.year {
+        parts.push(year.to_string());
+    }
+    parts.push(media.kind.label().to_owned());
+    parts.join(" · ")
 }
 
 /// 解析 `HH:MM` 形式的播出时刻，返回 (时, 分)。

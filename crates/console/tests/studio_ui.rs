@@ -1099,3 +1099,148 @@ async fn changed_extension_host_requires_a_new_grant(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// 搜索台不再有独立的「创建」按钮：输入片名后「创建」是列表里的一项，
+/// 键盘选中 + Enter 与鼠标点击走同一条路径。
+#[gpui_kit::test]
+async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.query = "世界你好".to_owned();
+            app.search_index = 0;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_search(window, cx));
+        app.update(cx, |app, cx| {
+            app.query = "世界你好".to_owned();
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let items = app.search_items();
+        assert_eq!(items.len(), 1, "片库没有匹配时只剩「创建」一条");
+        assert!(
+            matches!(items[0], console::studio::state::SearchItem::Create { .. }),
+            "唯一一条应是创建点播"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        // 鼠标点击创建行。
+        window.click("search-create", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        // 无头窗口没有 client，创建被拦下并给出提示，而不是静默无反应。
+        assert!(
+            app.notice.is_some() || app.demanding.is_some(),
+            "点击「创建」必须产生可观察结果"
+        );
+    });
+}
+
+/// 搜索结果的每一项都要有可访问语义：role、名字与选中状态。
+#[gpui_kit::test]
+async fn search_items_expose_role_and_name(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.open_search(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        let rows: Vec<String> = app
+            .read(cx)
+            .search_items()
+            .iter()
+            .map(|item| item.element_id())
+            .collect();
+        assert!(!rows.is_empty(), "空查询也应列出最近影片");
+
+        for (index, id) in rows.iter().enumerate() {
+            let snapshot = window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .unwrap_or_else(|| panic!("搜索行 {id} 应可观察"));
+            assert_eq!(
+                snapshot.role(),
+                Some(gpui_kit::Role::Button),
+                "{id} 必须是按钮，否则键盘与读屏都到不了"
+            );
+            let label = snapshot.label().unwrap_or_default();
+            assert!(
+                label.starts_with("打开 ") || label.starts_with("创建点播 "),
+                "{id} 的名字要写清动作，实际：{label}"
+            );
+            // BaseButton 没有 aria_selected，选中态走可访问名，因此这里断言名字。
+            let expected_selected = index == app.read(cx).search_index;
+            assert_eq!(
+                label.contains("已选中"),
+                expected_selected,
+                "{id} 的选中态要能被读屏感知（写在名字里）"
+            );
+        }
+    })
+    .unwrap();
+}
+
+/// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。
+#[gpui_kit::test]
+async fn poster_tiles_are_real_buttons(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Theater;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        let titles: Vec<(String, String)> = app
+            .read(cx)
+            .media
+            .iter()
+            .map(|media| (media.id.clone(), media.title.clone()))
+            .collect();
+        for (media_id, title) in titles.iter().take(3) {
+            let id = format!("poster-{media_id}");
+            let snapshot = window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .unwrap_or_else(|| panic!("海报 {id} 应可观察"));
+            assert_eq!(
+                snapshot.role(),
+                Some(gpui_kit::Role::Button),
+                "海报 {id} 必须是按钮，否则键盘与读屏都到不了"
+            );
+            let label = snapshot.label().unwrap_or_default();
+            assert!(
+                label.contains(title.as_str()),
+                "海报 {id} 的名字要包含片名，实际：{label}"
+            );
+        }
+    })
+    .unwrap();
+}

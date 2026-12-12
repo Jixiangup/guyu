@@ -59,6 +59,7 @@ pub use page_header::PageHeader;
 pub use workspace::Workspace;
 
 mod button;
+mod card_button;
 mod empty_state;
 mod icon;
 mod pill;
@@ -68,6 +69,7 @@ mod text_field;
 
 pub mod theme;
 pub use button::{Button, ButtonSize, ButtonVariant};
+pub use card_button::CardButton;
 pub use empty_state::EmptyState;
 pub use icon::Icon;
 pub use pill::{Pill, PillTone};

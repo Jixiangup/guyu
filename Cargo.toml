@@ -43,6 +43,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+accesskit = "0.24"
 anyhow = "1"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws", "macros", "form"] }

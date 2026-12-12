@@ -4,7 +4,9 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, EmptyState, PosterTile};
+use guyu_ui::{
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, EmptyState, PosterTile,
+};
 
 use super::super::{
     model::{AiringStatus, Media},
@@ -361,29 +363,34 @@ fn poster_wall(app: &StudioApp, media: &[Media], cx: &mut Context<StudioApp>) ->
             };
 
             let media_id = media.id.clone();
-            div()
-                .id(gpui_kit::ElementId::Name(
-                    format!("poster-{media_id}").into(),
-                ))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .w(px(158.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_media(&media_id, window, cx);
-                }))
-                .child(
-                    PosterTile::new(media.title.clone(), 158.)
-                        .badge(badge)
-                        .progress(progress),
-                )
-                .child(div().text_size(px(13.)).child(media.title.clone()))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x86868f)))
-                        .child(media.kind.label()),
-                )
+            // 用真正的按钮承载交互：指针、Tab、Enter 与读屏激活都走同一条路径。
+            CardButton::new(
+                format!("poster-{media_id}"),
+                format!("打开 {}", media.title),
+            )
+            .description(format!("{} · {}", media.kind.label(), badge))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_media(&media_id, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w(px(158.))
+                    .child(
+                        PosterTile::new(media.title.clone(), 158.)
+                            .badge(badge)
+                            .progress(progress),
+                    )
+                    .child(div().text_size(px(13.)).child(media.title.clone()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x86868f)))
+                            .child(media.kind.label()),
+                    ),
+            )
         }))
         .into_any_element()
 }

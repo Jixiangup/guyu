@@ -5,7 +5,7 @@
 
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    Styled as _, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     base::input::{Input, InputState},
     px,
 };
@@ -23,6 +23,7 @@ pub struct TextField {
     invalid: bool,
     disabled: bool,
     height: f32,
+    aria_label: Option<SharedString>,
 }
 
 impl TextField {
@@ -34,6 +35,7 @@ impl TextField {
             invalid: false,
             disabled: false,
             height: 36.,
+            aria_label: None,
         }
     }
 
@@ -46,6 +48,15 @@ impl TextField {
     /// 设为不可用。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 设置可访问名。
+    ///
+    /// 输入框必须有一个名字：读屏只念「文本输入框」时，用户无法判断该填什么。
+    /// 可见标签存在时用同一个文案，不要另编一个。
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
         self
     }
 
@@ -72,8 +83,12 @@ impl RenderOnce for TextField {
             colors.surface
         };
 
-        gpui_kit::div()
-            .id(self.id)
+        let mut field = gpui_kit::div().id(self.id);
+        if let Some(label) = self.aria_label.clone() {
+            field = field.aria_label(label);
+        }
+
+        field
             .h(px(self.height))
             .w_full()
             .min_w_0()

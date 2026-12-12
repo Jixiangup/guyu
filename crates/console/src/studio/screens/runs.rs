@@ -1,10 +1,9 @@
 //! 运行页：需要处理的事项 + 六条流水线泳道 + 事件流。
 
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use guyu_ui::{ActiveTheme as _, EmptyState};
+use guyu_ui::{ActiveTheme as _, CardButton, EmptyState};
 
 use super::super::{model::Run, state::StudioApp};
 
@@ -80,26 +79,31 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                                 .map(|media| media.title.clone())
                                 .unwrap_or_default();
                             let run_id = run.id.clone();
-                            div()
-                                .id(gpui_kit::ElementId::Name(format!("lane-{run_id}").into()))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .p(px(11.))
-                                .rounded(theme.tokens.radius.sm)
-                                .bg(colors.secondary)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overlay =
-                                        super::super::state::Overlay::RunDrawer(run_id.clone());
-                                    cx.notify();
-                                }))
-                                .child(div().text_size(px(12.5)).child(media_title))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(colors.muted_foreground)
-                                        .child(run.episode_label()),
-                                )
+                            CardButton::new(
+                                format!("lane-{run_id}"),
+                                format!("查看运行 {media_title} · {}", run.episode_label()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.overlay =
+                                    super::super::state::Overlay::RunDrawer(run_id.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .p(px(11.))
+                                    .rounded(theme.tokens.radius.sm)
+                                    .bg(colors.secondary)
+                                    .child(div().text_size(px(12.5)).child(media_title))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(colors.muted_foreground)
+                                            .child(run.episode_label()),
+                                    ),
+                            )
                         })),
                 )
         }));
@@ -114,28 +118,31 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .map(|media| media.title.clone())
                 .unwrap_or_default();
             let run_id = run.id.clone();
-            div()
-                .id(gpui_kit::ElementId::Name(
-                    format!("attention-{run_id}").into(),
-                ))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .p(px(13.))
-                .rounded(theme.tokens.radius.md)
-                .border_1()
-                .border_color(colors.border)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.overlay = super::super::state::Overlay::RunDrawer(run_id.clone());
-                    cx.notify();
-                }))
-                .child(div().text_size(px(13.)).child(title))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(colors.muted_foreground)
-                        .child(run.message.clone()),
-                )
+            CardButton::new(
+                format!("attention-{run_id}"),
+                format!("处理 {title}：{}", run.message),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.overlay = super::super::state::Overlay::RunDrawer(run_id.clone());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(13.))
+                    .rounded(theme.tokens.radius.md)
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(div().text_size(px(13.)).child(title))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.muted_foreground)
+                            .child(run.message.clone()),
+                    ),
+            )
         }));
 
     div()
