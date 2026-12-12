@@ -2111,13 +2111,31 @@ impl StudioApp {
             })
             .collect();
 
-        // 输入了片名就一定给出「创建」这一条：片库没有也能直接点播。
+        // 输入了片名就一定给出创建项：预查命中几个版本就列几行，选中哪一行就按哪一版
+        // 创建；没有命中时退回「按片名创建」。
         if !raw.is_empty() {
-            items.push(SearchItem::Create {
-                title: self.preview_title(raw),
-                subtitle: self.preview_subtitle(),
-                poster_url: self.preview_poster(),
-            });
+            let matches = self.preview_matches();
+            if matches.is_empty() {
+                items.push(SearchItem::Create {
+                    title: raw.to_owned(),
+                    subtitle: self.preview_subtitle(),
+                    poster_url: None,
+                    version: None,
+                });
+            } else {
+                for (index, item) in matches.iter().enumerate() {
+                    items.push(SearchItem::Create {
+                        title: item.metadata.matched_title.clone(),
+                        subtitle: item.subtitle(),
+                        poster_url: item
+                            .metadata
+                            .poster_url
+                            .clone()
+                            .filter(|url| !url.trim().is_empty()),
+                        version: Some(index),
+                    });
+                }
+            }
         }
         items
     }
@@ -2139,57 +2157,11 @@ impl StudioApp {
         items.get(self.preview_selected.min(items.len() - 1))
     }
 
-    /// 在预查结果里换一个版本；创建点播会按选中的这一条提交。
-    pub fn select_preview(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.preview_matches().len() {
-            self.preview_selected = index;
-            cx.notify();
-        }
-    }
-
-    /// 预查结果里选中版本的海报地址；没匹配到或数据源没给图时为空。
-    fn preview_poster(&self) -> Option<String> {
-        self.selected_preview()
-            .and_then(|item| item.metadata.poster_url.clone())
-            .filter(|url| !url.trim().is_empty())
-    }
-
-    /// 「创建」这一条要提交的片名：优先用预查选中版本的标题。
-    fn preview_title(&self, fallback: &str) -> String {
-        match self.selected_preview() {
-            Some(item) if !item.metadata.matched_title.is_empty() => {
-                item.metadata.matched_title.clone()
-            }
-            _ => fallback.to_owned(),
-        }
-    }
-
-    /// 「创建」这一条的副标题：说明会按哪条元数据入库。
-    ///
-    /// 标题里已经写了「创建点播」，这里只放版本、数据源、年份和更新进度。
+    /// 没有命中时「创建」这一条的副标题：说明为什么会按片名创建。
     fn preview_subtitle(&self) -> String {
         match &self.preview {
-            PreviewState::Ready(items) => match self.selected_preview() {
-                Some(item) => {
-                    let metadata = &item.metadata;
-                    let mut text = media_kind_label(item.kind).to_owned();
-                    if !metadata.source.is_empty() {
-                        text.push_str(&format!(" · {}", metadata.source));
-                    }
-                    if let Some(year) = metadata.year {
-                        text.push_str(&format!(" · {year}"));
-                    }
-                    if let Some(latest) = metadata.latest_aired {
-                        text.push_str(&format!(" · 更新至第 {latest} 集"));
-                    }
-                    if items.len() > 1 {
-                        text.push_str(&format!(" · 共 {} 个版本", items.len()));
-                    }
-                    text
-                }
-                None => "元数据源没有匹配".to_owned(),
-            },
-            PreviewState::NoExtension => "宿主没有安装元数据扩展".to_owned(),
+            PreviewState::Ready(_) => "元数据源没有匹配，按片名创建".to_owned(),
+            PreviewState::NoExtension => "宿主没有安装元数据扩展，按片名创建".to_owned(),
             PreviewState::Loading => "正在查询元数据…".to_owned(),
             PreviewState::Failed(message) => format!("元数据查询失败：{message}"),
             PreviewState::Idle => "按片名创建，不依赖片库条目".to_owned(),
@@ -2628,7 +2600,15 @@ impl StudioApp {
         let item = self.search_items().get(self.search_index).cloned();
         match item {
             Some(SearchItem::Open { media_id, .. }) => self.open_media(&media_id, window, cx),
-            Some(SearchItem::Create { .. }) => self.create_by_title(window, cx),
+            Some(SearchItem::Create {
+                version: Some(index),
+                ..
+            }) => {
+                // 列表里每一行就是一个版本：选中它再按「创建」会按这一版提交。
+                self.preview_selected = index;
+                self.create_by_title(window, cx);
+            }
+            Some(SearchItem::Create { version: None, .. }) => self.create_by_title(window, cx),
             None => {}
         }
     }
@@ -2830,10 +2810,12 @@ pub enum SearchItem {
     Create {
         /// 提交给宿主的片名。
         title: String,
-        /// 副标题：匹配到的数据源信息，或「未匹配」。
+        /// 副标题：版本、数据源、年份与更新进度，或「未匹配」。
         subtitle: String,
         /// 预查匹配到的海报地址；没匹配到时为空。
         poster_url: Option<String>,
+        /// 对应预查结果里的第几个版本；`None` 表示按输入的片名创建。
+        version: Option<usize>,
     },
 }
 
@@ -2842,6 +2824,13 @@ impl SearchItem {
     pub fn accessible_label(&self) -> String {
         match self {
             Self::Open { title, .. } => format!("打开 {title}"),
+            // 同名版本会有多行「创建点播」，把版本信息写进名字，读屏才能区分。
+            Self::Create {
+                title,
+                subtitle,
+                version: Some(_),
+                ..
+            } => format!("创建点播 {title}（{subtitle}）"),
             Self::Create { title, .. } => format!("创建点播 {title}"),
         }
     }
@@ -2866,7 +2855,12 @@ impl SearchItem {
     pub fn element_id(&self) -> String {
         match self {
             Self::Open { media_id, .. } => format!("search-open-{media_id}"),
-            Self::Create { .. } => "search-create".to_owned(),
+            // 每个版本单独一行：ID 带下标，键盘/点击才能分别定位。
+            Self::Create {
+                version: Some(index),
+                ..
+            } => format!("search-create-{index}"),
+            Self::Create { version: None, .. } => "search-create".to_owned(),
         }
     }
 }
@@ -3070,6 +3064,24 @@ pub fn media_kind_label(kind: guyu_api::MediaKind) -> &'static str {
         guyu_api::MediaKind::Anime => "动画",
         guyu_api::MediaKind::Movie => "电影",
         guyu_api::MediaKind::Variety => "综艺",
+    }
+}
+
+impl PreviewMatch {
+    /// 版本副标题：类型 · 数据源 · 年份 · 更新进度。
+    pub fn subtitle(&self) -> String {
+        let metadata = &self.metadata;
+        let mut text = media_kind_label(self.kind).to_owned();
+        if !metadata.source.is_empty() {
+            text.push_str(&format!(" · {}", metadata.source));
+        }
+        if let Some(year) = metadata.year {
+            text.push_str(&format!(" · {year}"));
+        }
+        if let Some(latest) = metadata.latest_aired {
+            text.push_str(&format!(" · 更新至第 {latest} 集"));
+        }
+        text
     }
 }
 

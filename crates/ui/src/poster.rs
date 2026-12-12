@@ -121,9 +121,12 @@ impl RenderOnce for PosterTile {
 
         if let Some(url) = self.poster_url {
             tile = tile.child(
+                // 绝对定位的图片要显式给满尺寸，否则会按原始像素布局再被裁掉一角。
                 gpui_kit::img(url)
                     .absolute()
                     .inset_0()
+                    .w_full()
+                    .h_full()
                     .object_fit(gpui_kit::ObjectFit::Cover),
             );
         }

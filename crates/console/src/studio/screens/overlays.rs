@@ -11,7 +11,7 @@ use super::{
     super::{
         model::{Media, Run, RunItemState},
         shell::run_pill,
-        state::{Overlay, PreviewMatch, PreviewState, SearchItem, StudioApp, media_kind_label},
+        state::{Overlay, PreviewState, SearchItem, StudioApp},
     },
     detail::avatar,
 };
@@ -92,9 +92,13 @@ fn search_thumb(item: &SearchItem, theme: &guyu_ui::GuyuTheme) -> gpui_kit::AnyE
         .child(placeholder)
         .when_some(item.poster_url().map(str::to_owned), |tile, url| {
             tile.child(
+                // 图片必须给显式尺寸：只写 `inset_0` 时 GPUI 会按图片原始大小布局，
+                // 再被 `overflow_hidden` 裁掉一角，看起来像海报被「缩放」坏了。
                 gpui_kit::img(url)
                     .absolute()
                     .inset_0()
+                    .w_full()
+                    .h_full()
                     .object_fit(gpui_kit::ObjectFit::Cover),
             )
         })
@@ -214,9 +218,10 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
         )
 }
 
-/// 数据源预查：让用户先看到宿主匹配到了什么，再决定要不要点播。
+/// 数据源预查状态。
 ///
-/// 同一片名可能有电视剧、动画、电影几个版本，这里全部列出来，选中一个再创建。
+/// 命中的版本已经作为「创建点播」列表项出现在下面，这里只说明当前状态，
+/// 不再单独列一遍可点选项。
 fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
@@ -227,13 +232,17 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
         PreviewState::Failed(message) => {
             preview_note(format!("元数据查询失败：{message}"), theme.status.danger)
         }
-        PreviewState::NoExtension => {
-            preview_note("宿主没有安装元数据扩展，无法预查", colors.muted_foreground)
-        }
+        PreviewState::NoExtension => preview_note(
+            "宿主没有安装元数据扩展，按片名创建",
+            colors.muted_foreground,
+        ),
         PreviewState::Ready(items) if items.is_empty() => {
-            preview_note("元数据源没有匹配到这部片子", colors.muted_foreground)
+            preview_note("数据源没有匹配，按片名创建", colors.muted_foreground)
         }
-        PreviewState::Ready(items) => preview_matches(app, items, cx),
+        PreviewState::Ready(items) => preview_note(
+            format!("数据源匹配到 {} 个版本，选中一行再点创建", items.len()),
+            colors.muted_foreground,
+        ),
     };
 
     div()
@@ -257,164 +266,6 @@ fn preview_note(
         .text_color(color)
         .child(text.into())
         .into_any_element()
-}
-
-/// 预查命中的版本列表：每行一个版本，点击切换选中。
-fn preview_matches(
-    app: &StudioApp,
-    items: &[PreviewMatch],
-    cx: &mut Context<StudioApp>,
-) -> gpui_kit::AnyElement {
-    let theme = cx.guyu_theme();
-    let colors = theme.tokens.colors;
-    let selected = app.preview_selected.min(items.len().saturating_sub(1));
-
-    let mut block = div().flex().flex_col().gap(px(6.)).child(
-        div()
-            .text_size(px(10.5))
-            .text_color(colors.muted_foreground)
-            .child(format!(
-                "数据源匹配到 {} 个版本，选中一个再点「创建点播」",
-                items.len()
-            )),
-    );
-
-    for (index, item) in items.iter().enumerate() {
-        let chosen = index == selected;
-        let label = format!(
-            "{}「{}」{}",
-            media_kind_label(item.kind),
-            item.metadata.matched_title,
-            if chosen { "（已选）" } else { "" }
-        );
-        let meta = preview_meta(item);
-        let poster = item
-            .metadata
-            .poster_url
-            .clone()
-            .filter(|url| !url.trim().is_empty());
-        let letter = item
-            .metadata
-            .matched_title
-            .chars()
-            .next()
-            .map(|first| first.to_string())
-            .unwrap_or_default();
-
-        block = block.child(
-            CardButton::new(format!("preview-match-{index}"), label)
-                .description(meta.clone())
-                .selected(chosen)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_preview(index, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .child(
-                            div()
-                                .w(px(40.))
-                                .h(px(60.))
-                                .flex_shrink_0()
-                                .relative()
-                                .rounded(px(5.))
-                                .overflow_hidden()
-                                .bg(colors.surface)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(13.))
-                                .child(letter)
-                                .when_some(poster, |thumb, url| {
-                                    thumb.child(
-                                        gpui_kit::img(url)
-                                            .absolute()
-                                            .inset_0()
-                                            .object_fit(gpui_kit::ObjectFit::Cover),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .child(item.metadata.matched_title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(colors.muted_foreground)
-                                                .child(media_kind_label(item.kind)),
-                                        )
-                                        .when(chosen, |line| {
-                                            line.child(
-                                                div()
-                                                    .text_size(px(10.))
-                                                    .text_color(theme.status.success)
-                                                    .child("已选"),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(colors.muted_foreground)
-                                        .child(meta),
-                                ),
-                        ),
-                ),
-        );
-    }
-
-    if let Some(item) = items.get(selected) {
-        if let Some(overview) = item
-            .metadata
-            .overview
-            .clone()
-            .filter(|text| !text.trim().is_empty())
-        {
-            block = block.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(colors.muted_foreground)
-                    .child(clip_text(overview.trim(), 120)),
-            );
-        }
-    }
-
-    block.into_any_element()
-}
-
-/// 版本的次要信息：数据源、年份、更新进度。
-fn preview_meta(item: &PreviewMatch) -> String {
-    let metadata = &item.metadata;
-    let mut parts = Vec::new();
-    if !metadata.source.is_empty() {
-        parts.push(metadata.source.clone());
-    }
-    if let Some(year) = metadata.year {
-        parts.push(year.to_string());
-    }
-    if let Some(latest) = metadata.latest_aired {
-        parts.push(format!("更新至第 {latest} 集"));
-    }
-    parts.join(" · ")
 }
 
 fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl IntoElement {

@@ -1379,13 +1379,14 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
     });
 }
 
-/// 同名片子的电视剧/动画版本都要列出来，创建按选中的那一版提交。
+/// 同名片子的电视剧/动画版本都要作为列表项出现，创建按选中的那一版提交。
 #[gpui_kit::test]
 async fn preview_lists_every_version_and_creates_the_selected_one(cx: &mut TestAppContext) {
-    let (_handle, app) = open_studio(cx).await;
-    cx.update(|cx| {
+    let (handle, app) = open_studio(cx).await;
+    cx.update_window(handle, |_, window, cx| {
         app.update(cx, |app, cx| {
             app.connected = true;
+            app.overlay = Overlay::Search;
             app.query = "武动乾坤".to_owned();
             app.preview = PreviewState::Ready(vec![
                 PreviewMatch {
@@ -1397,42 +1398,41 @@ async fn preview_lists_every_version_and_creates_the_selected_one(cx: &mut TestA
                     metadata: version("200", 2020, 12, "anime.jpg"),
                 },
             ]);
-            assert_eq!(app.preview_matches().len(), 2, "两个版本都要在列表里");
-            assert_eq!(
-                app.selected_preview().map(|item| item.kind),
-                Some(guyu_api::MediaKind::Tv),
-                "默认选第一个版本"
-            );
-
-            app.select_preview(1, cx);
-            assert_eq!(
-                app.selected_preview().map(|item| item.kind),
-                Some(guyu_api::MediaKind::Anime),
-                "点第二个版本要切换选中"
-            );
-            let create = app
-                .search_items()
-                .into_iter()
-                .find(|item| matches!(item, SearchItem::Create { .. }))
-                .expect("创建项存在");
-            assert!(
-                create.subtitle().contains("动画"),
-                "副标题要跟着切到动画版：{}",
-                create.subtitle()
-            );
-            assert!(create.subtitle().contains("共 2 个版本"));
-            assert_eq!(
-                create.poster_url(),
-                Some("https://image.tmdb.org/t/p/w342/anime.jpg"),
-                "海报也要跟着选中的版本走"
-            );
         });
+
+        let items = app.read(cx).search_items();
+        assert_eq!(items.len(), 2, "两个版本各占一行，不能合成一条");
+        assert!(items[0].subtitle().contains("电视剧"));
+        assert!(items[1].subtitle().contains("动画"));
+        assert_eq!(
+            items[1].poster_url(),
+            Some("https://image.tmdb.org/t/p/w342/anime.jpg"),
+            "每一行用自己的海报"
+        );
+
+        // 选中动画那一行再创建：请求按动画版本提交（没有客户端，落到提示上）。
+        app.update(cx, |app, cx| {
+            app.search_index = 1;
+            app.activate_search(window, cx);
+        });
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.preview_selected, 1, "激活第二行要选中动画版本");
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("还没有连接宿主")),
+            "没有客户端时应提示，而不是静默"
+        );
     });
 }
 
-/// 预查里的版本行是可点击的按钮，点一下切换选中。
+/// 版本行的元素 ID 带下标，键盘/点击才能分别定位。
 #[gpui_kit::test]
-async fn preview_version_rows_are_clickable(cx: &mut TestAppContext) {
+async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update_window(handle, |_, window, cx| {
         app.update(cx, |app, cx| {
@@ -1458,22 +1458,24 @@ async fn preview_version_rows_are_clickable(cx: &mut TestAppContext) {
     .unwrap();
 
     cx.update_window(handle, |_, window, cx| {
-        let snapshot = window
-            .try_find("preview-match-1")
-            .expect("第二个版本应可观察");
-        assert_eq!(
-            snapshot.role(),
-            Some(gpui_kit::Role::Button),
-            "版本行要是按钮"
-        );
-        window.click("preview-match-1", cx);
-        window.render_frame(cx);
+        for (index, kind) in ["电视剧", "动画"].iter().enumerate() {
+            let id = format!("search-create-{index}");
+            let snapshot = window
+                .try_find(id.clone())
+                .unwrap_or_else(|| panic!("{id} 应可观察"));
+            assert_eq!(
+                snapshot.role(),
+                Some(gpui_kit::Role::Button),
+                "{id} 要是按钮"
+            );
+            assert!(
+                snapshot.label().unwrap_or_default().contains(kind),
+                "{id} 的可访问名要带版本：{:?}",
+                snapshot.label()
+            );
+        }
     })
     .unwrap();
-
-    cx.update(|cx| {
-        assert_eq!(app.read(cx).preview_selected, 1, "点击第二个版本要选中它");
-    });
 }
 
 /// 一条预查命中的元数据；海报用固定文件名，便于断言。
