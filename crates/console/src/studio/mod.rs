@@ -21,8 +21,14 @@ use platform::Platform;
 use state::StudioApp;
 
 impl Render for StudioApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme.clone().install(cx);
+
+        // 首帧之后聚焦根视图，键盘命令才有派发路径；之后不再抢焦点，避免打断输入框。
+        if !self.focus_ready {
+            self.focus_ready = true;
+            self.focus_handle.focus(window, cx);
+        }
         let platform = Platform::current();
         if self.connected {
             div()
@@ -38,6 +44,24 @@ impl Render for StudioApp {
                 .into_any_element()
         }
     }
+}
+
+/// 注册 studio 的键盘命令。
+///
+/// 命令挂在根视图的 `Studio` 键上下文上，输入框自己的按键（方向键、Enter）优先，
+/// 不会被这里的绑定抢走。
+/// 注册 studio 的键盘命令；测试与启动路径共用同一份绑定。
+pub fn bind_keys(cx: &mut App) {
+    use gpui_kit::KeyBinding;
+
+    cx.bind_keys(vec![
+        KeyBinding::new(state::SEARCH_SHORTCUT, state::StudioSearch, None),
+        KeyBinding::new("escape", state::StudioDismiss, None),
+        KeyBinding::new("up", state::StudioPrev, None),
+        KeyBinding::new("down", state::StudioNext, None),
+        KeyBinding::new("enter", state::StudioActivate, None),
+        KeyBinding::new("cmd-enter", state::StudioActivate, None),
+    ]);
 }
 
 /// 启动新的控制台窗口。
@@ -61,10 +85,16 @@ pub fn run(cx: &mut App) {
         })),
         titlebar: Some(TitlebarOptions {
             title: Some(login::window_title().into()),
-            ..Default::default()
+            // 桌面端隐藏系统标题栏，导航与窗口控件都由 studio 自己画，
+            // 避免「系统标题栏 + 应用顶栏」两层堆叠。
+            appears_transparent: platform.is_desktop(),
+            // 红绿灯垂直居中于我们 52px 的标题栏。
+            traffic_light_position: None,
         }),
         ..Default::default()
     };
+
+    bind_keys(cx);
 
     let opening = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| StudioApp::new(window, cx))

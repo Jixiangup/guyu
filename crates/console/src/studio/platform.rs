@@ -15,7 +15,23 @@ pub enum Platform {
 
 impl Platform {
     /// 当前构建目标对应的平台。
-    pub const fn current() -> Self {
+    ///
+    /// 开发辅助：`GUYU_STUDIO_PLATFORM=windows|macos|linux|web` 可强制指定，
+    /// 便于在一台机器上核对四端标题栏与登录窗口布局。
+    pub fn current() -> Self {
+        if let Ok(forced) = std::env::var("GUYU_STUDIO_PLATFORM") {
+            match forced.as_str() {
+                "windows" => return Self::Windows,
+                "macos" => return Self::Macos,
+                "linux" => return Self::Linux,
+                "web" => return Self::Web,
+                _ => {}
+            }
+        }
+        Self::compiled()
+    }
+
+    const fn compiled() -> Self {
         #[cfg(target_arch = "wasm32")]
         {
             Self::Web
@@ -75,4 +91,35 @@ pub enum WindowControls {
     RoundRight,
     /// 浏览器：没有窗口控件。
     None,
+}
+
+impl Platform {
+    /// 是否由应用自己绘制整条标题栏。
+    ///
+    /// 桌面端隐藏系统标题栏，把导航与窗口控件放进同一条 52px 的横条；
+    /// 浏览器没有窗口，标题栏只承载导航。
+    pub fn draws_own_titlebar(self) -> bool {
+        true
+    }
+
+    /// 标题栏高度：四端统一 52，避免「系统标题栏 + 应用顶栏」两层堆叠。
+    pub fn titlebar_height(self) -> f32 {
+        52.
+    }
+
+    /// 标题栏左侧为窗口控件预留的宽度（macOS 红绿灯）。
+    pub fn titlebar_leading_inset(self) -> f32 {
+        match self {
+            Self::Macos => 78.,
+            _ => 16.,
+        }
+    }
+
+    /// 标题栏右侧为窗口控件预留的宽度（Windows / Linux 的最小化、最大化、关闭）。
+    pub fn titlebar_trailing_inset(self) -> f32 {
+        match self {
+            Self::Windows | Self::Linux => 138.,
+            _ => 16.,
+        }
+    }
 }

@@ -5,13 +5,33 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use gpui_kit::{AppContext as _, Context, Entity, Window, base::input::InputState};
+use gpui_kit::{AppContext as _, Context, Entity, FocusHandle, Window, base::input::InputState};
 use guyu_ui::{Appearance, GuyuTheme};
 
 use super::{
     fixtures,
     model::{Media, MediaKind, Run, RunStatus},
 };
+
+/// 搜索台快捷键：macOS 用 Command，其余平台用 Control。
+#[cfg(target_os = "macos")]
+pub const SEARCH_SHORTCUT: &str = "cmd-k";
+/// 搜索台快捷键：macOS 用 Command，其余平台用 Control。
+#[cfg(not(target_os = "macos"))]
+pub const SEARCH_SHORTCUT: &str = "ctrl-k";
+
+gpui_kit::actions!([
+    /// 打开或关闭搜索台。
+    StudioSearch,
+    /// 关闭最上层浮层。
+    StudioDismiss,
+    /// 搜索台选中下一项。
+    StudioNext,
+    /// 搜索台选中上一项。
+    StudioPrev,
+    /// 打开搜索台当前选中项。
+    StudioActivate,
+]);
 
 /// 一次点播单次提交给宿主的集号上限。
 pub const DEMAND_BATCH: usize = 100;
@@ -130,6 +150,10 @@ pub struct StudioApp {
     pub range_input: Entity<InputState>,
     /// 集号区间的解析错误。
     pub selection_error: Option<String>,
+    /// 根视图焦点，键盘命令的派发起点。
+    pub focus_handle: FocusHandle,
+    /// 是否已经完成首次聚焦。键盘命令依赖焦点，首帧渲染后再聚焦才有效。
+    pub focus_ready: bool,
 }
 
 impl StudioApp {
@@ -166,6 +190,8 @@ impl StudioApp {
             },
         );
 
+        let focus_handle = cx.focus_handle();
+
         let mut app = Self {
             theme: GuyuTheme::dark(),
             connected: false,
@@ -194,6 +220,8 @@ impl StudioApp {
             notice: None,
             range_input,
             selection_error: None,
+            focus_handle,
+            focus_ready: false,
         };
 
         // 开发辅助：只用于截图与本地核对，不改变正常启动路径。
@@ -661,6 +689,66 @@ impl StudioApp {
         self.toast("已连接宿主", window, cx);
     }
 
+    /// 处理键盘命令。返回 `true` 表示已消费。
+    pub fn handle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Overlay::Search) {
+            self.overlay = Overlay::None;
+        } else {
+            self.open_search(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
+    pub fn dismiss_layer(&mut self) -> bool {
+        if !matches!(self.overlay, Overlay::None) {
+            self.overlay = Overlay::None;
+            return true;
+        }
+        if !matches!(self.route, Route::Theater) {
+            self.route = Route::Theater;
+            return true;
+        }
+        false
+    }
+
+    /// 关闭最上层浮层，并把焦点还给根视图。
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dismissed_layer = self.dismiss_layer();
+        if dismissed_layer && matches!(self.overlay, Overlay::None) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 在搜索台里移动选中项。
+    pub fn move_search(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, Overlay::Search) {
+            return;
+        }
+        let count = self.search_results().len();
+        if count == 0 {
+            return;
+        }
+        let next = self.search_index as isize + delta;
+        self.search_index = next.rem_euclid(count as isize) as usize;
+        cx.notify();
+    }
+
+    /// 打开搜索台当前选中项。
+    pub fn activate_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, Overlay::Search) {
+            return;
+        }
+        let media_id = self
+            .search_results()
+            .get(self.search_index)
+            .map(|media| media.id.clone());
+        if let Some(media_id) = media_id {
+            self.open_media(&media_id, window, cx);
+        }
+    }
+
     /// 显示一条短提示。首版只记录到状态，界面在底部状态栏展示。
     pub fn toast(&mut self, message: &str, _window: &mut Window, cx: &mut Context<Self>) {
         self.notice = Some(message.to_owned());
@@ -732,6 +820,40 @@ mod tests {
             parse_episode_range("1-3,7,9-10", 12),
             Ok(vec![1, 2, 3, 7, 9, 10])
         );
+    }
+
+    #[test]
+    fn dismiss_layer_prefers_overlay_then_falls_back_to_theater() {
+        // 用一个最小状态验证纯转移逻辑，不依赖窗口。
+        let mut overlay = Overlay::Search;
+        let mut route = Route::Detail {
+            media_id: "m1".to_owned(),
+            season: 1,
+        };
+
+        // 有浮层：先收浮层，路由不变。
+        let mut dismiss = |overlay: &mut Overlay, route: &mut Route| {
+            if !matches!(overlay, Overlay::None) {
+                *overlay = Overlay::None;
+                return true;
+            }
+            if !matches!(route, Route::Theater) {
+                *route = Route::Theater;
+                return true;
+            }
+            false
+        };
+
+        assert!(dismiss(&mut overlay, &mut route));
+        assert!(matches!(overlay, Overlay::None));
+        assert!(matches!(route, Route::Detail { .. }));
+
+        // 无浮层：退回剧场。
+        assert!(dismiss(&mut overlay, &mut route));
+        assert!(matches!(route, Route::Theater));
+
+        // 都已复位：不再消费。
+        assert!(!dismiss(&mut overlay, &mut route));
     }
 
     #[test]

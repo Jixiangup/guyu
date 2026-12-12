@@ -1,7 +1,7 @@
 //! 登录窗口：输入宿主地址与 API Key，成功后进入主界面。
 
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px, rgb,
 };
 use guyu_ui::{ActiveTheme as _, Appearance, Button, ButtonSize, ButtonVariant, TextField};
@@ -131,16 +131,46 @@ pub fn render(
                 )),
         );
 
+    let titlebar = platform.is_desktop().then(|| {
+        div()
+            .id("login-titlebar")
+            .flex()
+            .items_center()
+            .h(px(platform.titlebar_height()))
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(platform.titlebar_leading_inset()))
+            .pr(px(platform.titlebar_trailing_inset()))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(colors.muted_foreground)
+                    .child("连接到谷雨"),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|_, _, window, _| window.start_window_move()),
+            )
+    });
+
     div()
         .flex()
+        .flex_col()
         .w_full()
         .h_full()
-        .when(platform.is_desktop(), |layout| layout.flex_row())
-        .when(!platform.is_desktop(), |layout| layout.flex_col())
         .bg(colors.background)
         .text_color(colors.foreground)
-        .child(brand_panel)
-        .child(form)
+        .children(titlebar)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .when(platform.is_desktop(), |layout| layout.flex_row())
+                .when(!platform.is_desktop(), |layout| layout.flex_col())
+                .child(brand_panel)
+                .child(form),
+        )
 }
 
 fn field(label: &str, field: impl IntoElement) -> impl IntoElement {
@@ -204,14 +234,7 @@ pub fn field_count(_: &StudioApp) -> usize {
     3
 }
 
-/// 记录输入状态类型，避免未使用告警。
-#[allow(dead_code)]
-fn _assert_input_state(_: &Entity<gpui_kit::base::input::InputState>) {}
-
 /// 窗口标题。
 pub fn window_title() -> &'static str {
     "谷雨"
 }
-
-#[allow(dead_code)]
-fn _unused(_: &mut App, _: &mut Window) {}

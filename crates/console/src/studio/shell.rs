@@ -4,7 +4,8 @@
 //! 全部由 [`Platform`] 在运行时决定。
 
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, Pill, PillTone};
 
@@ -39,23 +40,32 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .children(overlay_layer(app, cx))
 }
 
+/// 标题栏：桌面端把品牌、导航、操作与窗口控件放在同一条 52px 横条上。
+///
+/// macOS 的窗口控件由系统绘制在左侧，内容从红绿灯之后开始；Windows 与 Linux
+/// 使用我们自己的最小化 / 最大化 / 关闭按钮，贴右上角并与内容同高。
 fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let attention = app.attention_runs().len();
-    let left_inset = match platform.window_controls() {
-        super::platform::WindowControls::TrafficLightsLeft => 84.,
-        _ => 20.,
-    };
+    let controls = platform.window_controls();
+    let has_trailing_controls = matches!(
+        controls,
+        super::platform::WindowControls::ButtonsRight | super::platform::WindowControls::RoundRight
+    );
 
     div()
         .flex()
         .items_center()
-        .gap(px(18.))
-        .h(px(60.))
+        .gap(px(16.))
+        .h(px(platform.titlebar_height()))
         .flex_shrink_0()
-        .pl(px(left_inset))
-        .pr(px(20.))
+        .pl(px(platform.titlebar_leading_inset()))
+        .pr(px(if has_trailing_controls {
+            0.
+        } else {
+            platform.titlebar_trailing_inset()
+        }))
         .border_b_1()
         .border_color(colors.border)
         .bg(colors.background)
@@ -63,42 +73,199 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
             div()
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .text_size(px(15.))
-                .child(div().text_size(px(15.)).child("谷雨")),
+                .gap(px(16.))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .text_size(px(15.))
+                        .child("谷雨"),
+                )
+                .child(mode_switch(app, cx))
+                .child(drag_region(cx))
+                .when(attention > 0, |bar| {
+                    bar.child(
+                        Button::new("chrome-attention")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::XSmall)
+                            .label(format!("{attention} 件事需要处理"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.route = Route::Runs;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("chrome-search")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .label("搜索")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_search(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("chrome-theme")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .label(if theme.is_dark() { "纸" } else { "夜" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_theme(cx);
+                        })),
+                ),
         )
-        .child(mode_switch(app, cx))
-        .child(div().flex_1())
-        .when(attention > 0, |bar| {
-            bar.child(
-                Button::new("chrome-attention")
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::XSmall)
-                    .label(format!("{attention} 件事需要处理"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.route = Route::Runs;
-                        cx.notify();
-                    })),
-            )
+        .when(
+            matches!(controls, super::platform::WindowControls::ButtonsRight),
+            |bar| bar.child(window_buttons(cx)),
+        )
+        .when(
+            matches!(controls, super::platform::WindowControls::RoundRight),
+            |bar| bar.child(round_window_buttons(cx)),
+        )
+}
+
+/// 标题栏空白区：按下即拖动窗口。
+///
+/// 只有这一块响应拖动，导航与操作按钮保持各自的命中区，点击不会被窗口拖动吞掉。
+fn drag_region(cx: &mut Context<StudioApp>) -> impl IntoElement {
+    div()
+        .id("titlebar-drag-region")
+        .flex_1()
+        .h_full()
+        .min_w(px(24.))
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(|_, _, window, _| window.start_window_move()),
+        )
+}
+
+/// Windows 风格：右上角三个等宽按钮，高度撑满标题栏。
+fn window_buttons(cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+
+    div()
+        .flex()
+        .items_center()
+        .h_full()
+        .child(caption_button(
+            "win-min",
+            "—",
+            colors.muted_foreground,
+            colors.secondary,
+            cx,
+        ))
+        .child(caption_button(
+            "win-max",
+            "□",
+            colors.muted_foreground,
+            colors.secondary,
+            cx,
+        ))
+        .child(caption_button(
+            "win-close",
+            "✕",
+            colors.muted_foreground,
+            theme.status.danger,
+            cx,
+        ))
+}
+
+fn caption_button(
+    id: &'static str,
+    glyph: &'static str,
+    foreground: gpui_kit::Hsla,
+    hover: gpui_kit::Hsla,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(46.))
+        .h_full()
+        .text_size(px(12.))
+        .text_color(foreground)
+        .hover(move |style| style.bg(hover))
+        .child(glyph)
+        .on_click(cx.listener(move |_, _, window, _| match id {
+            "win-min" => window.minimize_window(),
+            "win-max" => window.zoom_window(),
+            "win-close" => window.remove_window(),
+            _ => {}
+        }))
+}
+
+/// Linux 风格：圆形按钮，靠右排列。
+fn round_window_buttons(cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .pr(px(12.))
+        .child(round_button(
+            "linux-min",
+            "—",
+            colors.muted_foreground,
+            colors.secondary,
+            cx,
+        ))
+        .child(round_button(
+            "linux-max",
+            "□",
+            colors.muted_foreground,
+            colors.secondary,
+            cx,
+        ))
+        .child(round_button(
+            "linux-close",
+            "✕",
+            colors.muted_foreground,
+            theme.status.danger,
+            cx,
+        ))
+}
+
+fn round_button(
+    id: &'static str,
+    glyph: &'static str,
+    foreground: gpui_kit::Hsla,
+    hover: gpui_kit::Hsla,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded_full()
+        .bg(if id == "linux-close" {
+            hover
+        } else {
+            foreground.alpha(0.0)
         })
-        .child(
-            Button::new("chrome-search")
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Small)
-                .label("搜索")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_search(window, cx);
-                })),
-        )
-        .child(
-            Button::new("chrome-theme")
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Small)
-                .label(if theme.is_dark() { "纸" } else { "夜" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_theme(cx);
-                })),
-        )
+        .text_size(px(11.))
+        .text_color(if id == "linux-close" {
+            gpui_kit::white()
+        } else {
+            foreground
+        })
+        .hover(move |style| style.bg(hover))
+        .child(glyph)
+        .on_click(cx.listener(move |_, _, window, _| match id {
+            "linux-min" => window.minimize_window(),
+            "linux-max" => window.zoom_window(),
+            "linux-close" => window.remove_window(),
+            _ => {}
+        }))
 }
 
 fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
