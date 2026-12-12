@@ -53,28 +53,55 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                         .border_color(colors.border)
                         .child(div().text_size(px(11.5)).child(*lane)),
                 )
-                .child(div().flex().flex_col().gap(px(8.)).p(px(10.)).children(
-                    runs.into_iter().map(|run| {
-                        let media_title = app
-                            .media(&run.media_id)
-                            .map(|media| media.title.clone())
-                            .unwrap_or_default();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .p(px(11.))
-                            .rounded(theme.tokens.radius.sm)
-                            .bg(colors.secondary)
-                            .child(div().text_size(px(12.5)).child(media_title))
-                            .child(
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .when(runs.is_empty(), |body| {
+                            body.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(56.))
+                                    .rounded(theme.tokens.radius.sm)
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .text_size(px(11.))
                                     .text_color(colors.muted_foreground)
-                                    .child(run.episode_label()),
+                                    .child("空闲"),
                             )
-                    }),
-                ))
+                        })
+                        .children(runs.into_iter().map(|run| {
+                            let media_title = app
+                                .media(&run.media_id)
+                                .map(|media| media.title.clone())
+                                .unwrap_or_default();
+                            let run_id = run.id.clone();
+                            div()
+                                .id(gpui_kit::ElementId::Name(format!("lane-{run_id}").into()))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .p(px(11.))
+                                .rounded(theme.tokens.radius.sm)
+                                .bg(colors.secondary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.overlay =
+                                        super::super::state::Overlay::RunDrawer(run_id.clone());
+                                    cx.notify();
+                                }))
+                                .child(div().text_size(px(12.5)).child(media_title))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(colors.muted_foreground)
+                                        .child(run.episode_label()),
+                                )
+                        })),
+                )
         }));
 
     let attention_row = div()

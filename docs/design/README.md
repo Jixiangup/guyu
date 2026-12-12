@@ -1,7 +1,10 @@
 # 控制台界面截图（实测）
 
-这些截图由 `cargo run -p console` 的真实 GPUI 窗口抓取，不是设计稿。用于对照
-`prototype/index.html` 检查实现是否与锁定的原型一致。
+这些截图由 `cargo run -p console` 的真实 GPUI 窗口抓取（macOS，Retina 2x），
+不是设计稿。用于对照 `prototype/index.html` 检查实现是否与锁定的原型一致。
+
+抓取方式：用 `GUYU_STUDIO_*` 环境变量让窗口开在固定位置并进入指定页面，再用
+`osascript` 读取窗口 bounds 后按坐标裁剪，避免把桌面背景或系统弹窗裁进来。
 
 | 文件 | 界面 |
 | --- | --- |
