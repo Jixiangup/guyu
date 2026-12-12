@@ -86,6 +86,27 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                             })),
                     )
                 })
+                .children(extension.actions.iter().map(|action| {
+                    // 扩展声明的独立动作（如夸克的开始/完成授权），结果里带链接
+                    // 时控制台会自动打开浏览器。
+                    let action_extension = name.clone();
+                    let action_id = action.id.clone();
+                    let label = action.label.clone();
+                    let running = matches!(
+                        &view.running_action,
+                        Some((extension_name, running_action))
+                            if extension_name == &action_extension && running_action == &action_id
+                    );
+                    Button::new(format!("ext-action-{name}-{}", action.id))
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .disabled(view.running_action.is_some())
+                        .loading(running)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_extension_action(&action_extension, &action_id, cx);
+                        }))
+                }))
                 .child(Pill::new("已安装").tone(PillTone::Success))
         }));
 
@@ -219,6 +240,63 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
             installed,
             &theme,
         ))
+        .when_some(view.action_result.clone(), |page, result| {
+            let label = app
+                .extensions
+                .installed
+                .iter()
+                .find(|item| item.name == result.extension)
+                .map(|item| item.label.clone())
+                .unwrap_or_else(|| result.extension.clone());
+            page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(12.))
+                    .rounded(theme.tokens.radius.md)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .child(format!("{label} · {}", result.action_label)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.muted_foreground)
+                            .child(result.text.clone()),
+                    )
+                    .when_some(result.url.clone(), |block, url| {
+                        block.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("action-open")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::XSmall)
+                                        .label("在浏览器打开")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.open_url(&url);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("action-copy")
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::XSmall)
+                                        .label("复制链接")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_action_link(cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+        })
         .child(section_with_error(
             "官方目录",
             view.store_error.clone(),

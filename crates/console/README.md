@@ -75,6 +75,8 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 
 读取走 `GET /api/v1/extensions/{id}/config-status`，保存走 `PATCH .../config`（局部更新，只提交改动的字段）。配置保存在宿主，不在控制台。
 
+扩展声明的独立动作（`actions`，例如 `transfer-quark` 的「开始授权」「完成授权」「查看授权状态」）在已安装列表里逐项显示为按钮，走 `POST /extensions/{id}/actions/{action_id}`。结果文本里的第一个 `http(s)` 链接会自动用系统浏览器打开，结果下方保留「在浏览器打开」「复制链接」两个入口——夸克授权就是「点开始授权 → 浏览器确认 → 点完成授权」这条路径。
+
 ### 扩展能力授权
 
 扩展调用受控能力（如 `http.fetch`）前需要用户批准对应能力与域名范围。控制台的流程：
@@ -116,8 +118,7 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 | `GUYU_STUDIO_ORIGIN` | 窗口初始位置，形如 `20,20` |
 | `GUYU_STUDIO_SERVER` / `GUYU_STUDIO_KEY` | 预填登录表单 |
 | `GUYU_STUDIO_AUTOCONNECT` | 启动后立即发起一次连接，用于联调真实宿主 |
-| `GUYU_STUDIO_QUERY` | 预填搜索词；配合已连接宿主可核对元数据预查与海报 |
-| `GUYU_STUDIO_SEARCH` | 启动即打开搜索台（配合 `GUYU_STUDIO_QUERY`） |
+| `GUYU_STUDIO_QUERY` | 预填搜索词并打开搜索台，用于核对元数据预查与海报 |
 
 搜索台与详情页的海报来自元数据源给出的 `poster_url`：桌面端用内置的 `reqwest` HTTP 客户端下载（`studio::image_client`），图片加载失败时退回标题首字占位，不影响列表与操作。
 

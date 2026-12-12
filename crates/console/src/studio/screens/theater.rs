@@ -69,7 +69,11 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElem
                     .flex()
                     .items_end()
                     .gap(px(32.))
-                    .child(PosterTile::new(media.title.clone(), 180.).radius(16.))
+                    .child(
+                        PosterTile::new(media.title.clone(), 180.)
+                            .radius(16.)
+                            .poster_opt(media.poster_url.clone()),
+                    )
                     .child(
                         div()
                             .flex()
@@ -252,7 +256,11 @@ fn follow_strip(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_media(&media_id, window, cx);
                 }))
-                .child(PosterTile::new(media.title.clone(), 42.).radius(7.))
+                .child(
+                    PosterTile::new(media.title.clone(), 42.)
+                        .radius(7.)
+                        .poster_opt(media.poster_url.clone()),
+                )
                 .child(
                     div()
                         .flex()
@@ -313,7 +321,11 @@ fn fill_strip(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_media(&media_id, window, cx);
                 }))
-                .child(PosterTile::new(media.title.clone(), 42.).radius(7.))
+                .child(
+                    PosterTile::new(media.title.clone(), 42.)
+                        .radius(7.)
+                        .poster_opt(media.poster_url.clone()),
+                )
                 .child(
                     div()
                         .flex()
@@ -381,7 +393,8 @@ fn poster_wall(app: &StudioApp, media: &[Media], cx: &mut Context<StudioApp>) ->
                     .child(
                         PosterTile::new(media.title.clone(), 158.)
                             .badge(badge)
-                            .progress(progress),
+                            .progress(progress)
+                            .poster_opt(media.poster_url.clone()),
                     )
                     .child(div().text_size(px(13.)).child(media.title.clone()))
                     .child(

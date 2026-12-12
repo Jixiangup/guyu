@@ -1,11 +1,11 @@
-//! 海报占位块：媒体没有真实海报时，用标题取色的渐变块占位。
+//! 海报块：有 `poster_url` 时显示真实海报，否则用标题取色的渐变块占位。
 //!
-//! 这里不引用任何外部图片地址：原型与首版实现都只画占位块，等媒体实体带上
-//! `poster_url` 之后再补图片加载与失败回退。
+//! 图片由宿主层（控制台）安装的图片客户端下载；加载中或失败时占位色块仍然
+//! 可见，不会出现空白格子。
 
 use gpui_kit::{
-    App, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _, Window, div,
-    hsla, linear_color_stop, linear_gradient, px,
+    App, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
+    StyledImage as _, Window, div, hsla, linear_color_stop, linear_gradient, px,
 };
 
 use crate::theme::ActiveTheme as _;
@@ -19,7 +19,7 @@ fn hue_of(seed: &str) -> f32 {
     (hash % 360) as f32
 }
 
-/// 海报占位块。
+/// 海报块。
 #[derive(IntoElement)]
 pub struct PosterTile {
     title: SharedString,
@@ -27,10 +27,11 @@ pub struct PosterTile {
     radius: f32,
     progress: Option<f32>,
     badge: Option<SharedString>,
+    poster_url: Option<SharedString>,
 }
 
 impl PosterTile {
-    /// 用标题创建占位海报。宽高比固定 2:3。
+    /// 用标题创建海报块。宽高比固定 2:3。
     pub fn new(title: impl Into<SharedString>, width: f32) -> Self {
         Self {
             title: title.into(),
@@ -38,7 +39,22 @@ impl PosterTile {
             radius: 12.,
             progress: None,
             badge: None,
+            poster_url: None,
         }
+    }
+
+    /// 设置真实海报地址；没有时继续用渐变占位。
+    pub fn poster(mut self, url: impl Into<SharedString>) -> Self {
+        self.poster_url = Some(url.into());
+        self
+    }
+
+    /// 有地址时才设置真实海报，`None` 时保持占位。
+    pub fn poster_opt(mut self, url: Option<impl Into<SharedString>>) -> Self {
+        if let Some(url) = url {
+            self.poster_url = Some(url.into());
+        }
+        self
     }
 
     /// 设置圆角。
@@ -102,6 +118,15 @@ impl RenderOnce for PosterTile {
             .text_size(px(self.width * 0.34))
             .text_color(ink)
             .child(initial);
+
+        if let Some(url) = self.poster_url {
+            tile = tile.child(
+                gpui_kit::img(url)
+                    .absolute()
+                    .inset_0()
+                    .object_fit(gpui_kit::ObjectFit::Cover),
+            );
+        }
 
         if let Some(badge) = self.badge {
             tile = tile.child(

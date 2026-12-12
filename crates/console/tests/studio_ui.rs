@@ -601,6 +601,8 @@ async fn installed_list_survives_a_store_failure(cx: &mut TestAppContext) {
                 grants_error: None,
                 pipeline: Vec::new(),
                 pipeline_error: None,
+                running_action: None,
+                action_result: None,
             };
             app.connected = true;
             app.route = Route::Extensions;
@@ -1447,6 +1449,104 @@ fn matched_metadata(poster_url: Option<&str>) -> guyu_api::TaskMetadata {
         latest_aired: Some(30),
         aired: (1..=30).collect(),
         error: None,
+    }
+}
+
+/// 扩展动作要变成真按钮：夸克的开始/完成授权入口不能丢。
+#[gpui_kit::test]
+async fn extension_actions_render_as_buttons(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Extensions;
+            app.extensions.installed = vec![quark_extension()];
+            app.extensions.grants.clear();
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        for action in ["auth-start", "auth-finish", "auth-status"] {
+            let id = format!("ext-action-transfer-quark-{action}");
+            let snapshot = window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .unwrap_or_else(|| panic!("{id} 应可观察"));
+            assert_eq!(
+                snapshot.role(),
+                Some(gpui_kit::Role::Button),
+                "{id} 要是按钮"
+            );
+        }
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        // 没有客户端时点动作应给出提示，而不是静默失败。
+        window.click("ext-action-transfer-quark-auth-start", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert!(
+            app.read(cx).notice.is_some(),
+            "未连接宿主时执行动作要提示原因"
+        );
+    });
+}
+
+/// 动作结果里的授权链接要能被取出来，自动打开浏览器与「复制链接」都依赖它。
+#[test]
+fn action_result_url_is_extracted() {
+    let text = "请在浏览器打开以下地址完成授权：\nhttps://open-api-drive.quark.cn/oauth?x=1\n\n在浏览器确认后，回到扩展页面点击「完成授权」。";
+    assert_eq!(
+        console::studio::state::first_url(text).as_deref(),
+        Some("https://open-api-drive.quark.cn/oauth?x=1"),
+        "多行结果里的第一个链接要能被取出"
+    );
+    assert_eq!(
+        console::studio::state::first_url("授权完成，夸克凭据已保存在扩展内。"),
+        None,
+        "没有链接的结果不应造出链接"
+    );
+}
+
+/// 一个带独立动作的转存扩展，供扩展页测试复用。
+fn quark_extension() -> guyu_client::ExtensionDeclaration {
+    use guyu_client::{ArtifactKind, CapabilityRequest};
+    guyu_api::ExtensionDeclaration {
+        name: "transfer-quark".to_owned(),
+        label: "夸克转存".to_owned(),
+        abi: "guyu:abi@0.1.0".to_owned(),
+        input: ArtifactKind::Choice,
+        output: ArtifactKind::RemoteFiles,
+        produces: Some("openlist".to_owned()),
+        accepts: Vec::new(),
+        needs: Vec::new(),
+        capabilities: vec![CapabilityRequest {
+            id: "http.fetch".to_owned(),
+            hosts: vec!["open-api-drive.quark.cn".to_owned()],
+        }],
+        config: Vec::new(),
+        actions: vec![
+            guyu_api::ExtensionAction {
+                id: "auth-start".to_owned(),
+                label: "开始授权".to_owned(),
+            },
+            guyu_api::ExtensionAction {
+                id: "auth-finish".to_owned(),
+                label: "完成授权".to_owned(),
+            },
+            guyu_api::ExtensionAction {
+                id: "auth-status".to_owned(),
+                label: "查看授权状态".to_owned(),
+            },
+        ],
+        console: Default::default(),
     }
 }
 

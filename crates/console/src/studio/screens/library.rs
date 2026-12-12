@@ -82,7 +82,11 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_media(&media_id, window, cx);
                     }))
-                    .child(PosterTile::new(media.title.clone(), 158.).progress(progress))
+                    .child(
+                        PosterTile::new(media.title.clone(), 158.)
+                            .progress(progress)
+                            .poster_opt(media.poster_url.clone()),
+                    )
                     .child(div().text_size(px(13.)).child(media.title.clone()))
                     .child(
                         div()

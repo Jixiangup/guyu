@@ -146,7 +146,11 @@ fn head(
                 .flex()
                 .items_start()
                 .gap(px(32.))
-                .child(PosterTile::new(media.title.clone(), 188.).radius(18.))
+                .child(
+                    PosterTile::new(media.title.clone(), 188.)
+                        .radius(18.)
+                        .poster_opt(media.poster_url.clone()),
+                )
                 .child(
                     div()
                         .flex()

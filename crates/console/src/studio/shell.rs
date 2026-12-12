@@ -386,6 +386,8 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.route = Route::Theater;
                     this.overlay = Overlay::None;
+                    // 剧场只读本地媒体快照：切回来时重新读一次，别让新建的点播缺席。
+                    this.refresh_media(cx);
                     cx.notify();
                 })),
         )

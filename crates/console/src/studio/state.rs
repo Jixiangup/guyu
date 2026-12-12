@@ -495,16 +495,6 @@ impl StudioApp {
             app.connect(window, cx);
         }
 
-        // 开发辅助：预填搜索词，便于截图核对海报与匹配信息；配合
-        // `GUYU_STUDIO_SEARCH` 直接打开搜索台。
-        if let Ok(text) = std::env::var("GUYU_STUDIO_QUERY") {
-            app.search_input
-                .update(cx, |state, cx| state.set_value(text, window, cx));
-            if std::env::var_os("GUYU_STUDIO_SEARCH").is_some() {
-                app.overlay = Overlay::Search;
-            }
-        }
-
         app
     }
 
@@ -904,6 +894,8 @@ impl StudioApp {
                     None => {
                         let count = created.len();
                         app.refresh_from_rows(&created, cx);
+                        // 详情页点播也会让宿主的媒体快照变化（集状态、入库数），顺手刷新。
+                        app.refresh_media_soon(cx);
                         app.route = Route::Runs;
                         app.overlay = Overlay::None;
                         app.toast(
@@ -1429,6 +1421,80 @@ impl StudioApp {
             .ok();
         })
         .detach();
+    }
+
+    /// 执行扩展声明里的独立动作（如 `transfer-quark` 的开始/完成授权）。
+    ///
+    /// 结果里带链接时自动用系统浏览器打开，并把结果留在扩展页上，供「在浏览器
+    /// 打开」「复制链接」再次使用。
+    pub fn run_extension_action(&mut self, extension: &str, action: &str, cx: &mut Context<Self>) {
+        if self.extensions.running_action.is_some() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.notice = Some("还没有连接宿主，无法执行扩展动作".to_owned());
+            cx.notify();
+            return;
+        };
+
+        let action_label = self
+            .extensions
+            .installed
+            .iter()
+            .find(|item| item.name == extension)
+            .and_then(|item| item.actions.iter().find(|item| item.id == action))
+            .map(|item| item.label.clone())
+            .unwrap_or_else(|| action.to_owned());
+
+        let extension_name = extension.to_owned();
+        let action_id = action.to_owned();
+        self.extensions.running_action = Some((extension_name.clone(), action_id.clone()));
+        self.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = client
+                .run_extension_action(&extension_name, &action_id)
+                .await;
+            this.update(cx, |app, cx| {
+                app.extensions.running_action = None;
+                match result {
+                    Ok(text) => {
+                        let url = first_url(&text);
+                        if let Some(url) = url.as_deref() {
+                            cx.open_url(url);
+                        }
+                        app.extensions.action_result = Some(ActionOutcome {
+                            extension: extension_name.clone(),
+                            action_label,
+                            text,
+                            url,
+                        });
+                    }
+                    Err(error) => {
+                        app.extensions.error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 把动作结果里的链接复制到剪贴板。
+    pub fn copy_action_link(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self
+            .extensions
+            .action_result
+            .as_ref()
+            .and_then(|result| result.url.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()));
+        self.notice = Some("授权链接已复制".to_owned());
+        cx.notify();
     }
 
     /// 保存扩展配置。
@@ -1973,6 +2039,10 @@ impl StudioApp {
                 match result {
                     Ok((_, started)) => {
                         app.refresh_from_rows(&[started], cx);
+                        // 宿主建任务后才会聚合出媒体（元数据匹配是异步的），
+                        // 剧场/片库只读本地快照，必须重新拉一次，否则「创建点播」后
+                        // 剧场里没有这部片子。
+                        app.refresh_media_soon(cx);
                         app.overlay = Overlay::None;
                         app.route = Route::Runs;
                         app.toast(&format!("已提交《{title}》"), window, cx);
@@ -2371,6 +2441,21 @@ impl StudioApp {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// 建完任务后立刻读一次媒体，并稍后再补一次。
+    ///
+    /// 宿主对草稿的元数据查询是异步的：创建请求返回时媒体可能还没聚合出来，
+    /// 只读一次会漏掉新片子，因此隔 1.5 秒再补一次。
+    pub fn refresh_media_soon(&mut self, cx: &mut Context<Self>) {
+        self.refresh_media(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            this.update(cx, |app, cx| app.refresh_media(cx)).ok();
         })
         .detach();
     }
@@ -2843,6 +2928,43 @@ pub struct ExtensionsView {
     pub pipeline: Vec<String>,
     /// 读取默认方案失败的原因。
     pub pipeline_error: Option<String>,
+    /// 正在执行的扩展动作：扩展名与动作 ID。
+    pub running_action: Option<(String, String)>,
+    /// 最近一次扩展动作的结果。
+    pub action_result: Option<ActionOutcome>,
+}
+
+/// 一次扩展动作的结果。
+///
+/// `transfer-quark` 的「开始授权」会把授权页地址写进结果文本，控制台从中取出
+/// 链接自动打开浏览器，也留给用户「在浏览器打开」「复制链接」两个入口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionOutcome {
+    /// 扩展名。
+    pub extension: String,
+    /// 动作的展示名。
+    pub action_label: String,
+    /// 宿主返回的结果文本（原样展示）。
+    pub text: String,
+    /// 结果文本里的第一个链接。
+    pub url: Option<String>,
+}
+
+/// 从扩展动作的结果文本里取出第一个 `http(s)` 链接，去掉行尾标点。
+///
+/// `transfer-quark` 的「开始授权」把授权页地址写在多行文本里，控制台据此自动
+/// 打开浏览器。
+pub fn first_url(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        if token.starts_with("https://") || token.starts_with("http://") {
+            return Some(
+                token
+                    .trim_end_matches(['。', '，', ',', ')', '）', ']'])
+                    .to_owned(),
+            );
+        }
+    }
+    None
 }
 
 /// 设置页的数据。
