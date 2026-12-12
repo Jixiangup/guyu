@@ -8,7 +8,8 @@
 use console::studio::{
     platform::{Platform, WindowControls},
     state::{
-        Overlay, PendingAction, Preset, PreviewState, Route, SearchItem, SessionPayload, StudioApp,
+        Overlay, PendingAction, Preset, PreviewMatch, PreviewState, Route, SearchItem,
+        SessionPayload, StudioApp,
     },
 };
 use gpui_kit::{
@@ -1353,9 +1354,12 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
             }
 
             app.query = "三体".to_owned();
-            app.preview = PreviewState::Ready(Box::new(matched_metadata(Some(
-                "https://image.tmdb.org/t/p/w342/q2sNliRi4j0ncXKUO1x0MldR20A.jpg",
-            ))));
+            app.preview = PreviewState::Ready(vec![PreviewMatch {
+                kind: guyu_api::MediaKind::Tv,
+                metadata: matched_metadata(Some(
+                    "https://image.tmdb.org/t/p/w342/q2sNliRi4j0ncXKUO1x0MldR20A.jpg",
+                )),
+            }]);
             let items = app.search_items();
             let create = items
                 .iter()
@@ -1368,11 +1372,118 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
             );
             assert_eq!(
                 create.subtitle(),
-                "tmdb · 2023 · 更新至第 30 集",
-                "副标题要带数据源、年份和更新进度"
+                "电视剧 · tmdb · 2023 · 更新至第 30 集",
+                "副标题要带版本、数据源、年份和更新进度"
             );
         });
     });
+}
+
+/// 同名片子的电视剧/动画版本都要列出来，创建按选中的那一版提交。
+#[gpui_kit::test]
+async fn preview_lists_every_version_and_creates_the_selected_one(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.query = "武动乾坤".to_owned();
+            app.preview = PreviewState::Ready(vec![
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Tv,
+                    metadata: version("100", 2018, 40, "tv.jpg"),
+                },
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Anime,
+                    metadata: version("200", 2020, 12, "anime.jpg"),
+                },
+            ]);
+            assert_eq!(app.preview_matches().len(), 2, "两个版本都要在列表里");
+            assert_eq!(
+                app.selected_preview().map(|item| item.kind),
+                Some(guyu_api::MediaKind::Tv),
+                "默认选第一个版本"
+            );
+
+            app.select_preview(1, cx);
+            assert_eq!(
+                app.selected_preview().map(|item| item.kind),
+                Some(guyu_api::MediaKind::Anime),
+                "点第二个版本要切换选中"
+            );
+            let create = app
+                .search_items()
+                .into_iter()
+                .find(|item| matches!(item, SearchItem::Create { .. }))
+                .expect("创建项存在");
+            assert!(
+                create.subtitle().contains("动画"),
+                "副标题要跟着切到动画版：{}",
+                create.subtitle()
+            );
+            assert!(create.subtitle().contains("共 2 个版本"));
+            assert_eq!(
+                create.poster_url(),
+                Some("https://image.tmdb.org/t/p/w342/anime.jpg"),
+                "海报也要跟着选中的版本走"
+            );
+        });
+    });
+}
+
+/// 预查里的版本行是可点击的按钮，点一下切换选中。
+#[gpui_kit::test]
+async fn preview_version_rows_are_clickable(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.open_search(window, cx);
+        });
+        app.update(cx, |app, cx| {
+            app.query = "武动乾坤".to_owned();
+            app.preview = PreviewState::Ready(vec![
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Tv,
+                    metadata: version("100", 2018, 40, "tv.jpg"),
+                },
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Anime,
+                    metadata: version("200", 2020, 12, "anime.jpg"),
+                },
+            ]);
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        let snapshot = window
+            .try_find("preview-match-1")
+            .expect("第二个版本应可观察");
+        assert_eq!(
+            snapshot.role(),
+            Some(gpui_kit::Role::Button),
+            "版本行要是按钮"
+        );
+        window.click("preview-match-1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert_eq!(app.read(cx).preview_selected, 1, "点击第二个版本要选中它");
+    });
+}
+
+/// 一条预查命中的元数据；海报用固定文件名，便于断言。
+fn version(media_id: &str, year: u32, latest: u32, poster: &str) -> guyu_api::TaskMetadata {
+    let mut metadata = matched_metadata(Some(&format!("https://image.tmdb.org/t/p/w342/{poster}")));
+    metadata.media_id = media_id.to_owned();
+    metadata.matched_title = "武动乾坤".to_owned();
+    metadata.year = Some(year);
+    metadata.latest_aired = Some(latest);
+    metadata
 }
 
 /// 授权弹层的「去配置」：打开配置、保留挂起操作；关掉配置则放弃挂起。

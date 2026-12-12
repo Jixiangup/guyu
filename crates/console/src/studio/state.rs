@@ -189,6 +189,8 @@ pub struct StudioApp {
     pub settings: SettingsView,
     /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
     pub preview: PreviewState,
+    /// 预查结果里当前选中的版本下标。
+    pub preview_selected: usize,
     /// 预查的批次号：输入变化后旧结果直接丢弃。
     pub preview_generation: u64,
     /// 最近一次从宿主读到的任务。
@@ -342,6 +344,7 @@ impl StudioApp {
             resume_after_reload: false,
             settings: SettingsView::default(),
             preview: PreviewState::Idle,
+            preview_selected: 0,
             preview_generation: 0,
             host_tasks: Vec::new(),
             host_media: Vec::new(),
@@ -1984,9 +1987,17 @@ impl StudioApp {
     }
 
     /// 真正提交「用片名创建点播」。
+    ///
+    /// 预查有结果时按界面上选中的版本提交：带上它的媒体类型和 `tmdb_id`，避免
+    /// 创建后又匹配到另一个版本（例如用户选了动画版却建成真人版）。
     fn create_by_title_now(&mut self, cx: &mut Context<Self>) {
         let fallback = self.query.trim().to_owned();
-        let title = self.preview_title(&fallback);
+        let selected = self.selected_preview().cloned();
+        let title = selected
+            .as_ref()
+            .map(|item| item.metadata.matched_title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(fallback);
         if title.is_empty() {
             return;
         }
@@ -1996,19 +2007,15 @@ impl StudioApp {
             return;
         };
 
-        // 预查已经匹配到具体条目时把它的 ID 固定下来，避免创建后又匹配到别的片子。
-        let decision_params = match &self.preview {
-            PreviewState::Ready(metadata)
-                if metadata.status == guyu_api::MetadataStatus::Matched
-                    && !metadata.media_id.is_empty() =>
-            {
-                match metadata.media_id.parse::<u64>() {
-                    Ok(media_id) => Some(format!("{{\"tmdb_id\":{media_id}}}")),
-                    Err(_) => None,
-                }
-            }
-            _ => None,
-        };
+        // 选中版本已经匹配到具体条目时把它的 ID 与类型固定下来。
+        let decision_params = selected.as_ref().and_then(|item| {
+            item.metadata
+                .media_id
+                .parse::<u64>()
+                .ok()
+                .map(|media_id| format!("{{\"tmdb_id\":{media_id}}}"))
+        });
+        let kind = selected.as_ref().map(|item| item.kind);
 
         self.demanding = Some(format!("正在提交《{title}》…"));
         cx.notify();
@@ -2016,7 +2023,7 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let request = guyu_api::CreateTaskRequest {
                 title: title.clone(),
-                kind: None,
+                kind,
                 episodes: Vec::new(),
                 season: None,
                 decision_strategy: None,
@@ -2115,29 +2122,43 @@ impl StudioApp {
         items
     }
 
-    /// 预查结果里的海报地址；没匹配到或数据源没给图时为空。
-    fn preview_poster(&self) -> Option<String> {
+    /// 预查命中的版本列表；没有结果时为空。
+    pub fn preview_matches(&self) -> &[PreviewMatch] {
         match &self.preview {
-            PreviewState::Ready(metadata)
-                if metadata.status == guyu_api::MetadataStatus::Matched =>
-            {
-                metadata
-                    .poster_url
-                    .clone()
-                    .filter(|url| !url.trim().is_empty())
-            }
-            _ => None,
+            PreviewState::Ready(items) => items,
+            _ => &[],
         }
     }
 
-    /// 「创建」这一条要提交的片名：优先用预查匹配到的标题。
+    /// 当前选中的预查版本。
+    pub fn selected_preview(&self) -> Option<&PreviewMatch> {
+        let items = self.preview_matches();
+        if items.is_empty() {
+            return None;
+        }
+        items.get(self.preview_selected.min(items.len() - 1))
+    }
+
+    /// 在预查结果里换一个版本；创建点播会按选中的这一条提交。
+    pub fn select_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.preview_matches().len() {
+            self.preview_selected = index;
+            cx.notify();
+        }
+    }
+
+    /// 预查结果里选中版本的海报地址；没匹配到或数据源没给图时为空。
+    fn preview_poster(&self) -> Option<String> {
+        self.selected_preview()
+            .and_then(|item| item.metadata.poster_url.clone())
+            .filter(|url| !url.trim().is_empty())
+    }
+
+    /// 「创建」这一条要提交的片名：优先用预查选中版本的标题。
     fn preview_title(&self, fallback: &str) -> String {
-        match &self.preview {
-            PreviewState::Ready(metadata)
-                if metadata.status == guyu_api::MetadataStatus::Matched
-                    && !metadata.matched_title.is_empty() =>
-            {
-                metadata.matched_title.clone()
+        match self.selected_preview() {
+            Some(item) if !item.metadata.matched_title.is_empty() => {
+                item.metadata.matched_title.clone()
             }
             _ => fallback.to_owned(),
         }
@@ -2145,24 +2166,30 @@ impl StudioApp {
 
     /// 「创建」这一条的副标题：说明会按哪条元数据入库。
     ///
-    /// 标题里已经写了「创建点播」，这里只放数据源、年份和更新进度。
+    /// 标题里已经写了「创建点播」，这里只放版本、数据源、年份和更新进度。
     fn preview_subtitle(&self) -> String {
         match &self.preview {
-            PreviewState::Ready(metadata) => match metadata.status {
-                guyu_api::MetadataStatus::Matched => {
-                    let mut text = metadata.source.clone();
+            PreviewState::Ready(items) => match self.selected_preview() {
+                Some(item) => {
+                    let metadata = &item.metadata;
+                    let mut text = media_kind_label(item.kind).to_owned();
+                    if !metadata.source.is_empty() {
+                        text.push_str(&format!(" · {}", metadata.source));
+                    }
                     if let Some(year) = metadata.year {
                         text.push_str(&format!(" · {year}"));
                     }
                     if let Some(latest) = metadata.latest_aired {
                         text.push_str(&format!(" · 更新至第 {latest} 集"));
                     }
+                    if items.len() > 1 {
+                        text.push_str(&format!(" · 共 {} 个版本", items.len()));
+                    }
                     text
                 }
-                guyu_api::MetadataStatus::NoMatch => "元数据源没有匹配".to_owned(),
-                guyu_api::MetadataStatus::NoExtension => "宿主没有安装元数据扩展".to_owned(),
-                _ => "正在查询元数据…".to_owned(),
+                None => "元数据源没有匹配".to_owned(),
             },
+            PreviewState::NoExtension => "宿主没有安装元数据扩展".to_owned(),
             PreviewState::Loading => "正在查询元数据…".to_owned(),
             PreviewState::Failed(message) => format!("元数据查询失败：{message}"),
             PreviewState::Idle => "按片名创建，不依赖片库条目".to_owned(),
@@ -2511,6 +2538,7 @@ impl StudioApp {
         };
 
         self.preview = PreviewState::Loading;
+        self.preview_selected = 0;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -2519,28 +2547,57 @@ impl StudioApp {
                 .timer(std::time::Duration::from_millis(350))
                 .await;
 
-            let request = guyu_api::MetadataPreviewRequest {
-                title: title.clone(),
-                kind: None,
-                season: None,
-            };
-            // 8 秒够宿主调一次数据源；超时说明扩展不可达或没配置，早说早好。
-            let result = client
-                .preview_metadata_with_timeout(&request, std::time::Duration::from_secs(8))
-                .await;
+            // 同名片子在数据源里可能同时有电视剧、动画和电影版本：按三种类型各查
+            // 一次，列表里让用户挑。单次 6 秒超时，避免一次慢查询把整条预查拖死。
+            let mut matches = Vec::new();
+            let mut no_extension = false;
+            let mut failure: Option<String> = None;
+            for kind in [
+                guyu_api::MediaKind::Tv,
+                guyu_api::MediaKind::Anime,
+                guyu_api::MediaKind::Movie,
+            ] {
+                let request = guyu_api::MetadataPreviewRequest {
+                    title: title.clone(),
+                    kind: Some(kind),
+                    season: None,
+                };
+                match client
+                    .preview_metadata_with_timeout(&request, std::time::Duration::from_secs(6))
+                    .await
+                {
+                    Ok(metadata) => match metadata.status {
+                        guyu_api::MetadataStatus::Matched => {
+                            matches.push(PreviewMatch { kind, metadata });
+                        }
+                        guyu_api::MetadataStatus::NoExtension => no_extension = true,
+                        _ => {}
+                    },
+                    Err(guyu_client::ClientError::Transport(_))
+                    | Err(guyu_client::ClientError::StreamTimeout) => {
+                        failure = Some(
+                            "元数据查询超时：宿主可能没配置元数据扩展或数据源不可达".to_owned(),
+                        );
+                    }
+                    Err(error) => failure = Some(describe_client_error(&error)),
+                }
+            }
 
             this.update(cx, |app, cx| {
                 if app.preview_generation != generation {
                     return;
                 }
-                app.preview = match result {
-                    Ok(metadata) => PreviewState::Ready(Box::new(metadata)),
-                    Err(guyu_client::ClientError::Transport(_))
-                    | Err(guyu_client::ClientError::StreamTimeout) => PreviewState::Failed(
-                        "元数据查询超时：宿主可能没配置元数据扩展或数据源不可达".to_owned(),
-                    ),
-                    Err(error) => PreviewState::Failed(describe_client_error(&error)),
+                app.preview = if !matches.is_empty() {
+                    PreviewState::Ready(matches)
+                } else if no_extension {
+                    PreviewState::NoExtension
+                } else if let Some(message) = failure {
+                    PreviewState::Failed(message)
+                } else {
+                    // 三种类型都没匹配到：这是「没有结果」，不是失败。
+                    PreviewState::Ready(Vec::new())
                 };
+                app.preview_selected = 0;
                 cx.notify();
             })
             .ok();
@@ -2986,10 +3043,34 @@ pub enum PreviewState {
     Idle,
     /// 正在查数据源。
     Loading,
-    /// 查到了结果（可能没有匹配）。
-    Ready(Box<guyu_api::TaskMetadata>),
+    /// 查到了结果；空列表表示数据源没有匹配。
+    Ready(Vec<PreviewMatch>),
+    /// 宿主没有安装元数据扩展。
+    NoExtension,
     /// 查询本身失败。
     Failed(String),
+}
+
+/// 预查命中的一条：数据源元数据 + 这次查询用的媒体类型。
+///
+/// 同名片子在数据源里可能有电视剧、动画、电影几个版本，各自单独一条，界面上让
+/// 用户挑一条再创建。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewMatch {
+    /// 这次查询用的媒体类型。
+    pub kind: guyu_api::MediaKind,
+    /// 数据源返回的元数据。
+    pub metadata: guyu_api::TaskMetadata,
+}
+
+/// 媒体类型的中文名，用于预查列表的版本标签。
+pub fn media_kind_label(kind: guyu_api::MediaKind) -> &'static str {
+    match kind {
+        guyu_api::MediaKind::Tv => "电视剧",
+        guyu_api::MediaKind::Anime => "动画",
+        guyu_api::MediaKind::Movie => "电影",
+        guyu_api::MediaKind::Variety => "综艺",
+    }
 }
 
 /// 快捷选择预设。
