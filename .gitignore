@@ -7,6 +7,8 @@
 /target
 /state
 /staging
+# 在仓库根直接跑宿主时会落一份运行库，不进 git
+/*.db
 
 # 扩展安装目录：manifest 走 git，.wasm 是本地构建产物
 /dist
