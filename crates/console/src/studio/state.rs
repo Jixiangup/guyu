@@ -99,10 +99,39 @@ pub struct ConnectForm {
     pub remember: bool,
     /// 是否明文显示 Key。
     pub show_key: bool,
-    /// 是否正在连接。
-    pub busy: bool,
+    /// 当前进行中的动作。测试与连接互斥，避免并发请求。
+    pub busy: ConnectBusy,
     /// 校验或连接结果。
     pub status: Option<ConnectStatus>,
+}
+
+/// 连接表单正在进行的动作。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectBusy {
+    /// 空闲。
+    #[default]
+    Idle,
+    /// 正在测试连接。
+    Testing,
+    /// 正在连接。
+    Connecting,
+}
+
+impl ConnectBusy {
+    /// 是否有请求在跑。
+    pub fn is_busy(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// 是否正在测试连接。
+    pub fn is_testing(self) -> bool {
+        matches!(self, Self::Testing)
+    }
+
+    /// 是否正在连接。
+    pub fn is_connecting(self) -> bool {
+        matches!(self, Self::Connecting)
+    }
 }
 
 /// 连接结果。
@@ -255,7 +284,7 @@ impl StudioApp {
                 name,
                 remember: true,
                 show_key: false,
-                busy: false,
+                busy: ConnectBusy::Idle,
                 status: None,
             },
             media: fixtures::media(),
@@ -965,24 +994,27 @@ impl StudioApp {
 
     /// 测试连接：只验证地址与凭据，不进入主界面。
     pub fn test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.connect.busy.is_busy() {
+            return;
+        }
         let (server, key, _) = match self.connect_inputs(cx) {
             Ok(inputs) => inputs,
             Err(message) => {
                 self.connect.status = Some(ConnectStatus { ok: false, message });
-                self.connect.busy = false;
+                self.connect.busy = ConnectBusy::Idle;
                 cx.notify();
                 return;
             }
         };
 
-        self.connect.busy = true;
+        self.connect.busy = ConnectBusy::Testing;
         self.connect.status = None;
         cx.notify();
 
         let client = match guyu_client::Client::new(&server, &key) {
             Ok(client) => client,
             Err(error) => {
-                self.connect.busy = false;
+                self.connect.busy = ConnectBusy::Idle;
                 self.connect.status = Some(ConnectStatus {
                     ok: false,
                     message: format!("连接参数不合法：{error}"),
@@ -995,7 +1027,7 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let result = client.list_tasks().await;
             this.update(cx, |app, cx| {
-                app.connect.busy = false;
+                app.connect.busy = ConnectBusy::Idle;
                 app.connect.status = Some(match result {
                     Ok(tasks) => ConnectStatus {
                         ok: true,
@@ -1003,7 +1035,7 @@ impl StudioApp {
                     },
                     Err(error) => ConnectStatus {
                         ok: false,
-                        message: format!("连接失败：{error}"),
+                        message: format!("连接失败：{}", describe_client_error(&error)),
                     },
                 });
                 cx.notify();
@@ -1015,11 +1047,14 @@ impl StudioApp {
 
     /// 连接：验证通过后保存客户端并进入主界面。
     pub fn connect(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.connect.busy.is_busy() {
+            return;
+        }
         let (server, key, name) = match self.connect_inputs(cx) {
             Ok(inputs) => inputs,
             Err(message) => {
                 self.connect.status = Some(ConnectStatus { ok: false, message });
-                self.connect.busy = false;
+                self.connect.busy = ConnectBusy::Idle;
                 cx.notify();
                 return;
             }
@@ -1032,13 +1067,13 @@ impl StudioApp {
                     ok: false,
                     message: format!("连接参数不合法：{error}"),
                 });
-                self.connect.busy = false;
+                self.connect.busy = ConnectBusy::Idle;
                 cx.notify();
                 return;
             }
         };
 
-        self.connect.busy = true;
+        self.connect.busy = ConnectBusy::Connecting;
         self.connect.status = None;
         cx.notify();
 
@@ -1052,7 +1087,7 @@ impl StudioApp {
             // 用一次真实请求确认宿主可达；失败留在登录页并保留输入。
             let result = client.list_tasks().await;
             this.update_in(cx, |app, window, cx| {
-                app.connect.busy = false;
+                app.connect.busy = ConnectBusy::Idle;
                 match result {
                     Ok(tasks) => {
                         app.connected = true;
@@ -1070,7 +1105,7 @@ impl StudioApp {
                     Err(error) => {
                         app.connect.status = Some(ConnectStatus {
                             ok: false,
-                            message: format!("连接失败：{error}"),
+                            message: format!("连接失败：{}", describe_client_error(&error)),
                         });
                     }
                 }
@@ -1307,6 +1342,27 @@ pub fn split_batches(episodes: &[u32], batch: usize) -> Vec<Vec<u32>> {
     episodes.chunks(batch).map(<[u32]>::to_vec).collect()
 }
 
+/// 把客户端错误转成给用户看的一句话。
+///
+/// reqwest 的原始错误会带上完整 URL 和内部措辞，直接展示既难读也不该暴露细节；
+/// 这里按类别归纳，保留「连不上 / 凭据被拒 / 响应异常」这三种可行动的信息。
+pub fn describe_client_error(error: &guyu_client::ClientError) -> String {
+    use guyu_client::ClientError;
+
+    match error {
+        ClientError::Transport(_) => "无法连接到宿主，请检查地址、网络与端口是否可达".to_owned(),
+        ClientError::InvalidUrl => "地址格式不正确".to_owned(),
+        ClientError::InvalidApiKey => "API Key 不能为空，且只能包含可见 ASCII 字符".to_owned(),
+        ClientError::Http {
+            status,
+            error: Some(error),
+            ..
+        } => format!("宿主返回 HTTP {status}：{}", error.message),
+        ClientError::Http { status, .. } => format!("宿主返回 HTTP {status}"),
+        other => other.to_string(),
+    }
+}
+
 /// 解析 `HH:MM` 形式的播出时刻，返回 (时, 分)。
 ///
 /// 只接受 24 小时制两位小时与两位分钟，超出范围返回 `None`。
@@ -1391,6 +1447,23 @@ mod tests {
         assert_eq!(batches[2], vec![201, 202]);
         // 零批次按 1 处理，不会 panic。
         assert_eq!(split_batches(&[1, 2], 0).len(), 2);
+    }
+
+    #[test]
+    fn client_errors_are_described_without_internal_wording() {
+        let transport = guyu_client::ClientError::InvalidUrl;
+        assert_eq!(
+            describe_client_error(&transport),
+            "地址格式不正确",
+            "低层错误应转成可行动的说明"
+        );
+
+        let http = guyu_client::ClientError::Http {
+            status: 401,
+            error: None,
+            retry_after: None,
+        };
+        assert_eq!(describe_client_error(&http), "宿主返回 HTTP 401");
     }
 
     #[test]

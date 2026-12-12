@@ -62,6 +62,7 @@ mod button;
 mod empty_state;
 mod pill;
 mod poster;
+mod spinner;
 mod text_field;
 
 pub mod theme;
@@ -69,5 +70,6 @@ pub use button::{Button, ButtonSize, ButtonVariant};
 pub use empty_state::EmptyState;
 pub use pill::{Pill, PillTone};
 pub use poster::PosterTile;
+pub use spinner::{Spinner, SpinnerSize};
 pub use text_field::TextField;
 pub use theme::{ActiveTheme, Appearance, GuyuTheme, StatusColors};

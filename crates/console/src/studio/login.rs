@@ -101,16 +101,23 @@ pub fn render(
             "连接名称",
             TextField::new("connect-name", &app.connect.name),
         ))
-        .children(app.connect.status.as_ref().map(|status| {
-            div()
-                .text_size(px(11.5))
-                .text_color(if status.ok {
-                    theme.status.success
-                } else {
-                    theme.status.danger
-                })
-                .child(status.message.clone())
-        }))
+        // 状态区固定高度：提示出现或消失都不改变按钮位置，避免布局跳动。
+        // 状态区固定高度、限宽换行：提示出现或消失都不改变按钮位置，
+        // 长错误也不会溢出到窗口外。
+        .child(div().w_full().h(px(38.)).flex().items_center().child(
+            div().w_full().min_w_0().text_size(px(11.5)).when_some(
+                app.connect.status.as_ref(),
+                |container, status| {
+                    container
+                        .text_color(if status.ok {
+                            theme.status.success
+                        } else {
+                            theme.status.danger
+                        })
+                        .child(status.message.clone())
+                },
+            ),
+        ))
         .child(
             div()
                 .flex()
@@ -119,7 +126,9 @@ pub fn render(
                     Button::new("connect-test")
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Large)
+                        .disabled(app.connect.busy.is_busy())
                         .label("测试连接")
+                        .loading(app.connect.busy.is_testing())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.test_connection(cx);
                         })),
@@ -127,12 +136,9 @@ pub fn render(
                 .child(
                     Button::new("connect-submit")
                         .size(ButtonSize::Large)
-                        .disabled(app.connect.busy)
-                        .label(if app.connect.busy {
-                            "正在连接…"
-                        } else {
-                            "连接"
-                        })
+                        .disabled(app.connect.busy.is_busy())
+                        .label("连接")
+                        .loading(app.connect.busy.is_connecting())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.connect(window, cx);
                         })),

@@ -65,6 +65,7 @@ pub struct Button {
     size: ButtonSize,
     disabled: bool,
     selected: bool,
+    loading: bool,
     style: gpui_kit::StyleRefinement,
     on_click: Option<ClickHandler>,
 }
@@ -79,6 +80,7 @@ impl Button {
             size: ButtonSize::Medium,
             disabled: false,
             selected: false,
+            loading: false,
             style: gpui_kit::StyleRefinement::default(),
             on_click: None,
         }
@@ -105,6 +107,12 @@ impl Button {
     /// 设为禁用。禁用按钮不参与 Tab 遍历，也不响应指针与键盘。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// 显示加载指示器。加载中的按钮同时不可点击。
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
         self
     }
 
@@ -168,9 +176,33 @@ impl RenderOnce for Button {
             _ => colors.secondary,
         };
 
+        // 禁用与加载中都要看得出来：压暗底色、降对比，并去掉悬停反馈。
+        // 只靠 `disabled()` 只会让点击失效，外观不变会让人以为还能点。
+        let inactive = self.disabled || self.loading;
+        let (background, foreground, border) = if inactive {
+            (
+                background.alpha(0.45),
+                foreground.alpha(0.5),
+                border.alpha(0.5),
+            )
+        } else {
+            (background, foreground, border)
+        };
+
         let label = self
             .label
             .unwrap_or_else(|| gpui_kit::div().into_any_element());
+        // 加载中时把指示器拼在文本前面；没有文本时单独显示指示器。
+        let content = if self.loading {
+            gpui_kit::base::h_flex()
+                .gap(gpui_kit::px(6.))
+                .items_center()
+                .child(crate::Spinner::new("button-spinner").size(crate::SpinnerSize::Small))
+                .child(label)
+                .into_any_element()
+        } else {
+            label
+        };
         let mut button = BaseButton::new(self.id)
             .h(gpui_kit::px(height))
             .px(gpui_kit::px(padding))
@@ -181,10 +213,12 @@ impl RenderOnce for Button {
             .text_size(gpui_kit::px(text_size))
             .text_color(foreground)
             .cursor_pointer()
-            .hover(move |style| style.bg(hover_background))
-            .disabled(self.disabled)
-            .child(label);
+            .disabled(inactive)
+            .child(content);
 
+        if !inactive {
+            button = button.hover(move |style| style.bg(hover_background));
+        }
         button = button.selected(self.selected);
         let style = self.style;
         button.style().refine(&style);

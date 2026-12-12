@@ -253,3 +253,71 @@ async fn connect_button_runs_validation(cx: &mut TestAppContext) {
         assert!(!app.connected, "校验失败不应进入主界面");
     });
 }
+
+/// 点击「测试连接」后按钮进入加载态，且「连接」按钮同时被禁用。
+#[gpui_kit::test]
+async fn test_connection_enters_loading_and_blocks_connect(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            // 指向一个不可达的 HTTPS 地址：原生端只允许回环 HTTP，用 HTTPS 才能
+            // 通过地址校验，同时连接会挂起到超时，足以观察到加载态。
+            app.connect.server.update(cx, |state, cx| {
+                state.set_value("https://192.0.2.1:5266", window, cx)
+            });
+            cx.notify();
+        });
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("connect-test", cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.connect.busy,
+            console::studio::state::ConnectBusy::Testing,
+            "点击测试连接后应处于测试中状态"
+        );
+        assert!(app.connect.busy.is_busy());
+        assert!(!app.connected, "测试连接不应进入主界面");
+    });
+}
+
+/// 测试连接进行中时，「连接」按钮必须点不动。
+#[gpui_kit::test]
+async fn connect_is_blocked_while_testing(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    // 模拟正在测试连接：先进入测试中，再点「连接」。
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect.busy = console::studio::state::ConnectBusy::Testing;
+            app.connect.status = None;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("connect-submit", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.connect.busy,
+            console::studio::state::ConnectBusy::Testing,
+            "测试连接期间点「连接」不应改变状态"
+        );
+        assert!(app.connect.status.is_none(), "不应产生新的校验提示");
+        assert!(!app.connected, "不应进入主界面");
+    });
+}
