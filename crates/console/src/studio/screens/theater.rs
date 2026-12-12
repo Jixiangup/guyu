@@ -232,7 +232,7 @@ fn follow_strip(
 }
 
 fn fill_strip(
-    app: &StudioApp,
+    _app: &StudioApp,
     filling: &[&Media],
     cx: &mut Context<StudioApp>,
 ) -> gpui_kit::AnyElement {

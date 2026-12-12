@@ -11,7 +11,7 @@ use guyu_ui::{
 use super::super::shell::run_pill;
 use super::super::{
     model::{AiringStatus, EpisodeState, Media, Season},
-    state::{EPISODE_PAGE_SIZE, Overlay, Preset, StudioApp},
+    state::{EPISODE_PAGE_SIZE, StudioApp},
 };
 
 /// 渲染媒体详情。
@@ -531,7 +531,7 @@ fn legend(cx: &mut Context<StudioApp>) -> impl IntoElement {
         .child("◻ 未点播   ● 已入库   ○ 点播中   ◐ 待选源   ✕ 失败   ◌ 未播出   ◼ 已选中")
 }
 
-fn cast_section(app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) -> impl IntoElement {
+fn cast_section(_app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let cast = &media.credits.cast;

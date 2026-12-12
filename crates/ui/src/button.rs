@@ -45,10 +45,14 @@ pub enum ButtonSize {
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// Button::new("demand")
-///     .label("点播所选")
-///     .on_click(|_, _, _| {})
+/// ```rust
+/// use gpui_kit::ParentElement as _;
+/// use guyu_ui::{Button, ButtonSize, ButtonVariant};
+///
+/// let button = Button::new("demand")
+///     .variant(ButtonVariant::Primary)
+///     .size(ButtonSize::Large)
+///     .label("点播所选");
 /// ```
 #[derive(IntoElement)]
 pub struct Button {

@@ -1,8 +1,8 @@
 //! 登录窗口：输入宿主地址与 API Key，成功后进入主界面。
 
 use gpui_kit::{
-    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px, rgb,
+    App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use guyu_ui::{ActiveTheme as _, Appearance, Button, ButtonSize, ButtonVariant, TextField};
 

@@ -20,13 +20,14 @@
 //! # Examples
 //!
 //! ```rust
-//! use gpui_kit::base::{ParentElement as _, Styled as _, v_flex};
-//! use gpui_kit::div;
+//! use gpui_kit::{ParentElement as _, Styled as _, div, prelude::FluentBuilder as _};
 //! use guyu_ui::{Feedback, MutedText, PageHeader, Workspace};
 //!
 //! let page = Workspace::new(
 //!     "console-workspace",
-//!     v_flex()
+//!     div()
+//!         .flex()
+//!         .flex_col()
 //!         .gap_4()
 //!         .child(
 //!             PageHeader::new("extensions-header", "扩展")

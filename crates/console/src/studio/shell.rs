@@ -4,8 +4,7 @@
 //! 全部由 [`Platform`] 在运行时决定。
 
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, Pill, PillTone};
 

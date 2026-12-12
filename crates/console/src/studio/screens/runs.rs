@@ -6,10 +6,7 @@ use gpui_kit::{
 };
 use guyu_ui::{ActiveTheme as _, EmptyState};
 
-use super::{
-    super::{model::Run, state::StudioApp},
-    theater as _theater,
-};
+use super::super::{model::Run, state::StudioApp};
 
 /// 流水线阶段，与宿主方案顺序一致。
 pub const LANES: [&str; 6] = ["搜索", "校验", "决策", "转存", "下载", "发布"];

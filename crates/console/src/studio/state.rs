@@ -136,22 +136,22 @@ impl StudioApp {
     /// 创建控制台状态。输入状态需要窗口，因此只能在窗口创建回调里构造。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server = cx.new(|cx| {
-            let mut state = InputState::new(window, cx);
+            let mut state = InputState::new(window, cx).placeholder("http://127.0.0.1:5266");
             state.set_value("http://127.0.0.1:5266", window, cx);
             state
         });
         let key = cx.new(|cx| {
-            let mut state = InputState::new(window, cx);
+            let mut state = InputState::new(window, cx).placeholder("GUYU_API_KEY");
             state.set_value("local-demo-key", window, cx);
             state
         });
         let name = cx.new(|cx| {
-            let mut state = InputState::new(window, cx);
+            let mut state = InputState::new(window, cx).placeholder("例如 客厅 NAS");
             state.set_value("本机", window, cx);
             state
         });
-        let search_input = cx.new(|cx| InputState::new(window, cx));
-        let range_input = cx.new(|cx| InputState::new(window, cx));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索剧集、电影…"));
+        let range_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 1-5,9"));
 
         let mut following = HashSet::new();
         following.insert("m6".to_owned());
@@ -197,6 +197,9 @@ impl StudioApp {
         };
 
         // 开发辅助：只用于截图与本地核对，不改变正常启动路径。
+        if std::env::var("GUYU_STUDIO_THEME").as_deref() == Ok("paper") {
+            app.theme = GuyuTheme::paper();
+        }
         if let Ok(route) = std::env::var("GUYU_STUDIO_ROUTE") {
             app.connected = true;
             app.route = match route.as_str() {
@@ -211,6 +214,15 @@ impl StudioApp {
             if let Route::Detail { media_id, season } = app.route.clone() {
                 app.episode_page = 0;
                 app.reset_selection_for(&media_id, season);
+                app.sync_range_input(window, cx);
+            }
+            match std::env::var("GUYU_STUDIO_OVERLAY").as_deref() {
+                Ok("search") => app.overlay = Overlay::Search,
+                Ok("drawer") => app.overlay = Overlay::RunDrawer("r2".to_owned()),
+                Ok("cast") => app.overlay = Overlay::Cast("m1".to_owned()),
+                Ok("overview") => app.overlay = Overlay::Overview("m1".to_owned()),
+                Ok("follow") => app.overlay = Overlay::Follow("m1".to_owned()),
+                _ => {}
             }
         }
 
