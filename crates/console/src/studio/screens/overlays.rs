@@ -129,6 +129,29 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                         )
                 })),
         )
+        .when(!app.query.trim().is_empty(), |panel| {
+            panel.child(
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        Button::new("search-create-by-title")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Small)
+                            .disabled(app.demanding.is_some())
+                            .label(
+                                app.demanding.clone().unwrap_or_else(|| {
+                                    format!("用「{}」创建点播", app.query.trim())
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_by_title(window, cx);
+                            })),
+                    ),
+            )
+        })
         .child(
             div()
                 .px(px(16.))

@@ -840,6 +840,64 @@ impl StudioApp {
         .detach();
     }
 
+    /// 用搜索台里的片名直接创建点播。
+    ///
+    /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
+    /// 第一次点播。集号留空表示交给宿主自动补缺。
+    pub fn create_by_title(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.query.trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.notice = Some("还没有连接宿主，无法创建点播".to_owned());
+            cx.notify();
+            return;
+        };
+
+        self.demanding = Some(format!("正在提交《{title}》…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let request = guyu_api::CreateTaskRequest {
+                title: title.clone(),
+                kind: None,
+                episodes: Vec::new(),
+                season: None,
+                decision_strategy: None,
+                share_url: None,
+                decision_params: None,
+                force: false,
+            };
+            let key = format!("studio-title-{title}");
+            let result = match client.create_task(&request, Some(&key)).await {
+                Ok(row) => client
+                    .start_task(&row.id)
+                    .await
+                    .map(|started| (row, started)),
+                Err(error) => Err(error),
+            };
+
+            this.update_in(cx, |app, window, cx| {
+                app.demanding = None;
+                match result {
+                    Ok((_, started)) => {
+                        app.refresh_from_rows(&[started], cx);
+                        app.overlay = Overlay::None;
+                        app.route = Route::Runs;
+                        app.toast(&format!("已提交《{title}》"), window, cx);
+                    }
+                    Err(error) => {
+                        app.notice = Some(format!("创建点播失败：{error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 打开搜索台。
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Overlay::Search;

@@ -36,7 +36,15 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElem
             .p(px(40.))
             .child(
                 EmptyState::new("theater-empty", "片库里还没有东西")
-                    .description("在这台宿主上创建一次点播，入库的影片会出现在这里。"),
+                    .description("从宿主提交一次点播，入库的影片会出现在这里。点下方按钮打开搜索台，选好片名与集数即可。")
+                    .action(
+                        Button::new("theater-empty-search")
+                            .label("开始点播")
+                            .size(ButtonSize::Large)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_search(window, cx);
+                            })),
+                    ),
             )
             .into_any_element();
     }
