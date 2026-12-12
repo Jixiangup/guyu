@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Window, base::input::InputState,
 };
-use guyu_ui::{Appearance, GuyuTheme};
+use guyu_ui::GuyuTheme;
 
 use super::{
     fixtures,
@@ -226,7 +226,10 @@ impl StudioApp {
         }
 
         let mut app = Self {
-            theme: GuyuTheme::dark(),
+            theme: match super::preferences::Preferences::load().appearance {
+                guyu_ui::Appearance::Dark => GuyuTheme::dark(),
+                guyu_ui::Appearance::Paper => GuyuTheme::paper(),
+            },
             connected: false,
             bootstrap_data: false,
             demanding: None,
@@ -361,13 +364,17 @@ impl StudioApp {
         app
     }
 
-    /// 切换深浅主题。
+    /// 切换深浅主题，并把选择记进本机偏好。
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme = match self.theme.appearance {
-            Appearance::Dark => GuyuTheme::paper(),
-            Appearance::Paper => GuyuTheme::dark(),
+            guyu_ui::Appearance::Dark => GuyuTheme::paper(),
+            guyu_ui::Appearance::Paper => GuyuTheme::dark(),
         };
         self.theme.clone().install(cx);
+        super::preferences::Preferences {
+            appearance: self.theme.appearance,
+        }
+        .save();
         cx.notify();
     }
 

@@ -8,6 +8,7 @@ pub mod fixtures;
 pub mod login;
 pub mod model;
 pub mod platform;
+pub mod preferences;
 pub mod screens;
 pub mod shell;
 pub mod state;
