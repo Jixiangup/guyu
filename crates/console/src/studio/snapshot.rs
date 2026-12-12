@@ -103,11 +103,22 @@ pub struct Snapshot {
     /// 上次载入是否失败。失败时下一次 `record` 必须重写，才能修好损坏的文件。
     #[serde(skip)]
     needs_rewrite: bool,
+    /// 这份快照的落地路径。由 `load`／`load_from_path` 设置，
+    /// `record` 写回同一个位置——测试用临时路径时不会污染真实配置。
+    #[serde(skip)]
+    path: Option<std::path::PathBuf>,
 }
 
 impl Snapshot {
     /// 读取快照；没有文件或内容损坏时返回空快照。
     pub fn load() -> Self {
+        let mut snapshot = Self::load_default();
+        snapshot.path = default_path();
+        snapshot
+    }
+
+    /// 从平台默认存储读取，不设置落地路径。
+    fn load_default() -> Self {
         match read() {
             Ok(Some(text)) => match serde_json::from_str(&text) {
                 Ok(snapshot) => snapshot,
@@ -127,10 +138,11 @@ impl Snapshot {
         }
     }
 
-    /// 用当前媒体列表刷新快照并落盘。
+    /// 用当前媒体列表刷新快照，返回是否需要落盘。
     ///
-    /// 只写入有实际元数据的条目；已经消失的媒体会从快照里移除，避免无限增长。
-    pub fn record(&mut self, media: &[Media]) {
+    /// 只记录有实际元数据的条目；已经消失的媒体会从快照里移除，避免无限增长。
+    /// 本方法只改内存，不想写盘就不写——避免数据方法里隐藏 IO。
+    pub fn record(&mut self, media: &[Media]) -> bool {
         let mut next = BTreeMap::new();
         for entry in media {
             let snapshot = MediaSnapshot::from_media(entry);
@@ -139,11 +151,23 @@ impl Snapshot {
             }
         }
         if next == self.media && !self.needs_rewrite {
-            return;
+            return false;
         }
         self.media = next;
         self.needs_rewrite = false;
-        if let Err(error) = write(self) {
+        true
+    }
+
+    /// 把当前快照落盘。失败只记 `warn`，不影响界面。
+    pub fn persist(&self) {
+        let result = match self.path.clone() {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(path) => self.save_to_path(&path).map_err(|error| error.to_string()),
+            #[cfg(target_arch = "wasm32")]
+            Some(_) => Err("浏览器端没有文件路径".to_owned()),
+            None => write(self).map_err(|error| error.to_string()),
+        };
+        if let Err(error) = result {
             warn!(%error, "元数据快照写入失败");
         }
     }
@@ -165,8 +189,8 @@ impl Snapshot {
     ///
     /// 文件存在但无法读取时返回错误。
     pub fn load_from_path(path: &std::path::Path) -> Result<Self, std::io::Error> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(match serde_json::from_str(&text) {
+        let mut snapshot = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     warn!(%error, "元数据快照已损坏，按空快照处理并在下次写入时修复");
@@ -175,10 +199,12 @@ impl Snapshot {
                         ..Self::default()
                     }
                 }
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error),
+        };
+        snapshot.path = Some(path.to_path_buf());
+        Ok(snapshot)
     }
 
     /// 把快照写到指定路径，供测试与自定义位置使用。
@@ -200,6 +226,18 @@ impl Snapshot {
     /// 快照里是否记录过这部媒体。
     pub fn contains(&self, media_id: &str) -> bool {
         self.media.contains_key(media_id)
+    }
+}
+
+/// 平台默认的落盘路径；浏览器端没有路径概念，返回 `None`。
+fn default_path() -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        snapshot_path()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
     }
 }
 

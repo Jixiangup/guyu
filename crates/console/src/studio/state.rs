@@ -1232,7 +1232,9 @@ impl StudioApp {
         let mut media = super::adapter::media_from_tasks(&tasks);
         // 宿主这次没给的静态元数据用本机快照补；季与集永远以宿主为准。
         self.snapshot.apply(&mut media);
-        self.snapshot.record(&media);
+        if self.snapshot.record(&media) {
+            self.snapshot.persist();
+        }
 
         self.media = media;
         self.runs = super::adapter::runs_from_tasks(&tasks);

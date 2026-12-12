@@ -91,7 +91,10 @@ fn recording_rewrites_a_corrupt_snapshot() {
     let mut snapshot = Snapshot::load_from_path(&path).expect("损坏时应返回空快照");
     assert!(snapshot.needs_rewrite(), "损坏的文件必须被标记为需要重写");
 
-    snapshot.record(&[media("m1")]);
+    assert!(
+        snapshot.record(&[media("m1")]),
+        "损坏后的首次记录应要求写入"
+    );
     snapshot.save_to_path(&path).expect("修复后应能写回");
 
     let text = std::fs::read_to_string(&path).expect("修复后文件应可读");

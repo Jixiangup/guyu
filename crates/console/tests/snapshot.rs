@@ -34,7 +34,7 @@ fn media(id: &str, with_overview: bool) -> Media {
 #[test]
 fn snapshot_keeps_static_metadata_only() {
     let mut snapshot = Snapshot::default();
-    snapshot.record(&[media("m1", true)]);
+    assert!(snapshot.record(&[media("m1", true)]));
 
     assert!(snapshot.contains("m1"));
 
@@ -58,14 +58,14 @@ fn snapshot_keeps_static_metadata_only() {
 #[test]
 fn entries_without_metadata_are_not_cached() {
     let mut snapshot = Snapshot::default();
-    snapshot.record(&[media("m1", false)]);
+    assert!(!snapshot.record(&[media("m1", false)]));
     assert!(!snapshot.contains("m1"), "没有任何元数据的条目没有缓存价值");
 }
 
 #[test]
 fn host_values_win_over_the_snapshot() {
     let mut snapshot = Snapshot::default();
-    snapshot.record(&[media("m1", true)]);
+    assert!(snapshot.record(&[media("m1", true)]));
 
     let mut incoming = vec![media("m1", true)];
     incoming[0].overview = Some("宿主给的新简介".to_owned());
@@ -86,7 +86,7 @@ fn cast_survives_a_round_trip() {
         name: "陈砚".to_owned(),
         role: "林叙".to_owned(),
     }];
-    snapshot.record(&[original]);
+    assert!(snapshot.record(&[original]));
 
     let text = serde_json::to_string(&snapshot).expect("快照应可序列化");
     let restored: Snapshot = serde_json::from_str(&text).expect("快照应可解析");
