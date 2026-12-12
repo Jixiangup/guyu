@@ -125,7 +125,7 @@ cargo xtask console-web   # 浏览器版，http://127.0.0.1:8080
 
 后台任务进入「失败／等待选源／部分完成」时，只有窗口不在前台才发桌面通知；窗口在前台、或只是「完成」这类不紧急的结果，只在应用内提示，不打扰系统通知中心。需要用户当场决定的操作（授权、配置、确认）始终在界面里给可操作入口，不拿通知代替。完整判定表与自检见 `.agents/rules/notifications.md`。
 
-通知用 GPUI 自带的 `App::show_system_notification`，不引第三方通知库；启动时 `set_app_identity("com.guyu.console", "谷雨")` 登记应用身份（Windows 通知卡片显示「谷雨」），点击通知会激活应用窗口。`GUYU_STUDIO_NOTIFY_TEST=1` 启动会先弹一条测试通知，用于验证系统通知通道。
+通知用 GPUI 自带的 `App::show_system_notification`，不引第三方通知库；启动时 `set_app_identity("me.liujixiang.guyu.console", "谷雨")` 登记应用身份（Windows 通知卡片显示「谷雨」），点击通知会激活应用窗口。`GUYU_STUDIO_NOTIFY_TEST=1` 启动会先弹一条测试通知，用于验证系统通知通道。
 
 搜索台与详情页的海报来自元数据源给出的 `poster_url`：桌面端用内置的 `reqwest` HTTP 客户端下载（`studio::image_client`），图片加载失败时退回标题首字占位，不影响列表与操作。
 

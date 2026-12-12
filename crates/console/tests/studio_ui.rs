@@ -1793,7 +1793,7 @@ fn idempotency_keys_are_visible_ascii_and_stable() {
 async fn task_outcomes_notify_only_when_unfocused_and_urgent(cx: &mut TestAppContext) {
     let (_handle, app) = open_studio(cx).await;
     // Windows 上没有应用身份就不发通知；测试平台同样要求先登记。
-    cx.update(|cx| cx.set_app_identity("com.guyu.console", "谷雨"));
+    cx.update(|cx| cx.set_app_identity("me.liujixiang.guyu.console", "谷雨"));
 
     // 窗口不在前台 + 待选源（紧急）：应用内提示 + 一条系统通知。
     cx.update(|cx| {

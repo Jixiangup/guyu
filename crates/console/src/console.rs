@@ -33,7 +33,7 @@ pub fn run_desktop() {
             }
             // 系统通知需要应用身份：Windows 上按它注册 AUMID，通知卡片显示「谷雨」；
             // 点通知回到应用窗口。
-            cx.set_app_identity("com.guyu.console", "谷雨");
+            cx.set_app_identity("me.liujixiang.guyu.console", "谷雨");
             cx.on_system_notification_response(|_response, app| {
                 app.activate(true);
             });
