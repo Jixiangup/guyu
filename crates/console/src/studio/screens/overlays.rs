@@ -136,18 +136,14 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
             let item_id = item.element_id();
             // 片库条目标「在剧场／已入库」；命中的版本如果已经在剧场里，也标一下，
             // 仍然保留「创建点播」——补集或重新点播时还要用它。
+            // 已在剧场／已入库用成功色（绿）标出来，比灰字更容易扫到。
             let badge = match item {
-                SearchItem::Open { in_library, .. } => Some((
-                    SearchItem::open_badge(*in_library),
-                    if *in_library {
-                        PillTone::Success
-                    } else {
-                        PillTone::Neutral
-                    },
-                )),
+                SearchItem::Open { in_library, .. } => {
+                    Some((SearchItem::open_badge(*in_library), PillTone::Success))
+                }
                 SearchItem::Create {
                     in_theater: true, ..
-                } => Some(("已在剧场", PillTone::Neutral)),
+                } => Some(("已在剧场", PillTone::Success)),
                 SearchItem::Create { .. } => None,
             };
 
@@ -201,7 +197,7 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                                                 .child(format!("创建点播「{title}」")),
                                         })
                                         .when_some(badge, |line, (text, tone)| {
-                                            line.child(Pill::new(text).tone(tone).dot(false))
+                                            line.child(Pill::new(text).tone(tone))
                                         }),
                                 )
                                 .child(
