@@ -43,7 +43,8 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(body),
+                // 宽屏时内容居中并限宽，避免版面被拉散。
+                .child(div().w_full().max_w(px(1560.)).mx_auto().child(body)),
         )
         .children(overlay_layer(app, cx))
 }

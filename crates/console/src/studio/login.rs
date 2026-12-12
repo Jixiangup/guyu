@@ -13,7 +13,7 @@ pub fn render(
     app: &StudioApp,
     platform: Platform,
     cx: &mut Context<StudioApp>,
-) -> impl IntoElement {
+) -> gpui_kit::AnyElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let status = theme.status;
@@ -24,10 +24,15 @@ pub fn render(
             panel.w(px(372.)).flex_col().justify_end()
         })
         .when(!platform.is_desktop(), |panel| {
-            panel.w_full().flex_row().items_center()
+            panel
+                .w_full()
+                .flex_row()
+                .items_center()
+                .py(px(20.))
+                .px(px(32.))
         })
         .gap(px(14.))
-        .p(px(34.))
+        .when(platform.is_desktop(), |panel| panel.p(px(34.)))
         .bg(if theme.is_dark() {
             gpui_kit::Hsla::from(rgb(0x1a1310))
         } else {
@@ -70,7 +75,8 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .p(px(36.))
+        .when(platform.is_desktop(), |form| form.p(px(36.)))
+        .when(!platform.is_desktop(), |form| form.px(px(32.)).py(px(28.)))
         .child(
             div()
                 .text_size(px(21.))
@@ -149,7 +155,7 @@ pub fn render(
             )
     });
 
-    div()
+    let card = div()
         .flex()
         .flex_col()
         .w_full()
@@ -166,7 +172,34 @@ pub fn render(
                 .when(!platform.is_desktop(), |layout| layout.flex_col())
                 .child(brand_panel)
                 .child(form),
+        );
+
+    if platform.is_desktop() {
+        return card.into_any_element();
+    }
+
+    // 浏览器里没有窗口：页面给一层背景，登录部分是一块居中的卡片。
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h_full()
+        .p(px(32.))
+        .bg(colors.background)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(920.))
+                .h(px(680.))
+                .overflow_hidden()
+                .rounded(px(16.))
+                .border_1()
+                .border_color(colors.border)
+                .child(card),
         )
+        .into_any_element()
 }
 
 fn field(label: &str, field: impl IntoElement) -> impl IntoElement {

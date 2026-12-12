@@ -214,6 +214,10 @@ impl StudioApp {
         let focus_handle = cx.focus_handle();
 
         // 开发辅助：预填登录信息，便于本机联调与截图，不改变正常启动路径。
+        // 浏览器端只能从页面所在源请求宿主：地址固定为当前页面来源，不给用户改。
+        if let Some(origin) = super::platform::page_origin() {
+            server.update(cx, |state, cx| state.set_value(origin, window, cx));
+        }
         if let Ok(text) = std::env::var("GUYU_STUDIO_SERVER") {
             server.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         }
@@ -328,6 +332,25 @@ impl StudioApp {
                 },
             )
             .detach();
+        }
+
+        // 浏览器联调：带 `#studio-demo/...` 前缀时直接进入主界面，便于核对渲染。
+        if let Some(hash) = super::platform::demo_hash() {
+            app.connected = true;
+            app.route = if hash.contains("library") {
+                Route::Library
+            } else if hash.contains("runs") {
+                Route::Runs
+            } else if let Some(media_id) = hash.split("detail/").nth(1) {
+                app.reset_selection_for(media_id, 1);
+                app.sync_range_input(window, cx);
+                Route::Detail {
+                    media_id: media_id.to_owned(),
+                    season: 1,
+                }
+            } else {
+                Route::Theater
+            };
         }
 
         // 开发辅助：带地址与 Key 启动时自动发起一次连接，用于本机联调。

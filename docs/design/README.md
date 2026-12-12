@@ -16,6 +16,24 @@
 | `studio-cast.png` | 演职员弹层 |
 | `studio-paper.png` | 纸主题下的剧场 |
 
+### 浏览器版
+
+由 `cargo xtask console-web` 构建并用 Chrome 的 SwiftShader 软件后端抓取，
+用于核对「桌面与 Web 是同一套界面」：
+
+| 文件 | 界面 |
+| --- | --- |
+| `web-login.png` | 页面内居中的登录卡片（地址固定为页面来源） |
+| `web-theater.png` | 剧场 |
+| `web-library.png` | 片库 |
+| `web-detail.png` | 媒体详情 |
+| `web-runs.png` | 运行 |
+
+浏览器版没有窗口控件，其余排版与桌面版一致；宽屏时内容限宽 1560 居中。
+
+用 `#studio-demo/theater`、`#studio-demo/library`、`#studio-demo/detail/m1`、
+`#studio-demo/runs` 可以直接进入对应页面核对渲染，不带这个前缀就是正常启动路径。
+
 ## 复现方式
 
 截图依赖 macOS 的窗口捕获，仅作为开发期核对手段：
@@ -30,8 +48,13 @@ GUYU_STUDIO_ROUTE=theater GUYU_STUDIO_THEME=paper cargo run -p console
 GUYU_CONSOLE_WORKBENCH=1 cargo run -p console
 ```
 
-`GUYU_STUDIO_ROUTE`、`GUYU_STUDIO_OVERLAY`、`GUYU_STUDIO_THEME` 只在直接运行
-视图中生效，宿主的 HTTP 契约与生产入口不受影响。
+`GUYU_STUDIO_ROUTE`、`GUYU_STUDIO_OVERLAY`、`GUYU_STUDIO_THEME`、`GUYU_STUDIO_ORIGIN`
+只在直接运行视图中生效，宿主的 HTTP 契约与生产入口不受影响。
+
+> [!NOTE]
+> 浏览器版的鼠标点击无法用 CDP 合成事件驱动：gpui-web 只处理真实指针事件，
+> 合成出来的 `PointerEvent` 不会触发命中测试。上面的浏览器截图因此验证的是
+> **渲染与布局**；交互仍以桌面端的无头集成测试和宿主请求日志为准。
 
 联调真实宿主时还有三个变量：`GUYU_STUDIO_SERVER` 与 `GUYU_STUDIO_KEY` 预填登录
 表单，`GUYU_STUDIO_AUTOCONNECT=1` 启动后立即发起一次连接。用它们可以一次性验证

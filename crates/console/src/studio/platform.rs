@@ -126,3 +126,35 @@ impl Platform {
         }
     }
 }
+
+/// 浏览器里当前页面的来源，例如 `https://guyu.example.com`。
+///
+/// 原生端返回 `None`：桌面可以用任意宿主地址。浏览器端必须同源，否则请求会被
+/// 跨源策略拦下，所以登录表单的地址直接取这里的值。
+pub fn page_origin() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()?.location().origin().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}
+
+/// 浏览器里的联调入口：`#studio-demo/theater`、`#studio-demo/library` 等。
+///
+/// 只用于在浏览器里核对界面渲染，不影响正常启动路径——正常访问不带这个前缀。
+/// 原生端始终返回 `None`。
+pub fn demo_hash() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let hash = web_sys::window()?.location().hash().ok()?;
+        let hash = hash.trim_start_matches('#').to_owned();
+        hash.starts_with("studio-demo").then_some(hash)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}
