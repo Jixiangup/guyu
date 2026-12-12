@@ -85,8 +85,8 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                         .gap(px(12.))
                         .px(px(16.))
                         .py(px(10.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_media(&media_id, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_media(&media_id, window, cx);
                         }))
                         .child(
                             div()

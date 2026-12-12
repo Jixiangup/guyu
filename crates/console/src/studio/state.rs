@@ -196,6 +196,24 @@ impl StudioApp {
             selection_error: None,
         };
 
+        // 开发辅助：只用于截图与本地核对，不改变正常启动路径。
+        if let Ok(route) = std::env::var("GUYU_STUDIO_ROUTE") {
+            app.connected = true;
+            app.route = match route.as_str() {
+                "library" => Route::Library,
+                "runs" => Route::Runs,
+                other if other.starts_with("detail:") => Route::Detail {
+                    media_id: other.trim_start_matches("detail:").to_owned(),
+                    season: 1,
+                },
+                _ => Route::Theater,
+            };
+            if let Route::Detail { media_id, season } = app.route.clone() {
+                app.episode_page = 0;
+                app.reset_selection_for(&media_id, season);
+            }
+        }
+
         cx.subscribe(
             &app.range_input,
             |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
@@ -303,7 +321,7 @@ impl StudioApp {
     }
 
     /// 打开媒体详情，并重置选集与分页。
-    pub fn open_media(&mut self, media_id: &str, cx: &mut Context<Self>) {
+    pub fn open_media(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let season = self
             .media(media_id)
             .and_then(|media| media.seasons.first().map(|season| season.number))
@@ -316,11 +334,22 @@ impl StudioApp {
         self.episode_page = 0;
         self.last_episode = None;
         self.reset_selection();
+        self.sync_range_input(window, cx);
         cx.notify();
     }
 
+    /// 把当前选择写回集号输入框，避免两个入口显示不一致。
+    pub fn sync_range_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text =
+            super::model::format_episodes(&self.selection.iter().copied().collect::<Vec<_>>())
+                .replace('–', "-")
+                .replace('、', ",");
+        self.range_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
     /// 切换详情页的季。
-    pub fn select_season(&mut self, season: u32, cx: &mut Context<Self>) {
+    pub fn select_season(&mut self, season: u32, window: &mut Window, cx: &mut Context<Self>) {
         if let Route::Detail {
             media_id,
             season: current,
@@ -332,6 +361,7 @@ impl StudioApp {
             self.last_episode = None;
             self.reset_selection_for(&media_id, season);
         }
+        self.sync_range_input(window, cx);
         cx.notify();
     }
 
@@ -613,6 +643,9 @@ impl StudioApp {
         self.connect.status = None;
         self.connected = true;
         self.route = Route::Theater;
+
+        let (width, height) = super::login::app_window_size(super::platform::Platform::current());
+        window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
         self.toast("已连接宿主", window, cx);
     }
 

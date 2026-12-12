@@ -1,7 +1,8 @@
 //! 运行页：需要处理的事项 + 六条流水线泳道 + 事件流。
 
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, EmptyState};
 
@@ -88,7 +89,11 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .media(&run.media_id)
                 .map(|media| media.title.clone())
                 .unwrap_or_default();
+            let run_id = run.id.clone();
             div()
+                .id(gpui_kit::ElementId::Name(
+                    format!("attention-{run_id}").into(),
+                ))
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -96,6 +101,10 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .rounded(theme.tokens.radius.md)
                 .border_1()
                 .border_color(colors.border)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.overlay = super::super::state::Overlay::RunDrawer(run_id.clone());
+                    cx.notify();
+                }))
                 .child(div().text_size(px(13.)).child(title))
                 .child(
                     div()
@@ -111,6 +120,19 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .gap(px(20.))
         .px(px(40.))
         .py(px(32.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().text_size(px(32.)).child("运行"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child(format!("{} 个进行中", active.len())),
+                ),
+        )
         .when(attention.is_empty() && active.is_empty(), |page| {
             page.child(
                 EmptyState::new("runs-empty", "还没有运行记录")

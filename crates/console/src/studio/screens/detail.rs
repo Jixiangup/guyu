@@ -191,11 +191,15 @@ fn head(
                                 .child("暂无简介 · 元数据源没有返回这部剧的介绍")
                                 .into_any_element()
                         } else {
+                            let clamp = if long { 3 } else { 8 };
                             div()
                                 .max_w(px(720.))
                                 .text_size(px(13.))
+                                .line_height(px(21.))
+                                .max_h(px(21. * clamp as f32))
+                                .overflow_hidden()
                                 .text_color(colors.muted_foreground)
-                                .child(overview.lines().take(3).collect::<Vec<_>>().join("\n"))
+                                .child(overview.split("\n\n").collect::<Vec<_>>().join(" "))
                                 .into_any_element()
                         })
                         .children(long.then(|| {
@@ -203,6 +207,7 @@ fn head(
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::XSmall)
                                 .label("展开简介")
+                                .self_start()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let Some(media) = this.current_media() else {
                                         return;
@@ -337,8 +342,8 @@ fn selection(
                     })
                     .size(ButtonSize::Small)
                     .label(format!("第 {} 季 · {} 集", season.number, season.count))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_season(season_number, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_season(season_number, window, cx);
                     }))
             }))
     });
@@ -612,7 +617,7 @@ pub fn avatar(name: &str, size: f32) -> impl IntoElement {
     div()
         .size(px(size))
         .rounded_full()
-        .bg(gpui_kit::hsla(hue, 0.46, 0.46, 1.))
+        .bg(gpui_kit::hsla(hue / 360., 0.46, 0.46, 1.))
         .flex()
         .items_center()
         .justify_center()

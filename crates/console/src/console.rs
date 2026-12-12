@@ -30,8 +30,21 @@ use app::ConsoleApp;
 
 #[cfg(not(target_arch = "wasm32"))]
 /// 启动原生窗口。连接信息由当前窗口持有，关闭窗口会结束客户端的订阅。
+///
+/// 默认启动新的 studio 界面；设置 `GUYU_CONSOLE_WORKBENCH=1` 可回到旧工作台，
+/// 便于迁移期间对照。旧界面在迁移完成后删除。
 pub fn run_desktop() {
-    workbench::app::run_desktop();
+    if std::env::var_os("GUYU_CONSOLE_WORKBENCH").is_some() {
+        workbench::app::run_desktop();
+        return;
+    }
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            studio::run(cx);
+        });
 }
 
 #[cfg(target_arch = "wasm32")]

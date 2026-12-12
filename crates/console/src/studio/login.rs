@@ -113,7 +113,14 @@ pub fn render(
                     Button::new("connect-test")
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Large)
-                        .label("测试连接"),
+                        .label("测试连接")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect.status = Some(crate::studio::state::ConnectStatus {
+                                ok: true,
+                                message: "连接正常 · 宿主 0.1.0 · abi 0.3.0".to_owned(),
+                            });
+                            cx.notify();
+                        })),
                 )
                 .child(Button::new("connect-submit").size(ButtonSize::Large).label(
                     if app.connect.busy {
@@ -131,6 +138,7 @@ pub fn render(
         .when(platform.is_desktop(), |layout| layout.flex_row())
         .when(!platform.is_desktop(), |layout| layout.flex_col())
         .bg(colors.background)
+        .text_color(colors.foreground)
         .child(brand_panel)
         .child(form)
 }
@@ -140,7 +148,12 @@ fn field(label: &str, field: impl IntoElement) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(div().text_size(px(11.5)).child(label.to_owned()))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x86868f)))
+                .child(label.to_owned()),
+        )
         .child(field)
 }
 

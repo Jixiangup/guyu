@@ -1,8 +1,8 @@
 //! 剧场首页：主视觉 + 追更中 + 待补齐 + 全部影片。
 
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, EmptyState, PosterTile};
 
@@ -30,6 +30,7 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
     let featured = featured_media(app);
 
     let hero = featured.map(|media| {
+        let featured_id = media.id.clone();
         let season = media.first_season();
         let aired = season.map(|season| season.aired.len()).unwrap_or(0);
         let library = media.library_total();
@@ -68,8 +69,9 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                                         "电影".to_owned()
                                     } else {
                                         format!(
-                                            "{} · 已入库 {library}/{aired} 集",
-                                            media.kind.label()
+                                            "{} · {} · 已入库 {library}/{aired} 集",
+                                            media.kind.label(),
+                                            media.airing.summary(aired)
                                         )
                                     }),
                             )
@@ -87,7 +89,10 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                                     .child(
                                         Button::new("hero-open")
                                             .label("看这部")
-                                            .size(ButtonSize::Large),
+                                            .size(ButtonSize::Large)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_media(&featured_id, window, cx);
+                                            })),
                                     )
                                     .when(media.in_library, |actions| {
                                         actions.child(
@@ -122,7 +127,7 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
             .child(section(
                 "全部影片",
                 format!("{} 部", app.media.len()),
-                poster_wall(app, &app.media),
+                poster_wall(app, &app.media, cx),
             )),
     )
 }
@@ -185,7 +190,11 @@ fn follow_strip(
                 })
                 .unwrap_or_else(|| "下集时间未定".to_owned());
 
+            let media_id = media.id.clone();
             div()
+                .id(gpui_kit::ElementId::Name(
+                    format!("follow-{media_id}").into(),
+                ))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -194,6 +203,9 @@ fn follow_strip(
                 .rounded(theme.tokens.radius.md)
                 .border_1()
                 .border_color(colors.border)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_media(&media_id, window, cx);
+                }))
                 .child(PosterTile::new(media.title.clone(), 42.).radius(7.))
                 .child(
                     div()
@@ -247,7 +259,9 @@ fn fill_strip(
                 format!("缺 {missing} 集")
             };
 
+            let media_id = media.id.clone();
             div()
+                .id(gpui_kit::ElementId::Name(format!("fill-{media_id}").into()))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -256,6 +270,9 @@ fn fill_strip(
                 .rounded(theme.tokens.radius.md)
                 .border_1()
                 .border_color(colors.border)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_media(&media_id, window, cx);
+                }))
                 .child(PosterTile::new(media.title.clone(), 42.).radius(7.))
                 .child(
                     div()
@@ -275,7 +292,7 @@ fn fill_strip(
         .into_any_element()
 }
 
-fn poster_wall(app: &StudioApp, media: &[Media]) -> impl IntoElement {
+fn poster_wall(app: &StudioApp, media: &[Media], cx: &mut Context<StudioApp>) -> impl IntoElement {
     div()
         .flex()
         .flex_wrap()
@@ -305,11 +322,18 @@ fn poster_wall(app: &StudioApp, media: &[Media]) -> impl IntoElement {
                 "未点播"
             };
 
+            let media_id = media.id.clone();
             div()
+                .id(gpui_kit::ElementId::Name(
+                    format!("poster-{media_id}").into(),
+                ))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .w(px(158.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_media(&media_id, window, cx);
+                }))
                 .child(
                     PosterTile::new(media.title.clone(), 158.)
                         .badge(badge)

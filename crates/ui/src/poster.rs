@@ -66,14 +66,14 @@ impl RenderOnce for PosterTile {
         let hue = hue_of(&self.title);
         let (top, bottom, ink) = if theme.is_dark() {
             (
-                hsla(hue, 0.42, 0.30, 1.),
-                hsla((hue + 40.) % 360., 0.40, 0.16, 1.),
+                hsla(hue / 360., 0.42, 0.30, 1.),
+                hsla(((hue + 40.) % 360.) / 360., 0.40, 0.16, 1.),
                 gpui_kit::white(),
             )
         } else {
             (
-                hsla(hue, 0.55, 0.82, 1.),
-                hsla((hue + 40.) % 360., 0.45, 0.92, 1.),
+                hsla(hue / 360., 0.55, 0.82, 1.),
+                hsla(((hue + 40.) % 360.) / 360., 0.45, 0.92, 1.),
                 gpui_kit::black(),
             )
         };

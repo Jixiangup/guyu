@@ -75,20 +75,30 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
                 Button::new("chrome-attention")
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::XSmall)
-                    .label(format!("{attention} 件事需要处理")),
+                    .label(format!("{attention} 件事需要处理"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.route = Route::Runs;
+                        cx.notify();
+                    })),
             )
         })
         .child(
             Button::new("chrome-search")
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Small)
-                .label("搜索"),
+                .label("搜索")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_search(window, cx);
+                })),
         )
         .child(
             Button::new("chrome-theme")
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Small)
-                .label(if theme.is_dark() { "纸" } else { "夜" }),
+                .label(if theme.is_dark() { "纸" } else { "夜" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_theme(cx);
+                })),
         )
 }
 
@@ -113,7 +123,12 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 })
                 .size(ButtonSize::XSmall)
                 .selected(!current)
-                .label("剧场"),
+                .label("剧场")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.route = Route::Theater;
+                    this.overlay = Overlay::None;
+                    cx.notify();
+                })),
         )
         .child(
             Button::new("mode-runs")
@@ -124,7 +139,12 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 })
                 .size(ButtonSize::XSmall)
                 .selected(current)
-                .label("运行"),
+                .label("运行")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.route = Route::Runs;
+                    this.overlay = Overlay::None;
+                    cx.notify();
+                })),
         )
 }
 

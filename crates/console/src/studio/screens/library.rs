@@ -1,7 +1,8 @@
 //! 片库：类型过滤 + 完整海报墙。
 
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, EmptyState, PosterTile};
 
@@ -67,21 +68,38 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                         }
                     })
                     .unwrap_or(0.);
+                let media_id = media.id.clone();
                 div()
+                    .id(gpui_kit::ElementId::Name(format!("lib-{media_id}").into()))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .w(px(158.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_media(&media_id, window, cx);
+                    }))
                     .child(PosterTile::new(media.title.clone(), 158.).progress(progress))
                     .child(div().text_size(px(13.)).child(media.title.clone()))
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(colors.muted_foreground)
-                            .child(format!(
-                                "{} · 已入库 {}",
-                                media.kind.label(),
-                                media.library_total()
+                            .child(media.first_season().map_or_else(
+                                || {
+                                    format!(
+                                        "{} · 已入库 {}",
+                                        media.kind.label(),
+                                        media.library_total()
+                                    )
+                                },
+                                |season| {
+                                    format!(
+                                        "{} · 已入库 {}/{} 集",
+                                        media.kind.label(),
+                                        season.library_count(),
+                                        season.aired.len()
+                                    )
+                                },
                             )),
                     )
             }))

@@ -5,7 +5,7 @@
 
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, Styled as _, Window,
+    ParentElement as _, Refineable as _, RenderOnce, Styled as _, Window,
     base::Button as BaseButton,
 };
 
@@ -58,6 +58,7 @@ pub struct Button {
     size: ButtonSize,
     disabled: bool,
     selected: bool,
+    style: gpui_kit::StyleRefinement,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -71,6 +72,7 @@ impl Button {
             size: ButtonSize::Medium,
             disabled: false,
             selected: false,
+            style: gpui_kit::StyleRefinement::default(),
             on_click: None,
         }
     }
@@ -114,6 +116,12 @@ impl Button {
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
+    }
+}
+
+impl gpui_kit::Styled for Button {
+    fn style(&mut self) -> &mut gpui_kit::StyleRefinement {
+        &mut self.style
     }
 }
 
@@ -171,6 +179,8 @@ impl RenderOnce for Button {
             .child(label);
 
         button = button.selected(self.selected);
+        let style = self.style;
+        button.style().refine(&style);
 
         if let Some(handler) = self.on_click {
             button = button.on_click(move |event, window, cx| handler(event, window, cx));
