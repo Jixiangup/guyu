@@ -3,8 +3,10 @@
 Guyu 控制台共享界面组件库。它把控制台各页面重复的布局、反馈和列表样式抽成有独立
 API 的组件，供 `console` 与构建同类界面的社区应用复用以保持风格统一。
 
-`guyu-ui` 只依赖 [`gpui-kit`](https://crates.io/crates/gpui-kit)，不依赖 Guyu 的
-HTTP、客户端或宿主类型。状态、请求、命令、键盘路径和业务文案都由调用方持有；
+`guyu-ui` 只依赖 [`gpui-kit`](https://crates.io/crates/gpui-kit) 的 **base** 与
+**assets** 两层，不使用它的 styled component 层——外观、变体与密度都由本 crate
+自己定义，这样官方控制台与社区插件能共用一套可定制的视觉语言。本 crate 不依赖
+Guyu 的 HTTP、客户端或宿主类型。状态、请求、命令、键盘路径和业务文案都由调用方持有；
 组件只负责布局、主题令牌与反馈语义。
 
 ## 安装
@@ -49,10 +51,15 @@ schema 由 `cargo run -p guyu-ui --example theme_schema` 生成，`crates/ui/the
 
 | 组件 | 用途 |
 | --- | --- |
+| `Button` | 5 种变体 × 4 档尺寸；焦点、Enter/Space、禁用与 Tab 顺序沿用 gpui-base |
+| `TextField` | 单行输入：外壳样式 + base 的编辑引擎，支持无效与禁用态 |
+| `Pill` | 状态胶囊：中性 / 进行中 / 待选源 / 成功 / 失败 |
+| `PosterTile` | 海报占位块：按标题取色，可挂角标与入库进度条 |
+| `EmptyState` | 空状态：标题 + 说明 + 下一步动作 |
 | `Workspace` | 页面外壳：固定头部 + 唯一的纵向滚动内容区 |
 | `PageHeader` | 页面标题栏：左侧标题 + 右侧刷新等页面级操作 |
 | `Heading` | `Heading` 角色的页面级或分区标题 |
-| `Feedback` | 动态状态、成功与错误反馈行（Live Region 播报） |
+| `Feedback` | 动态状态、成功与错误反馈行（状态角色播报） |
 | `MutedText` | 空状态、加载提示、字段帮助等次要说明 |
 | `ListRow` | 列表条目容器：顶部细线、内边距与间距 |
 

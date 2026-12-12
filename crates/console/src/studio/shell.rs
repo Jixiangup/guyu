@@ -36,7 +36,15 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .bg(colors.background)
         .text_color(colors.foreground)
         .child(chrome(app, platform, cx))
-        .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+        // 内容区是唯一的滚动所有层：页面自己不滚动，避免嵌套滚动。
+        .child(
+            div()
+                .id("studio-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(body),
+        )
         .children(overlay_layer(app, cx))
 }
 
