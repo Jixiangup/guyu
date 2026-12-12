@@ -1238,7 +1238,7 @@ async fn changed_extension_host_requires_a_new_grant(cx: &mut TestAppContext) {
     });
 }
 
-/// 搜索台不再有独立的「创建」按钮：输入片名后「创建」是列表里的一项，
+/// 搜索台不再有独立的「创建」按钮：预查命中的版本是列表里的一项，
 /// 键盘选中 + Enter 与鼠标点击走同一条路径。
 #[gpui_kit::test]
 async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
@@ -1247,6 +1247,10 @@ async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
         app.update(cx, |app, cx| {
             app.connected = true;
             app.query = "世界你好".to_owned();
+            app.preview = PreviewState::Ready(vec![PreviewMatch {
+                kind: guyu_api::MediaKind::Tv,
+                metadata: named_version("世界你好", 2025, "tv.jpg"),
+            }]);
             app.search_index = 0;
             cx.notify();
         });
@@ -1256,6 +1260,10 @@ async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
         app.update(cx, |app, cx| app.open_search(window, cx));
         app.update(cx, |app, cx| {
             app.query = "世界你好".to_owned();
+            app.preview = PreviewState::Ready(vec![PreviewMatch {
+                kind: guyu_api::MediaKind::Tv,
+                metadata: named_version("世界你好", 2025, "tv.jpg"),
+            }]);
             cx.notify();
         });
         window.render_frame(cx);
@@ -1265,7 +1273,7 @@ async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let app = app.read(cx);
         let items = app.search_items();
-        assert_eq!(items.len(), 1, "片库没有匹配时只剩「创建」一条");
+        assert_eq!(items.len(), 1, "片库没有匹配时只剩命中版本的创建项");
         assert!(
             matches!(items[0], console::studio::state::SearchItem::Create { .. }),
             "唯一一条应是创建点播"
@@ -1273,8 +1281,8 @@ async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
     });
 
     cx.update_window(handle, |_, window, cx| {
-        // 鼠标点击创建行。
-        window.click("search-create", cx);
+        // 鼠标点击创建行（版本下标 0）。
+        window.click("search-create-0", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -1286,6 +1294,32 @@ async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
             app.notice.is_some() || app.demanding.is_some(),
             "点击「创建」必须产生可观察结果"
         );
+    });
+}
+
+/// 搜不到匹配时不给创建入口，也不按裸片名建任务。
+#[gpui_kit::test]
+async fn unmatched_titles_are_not_creatable(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.query = "查无此片".to_owned();
+            for preview in [
+                PreviewState::Loading,
+                PreviewState::Ready(Vec::new()),
+                PreviewState::NoExtension,
+                PreviewState::Failed("超时".to_owned()),
+            ] {
+                app.preview = preview;
+                let items = app.search_items();
+                assert!(
+                    !items
+                        .iter()
+                        .any(|item| matches!(item, SearchItem::Create { .. })),
+                    "没有匹配时不能出现创建项：{items:?}"
+                );
+            }
+        });
     });
 }
 
@@ -1754,6 +1788,75 @@ fn idempotency_keys_are_visible_ascii_and_stable() {
     );
 }
 
+/// 后台任务的结果先落到应用内提示条：窗口在哪都能回看。
+#[gpui_kit::test]
+async fn task_outcomes_are_announced_in_app(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.announce_task("武动乾坤", console::studio::model::RunStatus::Parked, cx);
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("等待选择")),
+                "待选源要在应用内提示：{:?}",
+                app.notice
+            );
+
+            // 完成是不紧急结果：应用内提示，不发系统通知（窗口不在前台也不发）。
+            app.window_active = false;
+            app.announce_task("武动乾坤", console::studio::model::RunStatus::Done, cx);
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("入库完成")),
+                "完成也要写进提示条：{:?}",
+                app.notice
+            );
+        });
+    });
+}
+
+/// 同名不同版本（电视剧/动画）要得到不同的幂等键，否则第二个会被宿主 409 拒绝。
+#[gpui_kit::test]
+async fn create_keys_differ_between_versions(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let mut tv = named_version("武动乾坤", 2018, "tv.jpg");
+            tv.media_id = "100".to_owned();
+            let mut anime = named_version("武动乾坤", 2019, "anime.jpg");
+            anime.media_id = "200".to_owned();
+            app.preview = PreviewState::Ready(vec![
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Tv,
+                    metadata: tv,
+                },
+                PreviewMatch {
+                    kind: guyu_api::MediaKind::Anime,
+                    metadata: anime,
+                },
+            ]);
+
+            app.preview_selected = 0;
+            let tv_key = app.create_key("武动乾坤");
+            app.preview_selected = 1;
+            let anime_key = app.create_key("武动乾坤");
+
+            assert_ne!(tv_key, anime_key, "同名不同版本的幂等键不能相同");
+            assert!(
+                anime_key.bytes().all(|byte| byte.is_ascii_graphic()),
+                "幂等键只能是可见 ASCII：{anime_key}"
+            );
+            assert_eq!(
+                anime_key,
+                app.create_key("武动乾坤"),
+                "同一版本重试要复用同一个键"
+            );
+        });
+    });
+}
+
 /// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。#[gpui_kit::test]
 async fn poster_tiles_are_real_buttons(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
@@ -1818,15 +1921,10 @@ async fn typing_in_the_search_field_updates_the_list(cx: &mut TestAppContext) {
         let app = app.read(cx);
         assert_eq!(app.query, "zzz", "输入必须同步到 query");
         let items = app.search_items();
-        assert_eq!(
-            items.len(),
-            1,
-            "片库没有匹配时应只剩「创建点播」一条，实际：{items:?}"
+        assert!(
+            items.is_empty(),
+            "片库没有匹配、预查也没有命中时不提供创建，实际：{items:?}"
         );
-        assert!(matches!(
-            items[0],
-            console::studio::state::SearchItem::Create { .. }
-        ));
     });
 }
 

@@ -27,6 +27,7 @@ tracing.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow.workspace = true
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "assets", "x11"] }
+notify-rust = "4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 

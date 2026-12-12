@@ -98,6 +98,10 @@
 
 所有界面代码必须满足 [`.agents/rules/accessibility.md`](.agents/rules/accessibility.md)：可点击元素用真按钮（`guyu_ui::Button` 或 `guyu_ui::CardButton`），名字写「动作 + 对象」，图标按钮与输入框必须有可访问名，选中态要给语义而不是只给颜色。纳入前用无头语义断言覆盖 role 与名字；宣称「支持无障碍」之前必须真机辅助技术实测，未实测就明确写未实测。该文件是无障碍要求的唯一来源。
 
+## 通知与提醒
+
+桌面通知必须遵循 [`.agents/rules/notifications.md`](.agents/rules/notifications.md)：窗口在前台时只用应用内提示（toast／提示条），不发系统通知；窗口不在前台时，只有需要用户处理的事（失败、等待选源、部分完成）才发系统通知，完成、进度更新、普通成功回执这类不紧急的情况仍然只在应用内显示；需要用户当场做决定的操作（授权、配置、确认）优先在界面上给可操作提示，不能只发一条通知。该文件是通知策略的唯一来源。
+
 ## 控制台与 crate 边界
 
 - 修改原生或浏览器控制台前，加载 `guyu-console`、`gpui-kit` 和 `gpui-kit-design-guides`，遵循 [GPUI 控制台开发约定](.agents/rules/gpui-console.md)。

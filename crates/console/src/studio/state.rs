@@ -199,6 +199,8 @@ pub struct StudioApp {
     pub host_media: Vec<guyu_api::MediaRecord>,
     /// 事件流是否在线。
     pub events_live: bool,
+    /// 窗口当前是否在前台；后台事件据此决定要不要发系统通知。
+    pub window_active: bool,
     /// 事件流派次：换连接后旧流派的事件会被丢弃。
     pub event_generation: u64,
     /// 当前会话的客户端；连接成功后才有。
@@ -349,6 +351,7 @@ impl StudioApp {
             host_tasks: Vec::new(),
             host_media: Vec::new(),
             events_live: false,
+            window_active: true,
             event_generation: 0,
             client: None,
             connection: None,
@@ -1975,6 +1978,19 @@ impl StudioApp {
         .detach();
     }
 
+    /// 「按片名创建」的幂等键。
+    ///
+    /// 由片名和选中版本的（媒体类型, 数据源 ID）共同决定：同名不同版本不能共用
+    /// 一个键，否则第二个版本会被宿主按「同键不同请求」拒绝（409）；同一版本重试
+    /// 仍是同一个键，保持幂等。
+    pub fn create_key(&self, title: &str) -> String {
+        let identity = self
+            .selected_preview()
+            .map(|item| format!("{:?}:{}", item.kind, item.metadata.media_id))
+            .unwrap_or_default();
+        idempotency_key("studio-title", &[title, identity.as_str()])
+    }
+
     /// 用搜索台里的片名直接创建点播。
     ///
     /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
@@ -2016,6 +2032,9 @@ impl StudioApp {
                 .map(|media_id| format!("{{\"tmdb_id\":{media_id}}}"))
         });
         let kind = selected.as_ref().map(|item| item.kind);
+        // 片名可能相同、版本不同（电视剧/动画/电影）：幂等键必须把版本算进去，
+        // 否则第二个版本会撞上同一个键，被宿主当成「同键不同请求」拒绝（409）。
+        let key = self.create_key(&title);
 
         self.demanding = Some(format!("正在提交《{title}》…"));
         cx.notify();
@@ -2031,8 +2050,8 @@ impl StudioApp {
                 decision_params,
                 force: false,
             };
-            // 片名可能是中文，幂等键只能是可见 ASCII：按内容摘要生成，同一片名重试仍是同一个键。
-            let key = idempotency_key("studio-title", &[&title]);
+            // 片名可能是中文，幂等键只能是可见 ASCII：按内容摘要生成；同一版本重试
+            // 仍是同一个键，不同版本（类型/tmdb id 不同）用不同的键。
             let result = match client.create_task(&request, Some(&key)).await {
                 Ok(row) => client
                     .start_task(&row.id)
@@ -2113,40 +2132,30 @@ impl StudioApp {
             })
             .collect();
 
-        // 输入了片名就一定给出创建项：预查命中几个版本就列几行，选中哪一行就按哪一版
-        // 创建。已经在剧场里的版本不再另起一行「创建点播」——上面的片库条目就是它，
-        // 补集/重新点播走详情页的「点播」入口，避免同一个片名重复出现两次。
+        // 搜索只对「数据源确认匹配到的版本」提供创建：查不到匹配就不给创建入口，
+        // 也不允许按裸片名直接建任务——避免建出一个元数据对不上的任务。
+        // 已经在剧场里的版本不再另起一行「创建点播」——上面的片库条目就是它，
+        // 补集/重新点播走详情页的「点播」入口。
         if !raw.is_empty() {
-            let matches = self.preview_matches();
-            if matches.is_empty() {
-                items.push(SearchItem::Create {
-                    title: raw.to_owned(),
-                    subtitle: self.preview_subtitle(),
-                    poster_url: None,
-                    version: None,
-                    overview: None,
-                });
-            } else {
-                for (index, item) in matches.iter().enumerate() {
-                    if self.version_in_theater(item) {
-                        continue;
-                    }
-                    items.push(SearchItem::Create {
-                        title: item.metadata.matched_title.clone(),
-                        subtitle: item.subtitle(),
-                        poster_url: item
-                            .metadata
-                            .poster_url
-                            .clone()
-                            .filter(|url| !url.trim().is_empty()),
-                        version: Some(index),
-                        overview: item
-                            .metadata
-                            .overview
-                            .clone()
-                            .filter(|text| !text.trim().is_empty()),
-                    });
+            for (index, item) in self.preview_matches().iter().enumerate() {
+                if self.version_in_theater(item) {
+                    continue;
                 }
+                items.push(SearchItem::Create {
+                    title: item.metadata.matched_title.clone(),
+                    subtitle: item.subtitle(),
+                    poster_url: item
+                        .metadata
+                        .poster_url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty()),
+                    version: index,
+                    overview: item
+                        .metadata
+                        .overview
+                        .clone()
+                        .filter(|text| !text.trim().is_empty()),
+                });
             }
         }
         items
@@ -2190,17 +2199,6 @@ impl StudioApp {
             return None;
         }
         items.get(self.preview_selected.min(items.len() - 1))
-    }
-
-    /// 没有命中时「创建」这一条的副标题：说明为什么会按片名创建。
-    fn preview_subtitle(&self) -> String {
-        match &self.preview {
-            PreviewState::Ready(_) => "元数据源没有匹配，按片名创建".to_owned(),
-            PreviewState::NoExtension => "宿主没有安装元数据扩展，按片名创建".to_owned(),
-            PreviewState::Loading => "正在查询元数据…".to_owned(),
-            PreviewState::Failed(message) => format!("元数据查询失败：{message}"),
-            PreviewState::Idle => "按片名创建，不依赖片库条目".to_owned(),
-        }
     }
 
     /// 校验表单里的地址与 Key，返回 `(server, key, name)`。
@@ -2394,10 +2392,37 @@ impl StudioApp {
                                 if app.event_generation != generation {
                                     return false;
                                 }
+                                let previous = app
+                                    .runs
+                                    .iter()
+                                    .find(|run| run.id == event.task_id)
+                                    .map(|run| run.status);
                                 let applied =
                                     super::adapter::apply_event_to_runs(&mut app.runs, &event);
                                 if applied {
                                     super::adapter::apply_runs_to_media(&mut app.media, &app.runs);
+                                    let status = app
+                                        .runs
+                                        .iter()
+                                        .find(|run| run.id == event.task_id)
+                                        .map(|run| run.status);
+                                    // 只在状态真正变化时提示，避免每个进度事件都弹一条。
+                                    if status != previous {
+                                        if let Some(status) = status {
+                                            let title = app
+                                                .runs
+                                                .iter()
+                                                .find(|run| run.id == event.task_id)
+                                                .and_then(|run| {
+                                                    app.media
+                                                        .iter()
+                                                        .find(|media| media.id == run.media_id)
+                                                        .map(|media| media.title.clone())
+                                                })
+                                                .unwrap_or_else(|| "点播任务".to_owned());
+                                            app.announce_task(&title, status, cx);
+                                        }
+                                    }
                                     cx.notify();
                                 }
                                 true
@@ -2421,6 +2446,42 @@ impl StudioApp {
             }
         })
         .detach();
+    }
+
+    /// 后台任务进入需要用户知道的状态时提示。
+    ///
+    /// 窗口在前台只走应用内提示条；窗口不在前台时，只有紧急状态（等待选择、
+    /// 失败、部分完成）才发系统通知，完成这类不紧急的仍然只在应用内显示。
+    pub fn announce_task(&mut self, title: &str, status: RunStatus, cx: &mut Context<Self>) {
+        let (summary, body, urgent) = match status {
+            RunStatus::Parked => (
+                format!("《{title}》等待选择"),
+                "有新的候选需要你决定".to_owned(),
+                true,
+            ),
+            RunStatus::Failed => (
+                format!("《{title}》执行失败"),
+                "在「运行」里查看失败原因".to_owned(),
+                true,
+            ),
+            RunStatus::Partial => (
+                format!("《{title}》部分完成"),
+                "有集失败，在「运行」里查看".to_owned(),
+                true,
+            ),
+            RunStatus::Done => (
+                format!("《{title}》入库完成"),
+                "目标集已全部入库".to_owned(),
+                false,
+            ),
+            _ => return,
+        };
+
+        self.notice = Some(format!("{summary}：{body}"));
+        if !self.window_active && urgent {
+            super::notifications::system(&summary, &body);
+        }
+        cx.notify();
     }
 
     /// 载入演示数据。
@@ -2635,15 +2696,11 @@ impl StudioApp {
         let item = self.search_items().get(self.search_index).cloned();
         match item {
             Some(SearchItem::Open { media_id, .. }) => self.open_media(&media_id, window, cx),
-            Some(SearchItem::Create {
-                version: Some(index),
-                ..
-            }) => {
+            Some(SearchItem::Create { version, .. }) => {
                 // 列表里每一行就是一个版本：选中它再按「创建」会按这一版提交。
-                self.preview_selected = index;
+                self.preview_selected = version;
                 self.create_by_title(window, cx);
             }
-            Some(SearchItem::Create { version: None, .. }) => self.create_by_title(window, cx),
             None => {}
         }
     }
@@ -2853,8 +2910,8 @@ pub enum SearchItem {
         subtitle: String,
         /// 预查匹配到的海报地址；没匹配到时为空。
         poster_url: Option<String>,
-        /// 对应预查结果里的第几个版本；`None` 表示按输入的片名创建。
-        version: Option<usize>,
+        /// 对应预查结果里的第几个版本。
+        version: usize,
         /// 简介；列表里截断成一行。
         overview: Option<String>,
     },
@@ -2869,12 +2926,8 @@ impl SearchItem {
             } => format!("打开 {title}（{}）", Self::open_badge(*in_library)),
             // 同名版本会有多行「创建点播」，把版本信息写进名字，读屏才能区分。
             Self::Create {
-                title,
-                subtitle,
-                version: Some(_),
-                ..
+                title, subtitle, ..
             } => format!("创建点播 {title}（{subtitle}）"),
-            Self::Create { title, .. } => format!("创建点播 {title}"),
         }
     }
 
@@ -2911,11 +2964,7 @@ impl SearchItem {
         match self {
             Self::Open { media_id, .. } => format!("search-open-{media_id}"),
             // 每个版本单独一行：ID 带下标，键盘/点击才能分别定位。
-            Self::Create {
-                version: Some(index),
-                ..
-            } => format!("search-create-{index}"),
-            Self::Create { version: None, .. } => "search-create".to_owned(),
+            Self::Create { version, .. } => format!("search-create-{version}"),
         }
     }
 }

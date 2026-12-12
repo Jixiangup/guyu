@@ -1315,6 +1315,7 @@ dependencies = [
  "guyu-api",
  "guyu-client",
  "guyu-ui",
+ "notify-rust",
  "reqwest",
  "serde",
  "serde_json",

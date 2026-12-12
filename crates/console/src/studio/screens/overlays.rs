@@ -6,7 +6,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{
-    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, Pill, PillTone, TextField,
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, Pill, PillTone, Spinner,
+    SpinnerSize, TextField,
 };
 
 use super::{
@@ -257,17 +258,30 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
 
     let content: gpui_kit::AnyElement = match &app.preview {
         PreviewState::Idle => div().into_any_element(),
-        PreviewState::Loading => preview_note("正在查询元数据源…", colors.muted_foreground),
+        PreviewState::Loading => div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            // 转圈图标 + 文字：查询期间没有创建入口，别让人误以为能直接建。
+            .child(Spinner::new("preview-spinner").size(SpinnerSize::Small))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(colors.muted_foreground)
+                    .child("正在查询元数据源…"),
+            )
+            .into_any_element(),
         PreviewState::Failed(message) => {
             preview_note(format!("元数据查询失败：{message}"), theme.status.danger)
         }
         PreviewState::NoExtension => preview_note(
-            "宿主没有安装元数据扩展，按片名创建",
+            "宿主没有安装元数据扩展，无法查询匹配，不能创建",
             colors.muted_foreground,
         ),
-        PreviewState::Ready(items) if items.is_empty() => {
-            preview_note("数据源没有匹配，按片名创建", colors.muted_foreground)
-        }
+        PreviewState::Ready(items) if items.is_empty() => preview_note(
+            "数据源没有匹配到这部片子，不能创建",
+            colors.muted_foreground,
+        ),
         PreviewState::Ready(items) => {
             let new_versions = app.preview_new_version_count();
             if new_versions == 0 {

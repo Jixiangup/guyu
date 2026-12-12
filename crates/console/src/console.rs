@@ -31,6 +31,10 @@ pub fn run_desktop() {
             if let Err(error) = studio::image_client::install(cx) {
                 tracing::warn!(%error, "安装图片下载客户端失败，海报将无法显示");
             }
+            // 诊断用：系统通知的 AUMID／权限问题只能真机验证，启动时先弹一条试试。
+            if std::env::var_os("GUYU_STUDIO_NOTIFY_TEST").is_some() {
+                studio::notifications::system("谷雨", "系统通知通道正常");
+            }
             studio::run(cx);
         });
 }

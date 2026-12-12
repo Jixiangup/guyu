@@ -9,6 +9,7 @@ pub mod home;
 pub mod image_client;
 pub mod login;
 pub mod model;
+pub mod notifications;
 pub mod platform;
 pub mod preferences;
 pub mod screens;
@@ -28,6 +29,8 @@ use state::StudioApp;
 impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme.clone().install(cx);
+        // 记录窗口是否在前台：后台任务事件据此决定要不要发系统通知。
+        self.window_active = window.is_window_active();
 
         // 连接成功后换窗口：等这一帧结束再动窗口，避免在更新途中关掉自己。
         if self.pending_session.is_some() {
