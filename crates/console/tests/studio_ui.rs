@@ -191,3 +191,25 @@ async fn demand_without_a_client_reports_instead_of_faking_success(cx: &mut Test
         );
     });
 }
+
+#[gpui_kit::test]
+async fn select_all_action_covers_every_aired_episode(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    enter_detail(&app, cx);
+    let _ = handle;
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.clear_selection(cx);
+            assert!(app.selection.is_empty());
+
+            app.select_all_aired(cx);
+            let selection: Vec<u32> = app.selection.iter().copied().collect();
+            assert_eq!(
+                selection,
+                (1..=10).collect::<Vec<_>>(),
+                "全选应覆盖已播的 1–10 集"
+            );
+        });
+    });
+}

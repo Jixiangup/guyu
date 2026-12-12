@@ -63,6 +63,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", state::StudioNext, None),
         KeyBinding::new("enter", state::StudioActivate, None),
         KeyBinding::new("cmd-enter", state::StudioActivate, None),
+        KeyBinding::new(state::SELECT_ALL_SHORTCUT, state::StudioSelectAll, None),
     ]);
 }
 

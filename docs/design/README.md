@@ -17,6 +17,8 @@
 | `studio-drawer.png` | 运行抽屉：步骤、候选选择 |
 | `studio-search.png` | 搜索台 |
 | `studio-cast.png` | 演职员弹层 |
+| `studio-overview.png` | 简介弹层（长简介按段展示） |
+| `studio-follow.png` | 追更设置弹层（每周几、播出时刻、查找策略） |
 | `studio-paper.png` | 纸主题下的剧场 |
 
 ### 浏览器版

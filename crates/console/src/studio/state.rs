@@ -22,6 +22,13 @@ pub const SEARCH_SHORTCUT: &str = "cmd-k";
 #[cfg(not(target_os = "macos"))]
 pub const SEARCH_SHORTCUT: &str = "ctrl-k";
 
+/// 集网格全选快捷键，与平台约定一致。
+#[cfg(target_os = "macos")]
+pub const SELECT_ALL_SHORTCUT: &str = "cmd-a";
+/// 集网格全选快捷键，与平台约定一致。
+#[cfg(not(target_os = "macos"))]
+pub const SELECT_ALL_SHORTCUT: &str = "ctrl-a";
+
 gpui_kit::actions!([
     /// 打开或关闭搜索台。
     StudioSearch,
@@ -33,6 +40,10 @@ gpui_kit::actions!([
     StudioPrev,
     /// 打开搜索台当前选中项。
     StudioActivate,
+    /// 在集网格里全选已播。
+    StudioSelectAll,
+    /// 在集网格里清空选择。
+    StudioClearSelection,
 ]);
 
 /// 一次点播单次提交给宿主的集号上限。
@@ -1188,6 +1199,29 @@ impl StudioApp {
     /// 当前是否停在运行页，供测试断言动作结果。
     pub fn routes_to_runs(&self) -> bool {
         matches!(self.route, Route::Runs)
+    }
+
+    /// 全选当前季已播的集。
+    pub fn select_all_aired(&mut self, cx: &mut Context<Self>) {
+        let Some(media) = self.current_media() else {
+            return;
+        };
+        let season_number = self.current_season();
+        let Some(season) = media.season(season_number) else {
+            return;
+        };
+        self.selection = season.aired.iter().copied().collect();
+        self.last_episode = None;
+        self.selection_error = None;
+        cx.notify();
+    }
+
+    /// 清空当前选择。
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection.clear();
+        self.last_episode = None;
+        self.selection_error = None;
+        cx.notify();
     }
 
     /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
