@@ -15,5 +15,7 @@ path = "src/ui.rs"
 [dependencies]
 # 只启用 base 与资源：控制台不依赖 gpui-kit 的 styled component 层。
 gpui-kit = { workspace = true, features = ["gpui-pre", "assets"] }
+serde = { workspace = true }
+serde_json.workspace = true
 [lints]
 workspace = true
