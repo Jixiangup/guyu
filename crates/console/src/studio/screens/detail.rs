@@ -1,15 +1,103 @@
 //! 媒体详情：档案头 + 选集 + 演职员 + 运行历史。
 
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, div, px};
-use guyu_ui::{ActiveTheme as _, EmptyState};
+use gpui_kit::{
+    ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+};
+use guyu_ui::{
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, EmptyState, PosterTile, TextField,
+};
 
-use super::super::state::StudioApp;
+use super::super::shell::run_pill;
+use super::super::{
+    model::{AiringStatus, EpisodeState, Media, Season},
+    state::{EPISODE_PAGE_SIZE, Overlay, Preset, StudioApp},
+};
 
-/// 渲染媒体详情。选集与演职员在下一段补齐。
+/// 渲染媒体详情。
 pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
-    let theme = cx.guyu_theme();
     let Some(media) = app.current_media() else {
-        return EmptyState::new("detail-missing", "没有找到这部媒体").into_any_element();
+        return EmptyState::new("detail-missing", "没有找到这部媒体")
+            .description("它可能已经被删除")
+            .into_any_element();
+    };
+    let season_number = app.current_season();
+    let Some(season) = media.season(season_number) else {
+        return EmptyState::new("detail-no-season", "这部媒体没有这一季").into_any_element();
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .child(head(app, media, season, cx))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(34.))
+                .px(px(40.))
+                .py(px(28.))
+                .child(selection(app, media, season, cx))
+                .child(cast_section(app, media, cx))
+                .child(runs_section(app, media, cx)),
+        )
+        .into_any_element()
+}
+
+fn head(
+    app: &StudioApp,
+    media: &Media,
+    season: &Season,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let status = theme.status;
+
+    let aired = season.aired.len();
+    let library = season.library_count();
+    let failed = season.failed_count();
+    let status_line = match media.airing.status {
+        AiringStatus::Released => {
+            if media.in_library {
+                "已入库".to_owned()
+            } else {
+                "未点播".to_owned()
+            }
+        }
+        _ => {
+            if failed > 0 {
+                format!("已入库 {library}/{aired} 集 · 失败 {failed}")
+            } else {
+                format!("已入库 {library}/{aired} 集")
+            }
+        }
+    };
+
+    let overview = media.overview.clone().unwrap_or_default();
+    let long = overview.chars().count() > 90;
+    let credits = media.credits.director.as_ref().map(|director| {
+        let leads = media
+            .credits
+            .cast
+            .iter()
+            .take(3)
+            .map(|person| person.name.clone())
+            .collect::<Vec<_>>()
+            .join("、");
+        if leads.is_empty() {
+            format!("导演 {director}")
+        } else {
+            format!("导演 {director} · 主演 {leads}")
+        }
+    });
+
+    let follow_note = follow_note(app, media);
+    let selected = app.selection.len();
+    let primary_label = if selected == 0 {
+        "点播全部已播".to_owned()
+    } else {
+        "点播所选".to_owned()
     };
 
     div()
@@ -17,13 +105,596 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .flex_col()
         .gap(px(20.))
         .px(px(40.))
-        .py(px(28.))
-        .child(div().text_size(px(38.)).child(media.title.clone()))
+        .pt(px(20.))
+        .pb(px(24.))
+        .border_b_1()
+        .border_color(colors.border)
         .child(
             div()
-                .text_size(px(12.))
-                .text_color(theme.tokens.colors.muted_foreground)
-                .child(format!("{} · 来源 {}", media.kind.label(), media.source)),
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(11.5))
+                .text_color(colors.muted_foreground)
+                .child(
+                    Button::new("crumb-theater")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .label("剧场")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.route = super::super::state::Route::Theater;
+                            cx.notify();
+                        })),
+                )
+                .child("/")
+                .child(
+                    Button::new("crumb-library")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .label("片库")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.route = super::super::state::Route::Library;
+                            cx.notify();
+                        })),
+                )
+                .child("/")
+                .child(media.title.clone()),
         )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(32.))
+                .child(PosterTile::new(media.title.clone(), 188.).radius(18.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(status.accent)
+                                .child(format!(
+                                    "{} · {} · 来源 {} · {status_line}",
+                                    media.kind.label(),
+                                    media.airing.summary(aired),
+                                    media.source
+                                )),
+                        )
+                        .child(div().text_size(px(40.)).child(media.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.muted_foreground)
+                                .child(format!(
+                                    "{} / {}",
+                                    media.original_title.clone().unwrap_or_default(),
+                                    media
+                                        .year
+                                        .map(|year| year.to_string())
+                                        .unwrap_or_else(|| "—".to_owned())
+                                )),
+                        )
+                        .children(credits.map(|credits| {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.muted_foreground)
+                                .child(credits)
+                        }))
+                        .child(if overview.is_empty() {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.muted_foreground)
+                                .child("暂无简介 · 元数据源没有返回这部剧的介绍")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .max_w(px(720.))
+                                .text_size(px(13.))
+                                .text_color(colors.muted_foreground)
+                                .child(overview.lines().take(3).collect::<Vec<_>>().join("\n"))
+                                .into_any_element()
+                        })
+                        .children(long.then(|| {
+                            Button::new("overview-open")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::XSmall)
+                                .label("展开简介")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let Some(media) = this.current_media() else {
+                                        return;
+                                    };
+                                    let media_id = media.id.clone();
+                                    this.overlay = super::super::state::Overlay::Overview(media_id);
+                                    cx.notify();
+                                }))
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("detail-demand")
+                                        .size(ButtonSize::Large)
+                                        .label(primary_label)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.demand(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("detail-jellyfin")
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Large)
+                                        .disabled(!media.in_library)
+                                        .label("在 Jellyfin 打开"),
+                                )
+                                .when(media.airing.status == AiringStatus::Returning, |actions| {
+                                    actions.child(
+                                        Button::new("detail-follow")
+                                            .variant(if app.is_following(&media.id) {
+                                                ButtonVariant::Default
+                                            } else {
+                                                ButtonVariant::Outline
+                                            })
+                                            .size(ButtonSize::Large)
+                                            .label(if app.is_following(&media.id) {
+                                                "追更中"
+                                            } else {
+                                                "追更"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let Some(media) = this.current_media() else {
+                                                    return;
+                                                };
+                                                let media_id = media.id.clone();
+                                                this.overlay =
+                                                    super::super::state::Overlay::Follow(media_id);
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .children(follow_note.map(|note| {
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(colors.muted_foreground)
+                                .child(note)
+                        })),
+                ),
+        )
+}
+
+fn follow_note(app: &StudioApp, media: &Media) -> Option<String> {
+    if media.airing.status == AiringStatus::Ended {
+        return Some("本剧已完结，不会再有新集".to_owned());
+    }
+    if media.airing.status != AiringStatus::Returning {
+        return None;
+    }
+    let schedule = app.schedules.get(&media.id);
+    let when = schedule
+        .and_then(|schedule| {
+            schedule.time.as_ref().map(|time| {
+                let weekday = schedule
+                    .weekday
+                    .as_ref()
+                    .map(|day| format!("每周{day} "))
+                    .unwrap_or_default();
+                match media.airing.next_air_date.as_ref() {
+                    Some(date) => format!("预计 {date} {weekday}{time} 播出"),
+                    None => format!("{weekday}{time} 播出（下集日期未定）"),
+                }
+            })
+        })
+        .or_else(|| {
+            media
+                .airing
+                .next_air_date
+                .as_ref()
+                .map(|date| format!("预计 {date} 播出（时间未定）"))
+        })
+        .unwrap_or_else(|| "下集时间未定".to_owned());
+
+    let policy = "播出后开始查找，未找到按 20 / 40 / 80 分钟退避重试，持续 24 小时";
+    if app.is_following(&media.id) {
+        Some(format!("追更已开启 · {when} · {policy}"))
+    } else {
+        Some(format!("开启追更后，{when}；{policy}"))
+    }
+}
+
+fn selection(
+    app: &StudioApp,
+    media: &Media,
+    season: &Season,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let selected = app.selection.len();
+    let pages = pages(season);
+    let page = app.episode_page.min(pages.len().saturating_sub(1));
+    let (from, to) = pages
+        .get(page)
+        .copied()
+        .unwrap_or((1, season.count.min(EPISODE_PAGE_SIZE as u32)));
+
+    let season_tabs = (media.seasons.len() > 1).then(|| {
+        div()
+            .flex()
+            .gap(px(6.))
+            .children(media.seasons.iter().map(|season| {
+                let season_number = season.number;
+                Button::new(format!("season-{}", season.number))
+                    .variant(if season.number == app.current_season() {
+                        ButtonVariant::Default
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .size(ButtonSize::Small)
+                    .label(format!("第 {} 季 · {} 集", season.number, season.count))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_season(season_number, cx);
+                    }))
+            }))
+    });
+
+    let pager = (pages.len() > 1).then(|| {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(pages.iter().enumerate().map(|(index, (start, end))| {
+                Button::new(format!("page-{index}"))
+                    .variant(if index == page {
+                        ButtonVariant::Default
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .size(ButtonSize::XSmall)
+                    .label(format!("{start}–{end}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.episode_page = index;
+                        cx.notify();
+                    }))
+            }))
+    });
+
+    let mut cells = Vec::new();
+    for episode in from..=to {
+        cells.push(episode_cell(app, season, episode, cx));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(16.)).child("选集"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child(format!("已选 {selected} 集")),
+                ),
+        )
+        .children(season_tabs)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Button::new("preset-missing")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_preset(super::super::state::Preset::Missing, window, cx);
+                        }))
+                        .label("未入库"),
+                )
+                .child(
+                    Button::new("preset-all")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_preset(super::super::state::Preset::All, window, cx);
+                        }))
+                        .label("全部已播"),
+                )
+                .child(
+                    Button::new("preset-recent")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_preset(super::super::state::Preset::Recent, window, cx);
+                        }))
+                        .label("最近 20 集"),
+                )
+                .child(
+                    Button::new("preset-clear")
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_preset(super::super::state::Preset::Clear, window, cx);
+                        }))
+                        .label("清空"),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .w(px(148.))
+                        .child(TextField::new("range-input", &app.range_input).height(28.)),
+                ),
+        )
+        .children(app.selection_error.as_ref().map(|error| {
+            div()
+                .text_size(px(11.5))
+                .text_color(theme.status.danger)
+                .child(error.clone())
+        }))
+        .children(pager)
+        .child(div().flex().flex_wrap().gap(px(8.)).children(cells))
+        .child(legend(cx))
+}
+
+fn pages(season: &Season) -> Vec<(u32, u32)> {
+    let mut pages = Vec::new();
+    let mut start = 1;
+    while start <= season.count {
+        let end = (start + EPISODE_PAGE_SIZE as u32 - 1).min(season.count);
+        pages.push((start, end));
+        start = end + 1;
+    }
+    pages
+}
+
+fn episode_cell(
+    app: &StudioApp,
+    season: &Season,
+    episode: u32,
+    cx: &mut Context<StudioApp>,
+) -> gpui_kit::AnyElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let status = theme.status;
+    let state = season.state_of(episode);
+    let selected = app.selection.contains(&episode);
+
+    let (background, foreground) = match state {
+        EpisodeState::Unaired => (
+            gpui_kit::Hsla::from(gpui_kit::rgba(0x00000000)),
+            colors.muted_foreground,
+        ),
+        EpisodeState::InLibrary => (colors.secondary, colors.foreground),
+        EpisodeState::Running => (status.running_soft, status.running),
+        EpisodeState::Parked => (status.parked_soft, status.parked),
+        EpisodeState::Failed => (status.danger_soft, status.danger),
+        EpisodeState::Requested => (colors.surface, colors.foreground),
+    };
+    let (background, foreground) = if selected {
+        (status.accent, gpui_kit::white())
+    } else {
+        (background, foreground)
+    };
+    let episode_id = episode;
+
+    div()
+        .id(gpui_kit::ElementId::Name(format!("ep-{episode_id}").into()))
+        .on_click(
+            cx.listener(move |this, event: &ClickEvent, _: &mut Window, cx| {
+                this.toggle_episode(episode_id, event.modifiers().shift, cx);
+            }),
+        )
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(54.))
+        .h(px(44.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if selected {
+            status.accent
+        } else {
+            colors.border
+        })
+        .bg(background)
+        .text_size(px(12.5))
+        .text_color(foreground)
+        .when(state == EpisodeState::Unaired, |cell| cell.opacity(0.45))
+        .child(episode.to_string())
         .into_any_element()
 }
+
+fn legend(cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(16.))
+        .text_size(px(11.))
+        .text_color(theme.tokens.colors.muted_foreground)
+        .child("◻ 未点播   ● 已入库   ○ 点播中   ◐ 待选源   ✕ 失败   ◌ 未播出   ◼ 已选中")
+}
+
+fn cast_section(app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let cast = &media.credits.cast;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(16.)).child("演职员"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child(format!("{} 位", cast.len())),
+                )
+                .child(div().flex_1())
+                .children((!cast.is_empty()).then(|| {
+                    Button::new("cast-open")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::XSmall)
+                        .label("全部演职员")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(media) = this.current_media() else {
+                                return;
+                            };
+                            let media_id = media.id.clone();
+                            this.overlay = super::super::state::Overlay::Cast(media_id);
+                            cx.notify();
+                        }))
+                })),
+        )
+        .when(cast.is_empty(), |section| {
+            section.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(colors.muted_foreground)
+                    .child("没有演职员信息"),
+            )
+        })
+        .when(!cast.is_empty(), |section| {
+            section.child(
+                div()
+                    .flex()
+                    .gap(px(22.))
+                    .children(cast.iter().take(8).map(|person| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .w(px(88.))
+                            .child(avatar(&person.name, 64.))
+                            .child(div().text_size(px(12.)).child(person.name.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(colors.muted_foreground)
+                                    .child(person.role.clone()),
+                            )
+                    })),
+            )
+        })
+}
+
+/// 按姓名取色的圆形头像占位。
+pub fn avatar(name: &str, size: f32) -> impl IntoElement {
+    let mut hash: u32 = 0;
+    for character in name.chars() {
+        hash = hash.wrapping_mul(31).wrapping_add(character as u32);
+    }
+    let hue = (hash % 360) as f32;
+    let initial = name
+        .chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+
+    div()
+        .size(px(size))
+        .rounded_full()
+        .bg(gpui_kit::hsla(hue, 0.46, 0.46, 1.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(size * 0.38))
+        .text_color(gpui_kit::white())
+        .child(initial)
+}
+
+fn runs_section(app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let runs = app.runs_of(&media.id);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(16.)).child("运行"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child(format!("{} 次", runs.len())),
+                ),
+        )
+        .when(runs.is_empty(), |section| {
+            section.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(colors.muted_foreground)
+                    .child("还没有运行记录"),
+            )
+        })
+        .when(!runs.is_empty(), |section| {
+            section.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .children(runs.into_iter().map(|run| {
+                        let run_id = run.id.clone();
+                        div()
+                            .id(gpui_kit::ElementId::Name(format!("run-{run_id}").into()))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .w(px(300.))
+                            .p(px(12.))
+                            .rounded(theme.tokens.radius.md)
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.surface)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(div().text_size(px(12.5)).child(media.title.clone()))
+                                    .child(div().flex_1())
+                                    .children(Some(run_pill(run.status))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("{} · {}", run.episode_label(), run.message)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.overlay =
+                                    super::super::state::Overlay::RunDrawer(run_id.clone());
+                                cx.notify();
+                            }))
+                    })),
+            )
+        })
+}
+
+/// 记录一个未使用的导入，避免误删。
+#[allow(dead_code)]
+fn _assert_click_event(_: Option<&ClickEvent>, _: &mut Window) {}

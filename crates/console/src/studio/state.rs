@@ -126,6 +126,10 @@ pub struct StudioApp {
     pub query: String,
     /// 最近一条提示文案。
     pub notice: Option<String>,
+    /// 集号区间输入状态。
+    pub range_input: Entity<InputState>,
+    /// 集号区间的解析错误。
+    pub selection_error: Option<String>,
 }
 
 impl StudioApp {
@@ -147,6 +151,7 @@ impl StudioApp {
             state
         });
         let search_input = cx.new(|cx| InputState::new(window, cx));
+        let range_input = cx.new(|cx| InputState::new(window, cx));
 
         let mut following = HashSet::new();
         following.insert("m6".to_owned());
@@ -161,7 +166,7 @@ impl StudioApp {
             },
         );
 
-        Self {
+        let mut app = Self {
             theme: GuyuTheme::dark(),
             connected: false,
             connect: ConnectForm {
@@ -187,7 +192,49 @@ impl StudioApp {
             search_index: 0,
             query: String::new(),
             notice: None,
+            range_input,
+            selection_error: None,
+        };
+
+        cx.subscribe(
+            &app.range_input,
+            |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+                let text = app.range_input.read(cx).value().to_string();
+                match app.set_selection_from_text(&text) {
+                    Ok(()) => app.selection_error = None,
+                    Err(error) => app.selection_error = Some(error),
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &app.search_input,
+            |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+                app.query = app.search_input.read(cx).value().to_string();
+                app.search_index = 0;
+                cx.notify();
+            },
+        )
+        .detach();
+
+        for state in [
+            app.connect.server.clone(),
+            app.connect.key.clone(),
+            app.connect.name.clone(),
+        ] {
+            cx.subscribe(
+                &state,
+                |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+                    app.connect.status = None;
+                    cx.notify();
+                },
+            )
+            .detach();
         }
+
+        app
     }
 
     /// 切换深浅主题。
@@ -355,7 +402,7 @@ impl StudioApp {
     }
 
     /// 快捷选择：未入库 / 全部已播 / 最近 20 集 / 清空。
-    pub fn apply_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+    pub fn apply_preset(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
         let Some(media) = self.current_media() else {
             return;
         };
@@ -372,6 +419,14 @@ impl StudioApp {
             Preset::Clear => BTreeSet::new(),
         };
         self.last_episode = None;
+        self.selection_error = None;
+
+        let text =
+            super::model::format_episodes(&self.selection.iter().copied().collect::<Vec<_>>())
+                .replace('–', "-")
+                .replace('、', ",");
+        self.range_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
         cx.notify();
     }
 
@@ -444,6 +499,9 @@ impl StudioApp {
         }
 
         self.selection.clear();
+        self.selection_error = None;
+        self.range_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.route = Route::Runs;
         self.overlay = Overlay::None;
         self.toast(

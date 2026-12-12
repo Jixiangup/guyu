@@ -4,8 +4,9 @@
 //! [`gpui_kit::base::Button`]；本模块只负责变体、尺寸、颜色与悬停反馈，不重写交互。
 
 use gpui_kit::{
-    AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, Styled as _, Window, base::Button as BaseButton,
+    AnyElement, App, ClickEvent, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, Styled as _, Window,
+    base::Button as BaseButton,
 };
 
 use crate::theme::ActiveTheme as _;
@@ -57,7 +58,7 @@ pub struct Button {
     size: ButtonSize,
     disabled: bool,
     selected: bool,
-    on_click: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
 impl Button {
@@ -105,7 +106,12 @@ impl Button {
     }
 
     /// 设置激活回调。指针、Enter 与 Space 走同一个回调。
-    pub fn on_click(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+    ///
+    /// 直接用 `cx.listener(..)` 的返回值即可，无需再包一层。
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
     }
@@ -167,7 +173,7 @@ impl RenderOnce for Button {
         button = button.selected(self.selected);
 
         if let Some(handler) = self.on_click {
-            button = button.on_click(move |_, window, cx| handler(window, cx));
+            button = button.on_click(move |event, window, cx| handler(event, window, cx));
         }
 
         button
