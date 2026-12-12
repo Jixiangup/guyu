@@ -118,6 +118,8 @@ pub struct StudioApp {
     pub theme: GuyuTheme,
     /// 是否已连接宿主。
     pub connected: bool,
+    /// 是否还没有任何数据：真实宿主为空时界面显示空状态，而不是演示数据。
+    pub bootstrap_data: bool,
     /// 当前会话的客户端；连接成功后才有。
     pub client: Option<guyu_client::Client>,
     /// 当前连接的展示名与地址，用于顶栏与状态提示。
@@ -214,6 +216,7 @@ impl StudioApp {
         let mut app = Self {
             theme: GuyuTheme::dark(),
             connected: false,
+            bootstrap_data: false,
             client: None,
             connection: None,
             connect: ConnectForm {
@@ -837,12 +840,13 @@ impl StudioApp {
             this.update_in(cx, |app, window, cx| {
                 app.connect.busy = false;
                 match result {
-                    Ok(_) => {
+                    Ok(tasks) => {
                         app.connected = true;
                         app.route = Route::Theater;
                         app.client = Some(client);
                         app.connection = Some((display_name, server));
                         app.connect.status = None;
+                        app.apply_tasks(tasks);
 
                         let (width, height) =
                             super::login::app_window_size(super::platform::Platform::current());
@@ -860,6 +864,16 @@ impl StudioApp {
             .ok();
         })
         .detach();
+    }
+
+    /// 用宿主返回的任务替换界面数据。
+    ///
+    /// 宿主还没有媒体实体，这里先把任务聚合成媒体；等 `/api/v1/media/*` 就绪后
+    /// 只换这一处数据源。
+    pub fn apply_tasks(&mut self, tasks: Vec<guyu_api::TaskRow>) {
+        self.media = super::adapter::media_from_tasks(&tasks);
+        self.runs = super::adapter::runs_from_tasks(&tasks);
+        self.bootstrap_data = self.media.is_empty() && self.runs.is_empty();
     }
 
     /// 处理搜索命令：已打开则收起，未打开则打开。

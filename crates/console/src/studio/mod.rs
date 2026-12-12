@@ -3,6 +3,7 @@
 //! 这一层只依赖 `guyu-ui`、`guyu-client` 与 GPUI base，不依赖 `gpui-kit` 的
 //! styled component 层。旧的工作台界面在迁移完成前保留，完成后删除。
 
+pub mod adapter;
 pub mod fixtures;
 pub mod login;
 pub mod model;
@@ -78,9 +79,21 @@ pub fn run(cx: &mut App) {
     } else {
         login::window_size(platform)
     };
+    let origin = match std::env::var("GUYU_STUDIO_ORIGIN").ok().as_deref() {
+        Some(value) => {
+            let mut parts = value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<f32>().ok());
+            let x = parts.next().unwrap_or(40.);
+            let y = parts.next().unwrap_or(40.);
+            point(px(x), px(y))
+        }
+        None => point(px(40.), px(40.)),
+    };
+
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(40.), px(40.)),
+            origin,
             size: size(px(width), px(height)),
         })),
         titlebar: Some(TitlebarOptions {

@@ -12,7 +12,7 @@ use super::super::{
 };
 
 /// 渲染剧场首页。
-pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let following: Vec<&Media> = app
@@ -28,6 +28,18 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
         .filter(|media| media.needs_filling())
         .collect();
     let featured = featured_media(app);
+
+    if app.bootstrap_data {
+        return div()
+            .flex()
+            .flex_col()
+            .p(px(40.))
+            .child(
+                EmptyState::new("theater-empty", "片库里还没有东西")
+                    .description("在这台宿主上创建一次点播，入库的影片会出现在这里。"),
+            )
+            .into_any_element();
+    }
 
     let hero = featured.map(|media| {
         let featured_id = media.id.clone();
@@ -107,29 +119,38 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
             )
     });
 
-    div().flex().flex_col().min_h_full().children(hero).child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(40.))
-            .px(px(40.))
-            .py(px(36.))
-            .child(section(
-                "追更中",
-                format!("{} 部 · 新集自动入库", following.len()),
-                follow_strip(app, &following, cx),
-            ))
-            .child(section(
-                "待补齐",
-                format!("{} 部", filling.len()),
-                fill_strip(app, &filling, cx),
-            ))
-            .child(section(
-                "全部影片",
-                format!("{} 部", app.media.len()),
-                poster_wall(app, &app.media, cx),
-            )),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .children(hero)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(40.))
+                .px(px(40.))
+                .py(px(36.))
+                .when(!following.is_empty(), |page| {
+                    page.child(section(
+                        "追更中",
+                        format!("{} 部 · 新集自动入库", following.len()),
+                        follow_strip(app, &following, cx),
+                    ))
+                })
+                .when(!filling.is_empty(), |page| {
+                    page.child(section(
+                        "待补齐",
+                        format!("{} 部", filling.len()),
+                        fill_strip(app, &filling, cx),
+                    ))
+                })
+                .child(section(
+                    "全部影片",
+                    format!("{} 部", app.media.len()),
+                    poster_wall(app, &app.media, cx),
+                )),
+        )
+        .into_any_element()
 }
 
 fn section(title: &str, count: String, content: impl IntoElement) -> impl IntoElement {
@@ -238,12 +259,6 @@ fn fill_strip(
 ) -> gpui_kit::AnyElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
-
-    if filling.is_empty() {
-        return EmptyState::new("fill-empty", "没有需要补齐的剧")
-            .description("已播出的集都入库了")
-            .into_any_element();
-    }
 
     div()
         .flex()
