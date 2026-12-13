@@ -638,7 +638,8 @@ impl StudioApp {
     pub fn open_media(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let season = self
             .media(media_id)
-            .and_then(|media| media.seasons.first().map(|season| season.number))
+            // 打开详情时默认落在最新一季：多季剧进来就能看到当前集。
+            .and_then(|media| media.seasons.last().map(|season| season.number))
             .unwrap_or(1);
         self.route = Route::Detail {
             media_id: media_id.to_owned(),
@@ -1986,7 +1987,11 @@ impl StudioApp {
     pub fn create_key(&self, title: &str) -> String {
         let identity = self
             .selected_preview()
-            .map(|item| format!("{:?}:{}", item.kind, item.metadata.media_id))
+            .map(|item| {
+                // 季号也要进键：同名同版本的新一季是一个新请求，不能和旧季撞键。
+                let season = item.metadata.season.unwrap_or(0);
+                format!("{:?}:{}:{season}", item.kind, item.metadata.media_id)
+            })
             .unwrap_or_default();
         idempotency_key("studio-title", &[title, identity.as_str()])
     }
@@ -3330,9 +3335,14 @@ fn media_subtitle(media: &Media) -> String {
         parts.push(year.to_string());
     }
     parts.push(media.kind.label().to_owned());
-    // 多季剧按季分开入库：副标题写清是第几季，避免同名条目分不清。
-    if let Some(season) = media.seasons.first() {
-        parts.push(format!("第 {} 季", season.number));
+    // 一部剧可能已经入库多季：把所有季号列出来，避免同名条目分不清。
+    if !media.seasons.is_empty() {
+        let numbers: Vec<String> = media
+            .seasons
+            .iter()
+            .map(|season| season.number.to_string())
+            .collect();
+        parts.push(format!("第 {} 季", numbers.join("、")));
     }
     parts.join(" · ")
 }

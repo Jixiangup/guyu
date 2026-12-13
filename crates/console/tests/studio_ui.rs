@@ -1886,6 +1886,20 @@ async fn create_keys_differ_between_versions(cx: &mut TestAppContext) {
             let anime_key = app.create_key("武动乾坤");
 
             assert_ne!(tv_key, anime_key, "同名不同版本的幂等键不能相同");
+
+            // 同一部的不同季也是不同请求：季号要算进幂等键，否则第二季会撞上
+            // 第一季的键，被宿主按「同键不同请求」拒绝（409）。
+            if let PreviewState::Ready(items) = &mut app.preview {
+                items[1].metadata.season = Some(8);
+            }
+            let next_season_key = app.create_key("武动乾坤");
+            assert_ne!(
+                anime_key, next_season_key,
+                "同一版本的不同季必须得到不同的幂等键"
+            );
+            if let PreviewState::Ready(items) = &mut app.preview {
+                items[1].metadata.season = Some(3);
+            }
             assert!(
                 anime_key.bytes().all(|byte| byte.is_ascii_graphic()),
                 "幂等键只能是可见 ASCII：{anime_key}"

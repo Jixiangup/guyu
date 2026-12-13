@@ -19,6 +19,10 @@ use crate::state::TaskRecord;
 use guyu_api::{AiringInfo, AiringStatus, MediaKind, MediaRecord, SeasonRecord};
 
 /// 把任务记录聚合成媒体列表，按标题排序。
+///
+/// 聚合单位是「一部剧」而不是「一季」：同一部剧的多个季（每个季一个任务）
+/// 合并成一条媒体，`seasons` 里按季列出已播集。这样片库与详情页才能按季切换，
+/// 而不是每季各占一张海报。
 pub fn from_tasks(tasks: &[TaskRecord]) -> Vec<MediaRecord> {
     let mut groups: BTreeMap<String, Vec<&TaskRecord>> = BTreeMap::new();
     for task in tasks {
@@ -33,13 +37,12 @@ pub fn from_tasks(tasks: &[TaskRecord]) -> Vec<MediaRecord> {
     media
 }
 
-/// 聚合键：元数据的稳定 ID 优先，否则用片名与季。
+/// 聚合键：元数据的稳定 ID 优先，否则用片名。不再把季号拼进键里。
 fn group_key(task: &TaskRecord) -> String {
-    let season = task.req.season.unwrap_or(1);
     if !task.metadata.media_id.is_empty() {
-        return format!("{}#{season}", task.metadata.media_id);
+        return task.metadata.media_id.clone();
     }
-    format!("{}#{season}", normalize(&task.req.title))
+    normalize(&task.req.title)
 }
 
 fn normalize(title: &str) -> String {
@@ -48,43 +51,31 @@ fn normalize(title: &str) -> String {
 
 fn build(key: &str, tasks: &[&TaskRecord]) -> Option<MediaRecord> {
     let first = tasks.first()?;
-    let season_number = first.req.season.unwrap_or(1);
     let metadata = tasks
         .iter()
         .map(|task| &task.metadata)
         .find(|metadata| metadata.is_matched());
 
-    let mut aired: Vec<u32> = metadata
-        .map(|metadata| metadata.aired.clone())
-        .unwrap_or_default();
-    aired.sort_unstable();
-    aired.dedup();
-
-    // 已播集里最大的一集就是当前集数下界；元数据给出最新一集时以它为准。
-    let latest_aired = metadata
-        .and_then(|metadata| metadata.latest_aired)
-        .or_else(|| aired.last().copied());
-
-    let total_episodes = latest_aired.unwrap_or(0).max(aired.len() as u32);
-    let seasons = if !is_movie(first.req.kind) && total_episodes > 0 {
-        vec![SeasonRecord {
-            number: season_number,
-            total_episodes,
-            aired,
-        }]
-    } else {
+    let seasons = if is_movie(first.req.kind) {
         Vec::new()
+    } else {
+        merge_seasons(tasks)
     };
 
+    // 媒体级「更新到第几集」以最新的那一季为准；没有季信息时退回空。
+    let latest_season = seasons.last();
+    let latest_aired = latest_season.and_then(|season| season.aired.last().copied());
+    let total_episodes = latest_season.map(|season| season.total_episodes);
+
     let airing = AiringInfo {
-        // 元数据只给「更新到第几集」，没有完结标记；有最新一集就按连载中处理，
+        // 元数据只给「更新到第几集」，没有完结标记；有已播集就按连载中处理，
         // 由用户在界面上补充追更信息。等元数据源提供状态后替换这里。
         status: if latest_aired.is_some() {
             AiringStatus::Returning
         } else {
             AiringStatus::Ended
         },
-        total_episodes: latest_aired,
+        total_episodes,
         latest_aired,
         next_air_date: None,
     };
@@ -110,6 +101,34 @@ fn build(key: &str, tasks: &[&TaskRecord]) -> Option<MediaRecord> {
         airing,
         seasons,
     })
+}
+
+/// 按季合并任务：同一季的多个任务（分批点播）只留一条季记录，已播集取并集。
+fn merge_seasons(tasks: &[&TaskRecord]) -> Vec<SeasonRecord> {
+    let mut by_season: BTreeMap<u32, (Vec<u32>, Option<u32>)> = BTreeMap::new();
+    for task in tasks {
+        let number = task.req.season.unwrap_or(1);
+        let entry = by_season.entry(number).or_default();
+        if task.metadata.is_matched() {
+            entry.0.extend(task.metadata.aired.iter().copied());
+            entry.1 = entry.1.or(task.metadata.latest_aired);
+        }
+    }
+
+    by_season
+        .into_iter()
+        .filter_map(|(number, (mut aired, latest))| {
+            aired.sort_unstable();
+            aired.dedup();
+            // 已播集里最大的一集就是当前集数下界；元数据给出最新一集时以它为准。
+            let total_episodes = latest.unwrap_or(0).max(aired.len() as u32);
+            (total_episodes > 0).then_some(SeasonRecord {
+                number,
+                total_episodes,
+                aired,
+            })
+        })
+        .collect()
 }
 
 /// 电影没有季与集，也不参与追更。
