@@ -5,6 +5,8 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::time::Duration;
+
 use console::studio::{
     platform::{Platform, WindowControls},
     state::{
@@ -13,8 +15,8 @@ use console::studio::{
     },
 };
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
-    px, size, test::TestWindowExt as _,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext, WindowBounds, WindowOptions, point, px, size, test::TestWindowExt as _,
 };
 
 async fn open_studio(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<StudioApp>) {
@@ -1523,16 +1525,20 @@ async fn versions_already_in_the_theater_are_not_duplicated(cx: &mut TestAppCont
     let (_handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, _| {
-            // 演示数据里有「雾隐之城」（剧集，2024）。
+            // 演示数据里有「雾隐之城」（剧集，2024，第 1 季）。
             app.query = "雾隐之城".to_owned();
+            let mut tv = named_version("雾隐之城", 2024, "tv.jpg");
+            tv.season = Some(1);
+            let mut anime = named_version("雾隐之城", 2024, "anime.jpg");
+            anime.season = Some(1);
             app.preview = PreviewState::Ready(vec![
                 PreviewMatch {
                     kind: guyu_api::MediaKind::Tv,
-                    metadata: named_version("雾隐之城", 2024, "tv.jpg"),
+                    metadata: tv,
                 },
                 PreviewMatch {
                     kind: guyu_api::MediaKind::Anime,
-                    metadata: named_version("雾隐之城", 2024, "anime.jpg"),
+                    metadata: anime,
                 },
             ]);
 
@@ -1913,7 +1919,8 @@ async fn create_keys_differ_between_versions(cx: &mut TestAppContext) {
     });
 }
 
-/// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。#[gpui_kit::test]
+/// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。
+#[gpui_kit::test]
 async fn poster_tiles_are_real_buttons(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
@@ -1952,6 +1959,543 @@ async fn poster_tiles_are_real_buttons(cx: &mut TestAppContext) {
         }
     })
     .unwrap();
+}
+
+/// 指针移入海报卡时必须真的进入悬停状态，移出后复位；抬升动画以这个状态为目标值。
+#[gpui_kit::test]
+async fn hovering_a_poster_tracks_the_hovered_media(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    let (media_id, center) = cx
+        .update_window(handle, |_, window, cx| {
+            let media_id = app
+                .read(cx)
+                .media
+                .first()
+                .expect("演示数据至少有一部影片")
+                .id
+                .clone();
+            app.update(cx, |app, cx| {
+                app.connected = true;
+                app.route = Route::Library;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let id = format!("lib-{media_id}");
+            let bounds = window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .unwrap_or_else(|| panic!("海报卡 {id} 应可观察"))
+                .bounds();
+            (media_id, bounds.center())
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.simulate_mouse_move(center, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let hovered = cx.update(|cx| app.read(cx).hovered_media.clone());
+    assert_eq!(
+        hovered.as_deref(),
+        Some(media_id.as_str()),
+        "指针在海报卡上时应记录悬停媒体"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.simulate_mouse_move(point(px(1.), px(1.)), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let hovered = cx.update(|cx| app.read(cx).hovered_media.clone());
+    assert_eq!(hovered, None, "指针移出后悬停状态必须复位");
+}
+
+/// 运行泳道卡也要有独立的悬停目标；抬升动画以它为输入。
+#[gpui_kit::test]
+async fn hovering_a_run_card_tracks_the_hovered_run(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    let (run_id, center) = cx
+        .update_window(handle, |_, window, cx| {
+            let run_id = app
+                .read(cx)
+                .runs
+                .iter()
+                .find(|run| run.status.is_active())
+                .expect("演示数据至少有一条活动运行")
+                .id
+                .clone();
+            app.update(cx, |app, cx| {
+                app.connected = true;
+                app.route = Route::Runs;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let id = format!("lane-{run_id}");
+            let bounds = window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .unwrap_or_else(|| panic!("运行卡 {id} 应可观察"))
+                .bounds();
+            (run_id, bounds.center())
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.simulate_mouse_move(center, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let hovered = cx.update(|cx| app.read(cx).hovered_run.clone());
+    assert_eq!(
+        hovered.as_deref(),
+        Some(run_id.as_str()),
+        "指针在运行卡上时应记录悬停运行"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.simulate_mouse_move(point(px(1.), px(1.)), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let hovered = cx.update(|cx| app.read(cx).hovered_run.clone());
+    assert_eq!(hovered, None, "指针移出后运行悬停状态必须复位");
+}
+
+/// 集格子悬停要进入独立状态，选集本身不被悬停动画改变。
+#[gpui_kit::test]
+async fn hovering_an_episode_tracks_the_hovered_cell(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    let (season, center) = cx
+        .update_window(handle, |_, window, cx| {
+            let (media_id, season) = {
+                let app = app.read(cx);
+                let media = app.media.first().expect("演示数据至少有一部影片");
+                (
+                    media.id.clone(),
+                    media
+                        .first_season()
+                        .map(|season| season.number)
+                        .unwrap_or(1),
+                )
+            };
+            app.update(cx, |app, cx| {
+                app.connected = true;
+                app.route = Route::Detail { media_id, season };
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let bounds = window
+                .try_find(gpui_kit::ElementId::Name("ep-1".into()))
+                .expect("第一集格子应可观察")
+                .bounds();
+            (season, bounds.center())
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.simulate_mouse_move(center, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let hovered = cx.update(|cx| app.read(cx).hovered_episode);
+    assert_eq!(
+        hovered,
+        Some((season, 1)),
+        "指针在集格子上时应记录季号和集号"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.simulate_mouse_move(point(px(1.), px(1.)), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let hovered = cx.update(|cx| app.read(cx).hovered_episode);
+    assert_eq!(hovered, None, "指针移出后集格子悬停状态必须复位");
+}
+
+/// 追更卡和待补齐卡也必须是按钮，指针、Tab 和读屏都走同一条路径。
+#[gpui_kit::test]
+async fn follow_and_fill_rows_are_real_buttons(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    let fill_id = cx.update(|cx| {
+        app.read(cx)
+            .media
+            .iter()
+            .find(|media| media.needs_filling())
+            .map(|media| media.id.clone())
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Theater;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let mut ids = vec!["follow-m1".to_owned()];
+        if let Some(fill_id) = fill_id.as_ref() {
+            ids.push(format!("fill-{fill_id}"));
+        }
+        for id in ids {
+            let snapshot = window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .unwrap_or_else(|| panic!("{id} 应可观察"));
+            assert_eq!(
+                snapshot.role(),
+                Some(gpui_kit::Role::Button),
+                "{id} 必须是按钮"
+            );
+            let label = snapshot.label().unwrap_or_default();
+            assert!(
+                label.contains("打开"),
+                "{id} 的读屏名字要说明动作，实际：{label}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+/// 方案页只编辑宿主真实支持的单个默认方案：步骤可以上下移动、删除。
+#[gpui_kit::test]
+async fn plan_steps_can_be_reordered_and_removed(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Profiles;
+            app.profile = Some(guyu_api::Profile {
+                name: "默认".to_owned(),
+                steps: vec![
+                    guyu_api::ProfileStep::Extension("search-pansou".to_owned()),
+                    guyu_api::ProfileStep::Extension("transfer-quark".to_owned()),
+                ],
+            });
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let save = window
+            .try_find(gpui_kit::ElementId::Name("profile-save".into()))
+            .expect("保存按钮应可观察");
+        assert_eq!(
+            save.label().as_deref(),
+            Some("保存方案"),
+            "保存按钮要有可访问名字"
+        );
+        let up = window
+            .try_find(gpui_kit::ElementId::Name("profile-up-1".into()))
+            .expect("下移按钮应可观察");
+        assert_eq!(
+            up.label().as_deref(),
+            Some("上移第 2 步"),
+            "步骤按钮要带上位置"
+        );
+        window.click("profile-down-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let profile = app.read(cx).profile.clone().expect("方案应存在");
+        assert_eq!(
+            profile.steps,
+            vec![
+                guyu_api::ProfileStep::Extension("transfer-quark".to_owned()),
+                guyu_api::ProfileStep::Extension("search-pansou".to_owned()),
+            ],
+            "下移必须改变保存顺序"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("profile-remove-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let profile = app.read(cx).profile.clone().expect("方案应存在");
+        assert_eq!(
+            profile.steps,
+            vec![guyu_api::ProfileStep::Extension("search-pansou".to_owned())],
+            "删除只移除当前步骤"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("profile-save", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let error = app.read(cx).profile_error.clone().unwrap_or_default();
+        assert!(
+            error.contains("连接"),
+            "没有宿主时保存必须明确报错，实际：{error}"
+        );
+    });
+}
+
+/// 运行页的子导航能进入方案页并回来。
+#[gpui_kit::test]
+async fn profile_subnav_switches_between_runs_and_plan(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Runs;
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("subnav-profiles", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| app.read(cx).route.clone()),
+        Route::Profiles,
+        "子导航应进入方案页"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("subnav-runs", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| app.read(cx).route.clone()),
+        Route::Runs,
+        "子导航应回到运行页"
+    );
+}
+
+/// 关闭浮层后先保留快照，160ms 后再真正移除，才能播完退场动画。
+#[gpui_kit::test]
+async fn closing_an_overlay_keeps_a_snapshot_for_exit(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.overlay = Overlay::Search;
+            app.close_overlay(cx);
+        });
+    });
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(matches!(app.overlay, Overlay::None), "关闭后当前浮层应为空");
+        assert!(
+            matches!(app.closing_overlay, Some(Overlay::Search)),
+            "应保留一份退场快照"
+        );
+    });
+
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update(|cx| {
+        assert!(
+            app.read(cx).closing_overlay.is_none(),
+            "退场时间结束后应移除快照"
+        );
+    });
+}
+
+/// 拖拽落到某一行时按插入位置重排，而不是只交换。
+#[gpui_kit::test]
+async fn dragging_a_plan_step_reorders_it(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.profile = Some(guyu_api::Profile {
+                name: "默认".to_owned(),
+                steps: vec![
+                    guyu_api::ProfileStep::Extension("a".to_owned()),
+                    guyu_api::ProfileStep::Extension("b".to_owned()),
+                    guyu_api::ProfileStep::Extension("c".to_owned()),
+                ],
+            });
+            app.move_profile_step_to(0, 2);
+        });
+    });
+
+    cx.update(|cx| {
+        let profile = app.read(cx).profile.clone().expect("方案应存在");
+        assert_eq!(
+            profile.steps,
+            vec![
+                guyu_api::ProfileStep::Extension("b".to_owned()),
+                guyu_api::ProfileStep::Extension("c".to_owned()),
+                guyu_api::ProfileStep::Extension("a".to_owned()),
+            ],
+            "拖到末尾应把原步骤插到目标位置"
+        );
+    });
+}
+
+/// 指针拖动方案步骤要真的进入 GPUI drag 流程，并在目标行重排。
+///
+#[gpui_kit::test]
+async fn pointer_drag_reorders_a_plan_step(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Profiles;
+            app.profile = Some(guyu_api::Profile {
+                name: "默认".to_owned(),
+                steps: vec![
+                    guyu_api::ProfileStep::Extension("a".to_owned()),
+                    guyu_api::ProfileStep::Extension("b".to_owned()),
+                    guyu_api::ProfileStep::Extension("c".to_owned()),
+                ],
+            });
+            cx.notify();
+        });
+    });
+
+    let (start, end) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let handle_bounds = window
+                .try_find(gpui_kit::ElementId::Name("profile-drag-0".into()))
+                .expect("拖拽手柄应可观察")
+                .bounds();
+            let row_bounds = window
+                .try_find(gpui_kit::ElementId::Name("profile-step-1".into()))
+                .expect("目标步骤行应可观察")
+                .bounds();
+            (handle_bounds.center(), row_bounds.center())
+        })
+        .unwrap();
+
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    visual.simulate_mouse_move(start, None, Modifiers::default());
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        point(start.x + px(24.), start.y + px(24.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+
+    let profile = visual
+        .read(|cx| app.read(cx).profile.clone())
+        .expect("方案应存在");
+    assert_eq!(
+        profile.steps,
+        vec![
+            guyu_api::ProfileStep::Extension("b".to_owned()),
+            guyu_api::ProfileStep::Extension("a".to_owned()),
+            guyu_api::ProfileStep::Extension("c".to_owned()),
+        ],
+        "拖到第二行应把第一步插到第二行"
+    );
+}
+
+/// 方案名输入框要同步回 profile，保存时用的就是新名字。
+#[gpui_kit::test]
+async fn editing_profile_name_updates_the_profile(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Profiles;
+            app.profile = Some(guyu_api::Profile {
+                name: "默认".to_owned(),
+                steps: vec![guyu_api::ProfileStep::Extension("a".to_owned())],
+            });
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app.update(cx, |app, cx| {
+            app.profile_name_input
+                .update(cx, |state, cx| state.set_value("新方案名", window, cx));
+            app.save_profile(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let name = cx.update(|cx| {
+        app.read(cx)
+            .profile
+            .as_ref()
+            .map(|profile| profile.name.clone())
+    });
+    assert_eq!(name.as_deref(), Some("新方案名"), "方案名要写回 profile");
+}
+
+/// toast 五秒后自动进入退场并最终清空。
+#[gpui_kit::test]
+async fn toast_auto_dismisses_after_five_seconds(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.toast("自动消失的提示", window, cx));
+    })
+    .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.notice.is_none(), "5 秒后应开始退场");
+        assert!(app.closing_notice.is_some(), "退场快照应存在");
+    });
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(130));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(app.read(cx).closing_notice.is_none(), "退场结束应清空");
+    });
+}
+
+/// Esc 在没有浮层时应先关提示条，而不是被忽略。
+#[gpui_kit::test]
+async fn escape_dismisses_a_notice(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.notice = Some("试试按 Esc".to_owned());
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.dismiss(window, cx));
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(app.notice.is_none(), "Esc 应关闭提示条");
+        assert!(app.closing_notice.is_some(), "关闭后应有退场快照");
+    });
 }
 
 /// 在搜索框里打字必须真的驱动结果列表：这是「输入 → 列表」的端到端路径。

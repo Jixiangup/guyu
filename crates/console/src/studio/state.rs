@@ -12,7 +12,7 @@ use guyu_ui::GuyuTheme;
 
 use super::{
     fixtures,
-    model::{Media, MediaKind, Run, RunStatus},
+    model::{Media, MediaKind, Run, RunEventEntry, RunStatus},
 };
 
 /// 搜索台快捷键：macOS 用 Command，其余平台用 Control。
@@ -71,6 +71,8 @@ pub enum Route {
     },
     /// 运行页。
     Runs,
+    /// 方案编排：宿主当前只支持单个默认方案。
+    Profiles,
     /// 扩展：已安装列表、官方目录与离线安装。
     Extensions,
     /// 设置：宿主配置、外观与关于。
@@ -177,6 +179,14 @@ pub struct StudioApp {
     pub pending_session: Option<SessionPayload>,
     /// 扩展页数据：已安装扩展与官方目录。
     pub extensions: ExtensionsView,
+    /// 宿主当前的默认方案；`None` 表示还没读到或读取失败。
+    pub profile: Option<guyu_api::Profile>,
+    /// 默认方案是否正在保存。
+    pub profile_saving: bool,
+    /// 默认方案读取/保存失败的原因。
+    pub profile_error: Option<String>,
+    /// 当前方案拖拽的落点行下标。
+    pub profile_drop_target: Option<usize>,
     /// 正在编辑的扩展配置；`None` 表示没有打开配置弹层。
     pub extension_config: Option<ExtensionConfigEditor>,
     /// 正在编辑的扩展能力授权；`None` 表示没有打开授权弹层。
@@ -213,6 +223,8 @@ pub struct StudioApp {
     pub media: Vec<Media>,
     /// 全部运行。
     pub runs: Vec<Run>,
+    /// 最近收到的运行事件，按时间倒序；最多保留 30 条。
+    pub run_events: Vec<RunEventEntry>,
     /// 追更中的媒体 ID。
     pub following: HashSet<String>,
     /// 追更排期覆盖。
@@ -221,10 +233,16 @@ pub struct StudioApp {
     pub follow_draft: FollowSchedule,
     /// 追更时刻输入框，形如 `10:00`。
     pub follow_time_input: Entity<InputState>,
+    /// 方案名输入框。
+    pub profile_name_input: Entity<InputState>,
+    /// 主内容滚动区，用于拖拽到边缘时自动滚动。
+    pub studio_scroll: gpui_kit::ScrollHandle,
     /// 当前页面。
     pub route: Route,
     /// 当前浮层。
     pub overlay: Overlay,
+    /// 正在退场的浮层；`overlay` 已经是 `None` 时仍会保留 160ms 播退场动画。
+    pub closing_overlay: Option<Overlay>,
     /// 当前选中的集号。
     pub selection: BTreeSet<u32>,
     /// 上次点击的集号，用于 Shift 区间选择。
@@ -233,6 +251,12 @@ pub struct StudioApp {
     pub episode_page: usize,
     /// 片库类型过滤。
     pub kind_filter: Option<MediaKind>,
+    /// 当前指针悬停的媒体；海报卡的抬升动画据此决定目标值。
+    pub hovered_media: Option<String>,
+    /// 当前指针悬停的运行卡；泳道卡的抬升动画据此决定目标值。
+    pub hovered_run: Option<String>,
+    /// 当前指针悬停的集格子；`(季号, 集号)`，用于选集格子的悬停过渡。
+    pub hovered_episode: Option<(u32, u32)>,
     /// 搜索台输入状态。
     pub search_input: Entity<InputState>,
     /// 搜索台结果下标。
@@ -241,6 +265,8 @@ pub struct StudioApp {
     pub query: String,
     /// 最近一条提示文案。
     pub notice: Option<String>,
+    /// 正在退场的提示文案；`notice` 已空时仍保留 120ms。
+    pub closing_notice: Option<String>,
     /// 集号区间输入状态。
     pub range_input: Entity<InputState>,
     /// 集号区间的解析错误。
@@ -289,6 +315,7 @@ impl StudioApp {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索剧集、电影…"));
         let range_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 1-5,9"));
         let follow_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 10:00"));
+        let profile_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("方案名"));
 
         let demo = std::env::var_os("GUYU_STUDIO_DEMO").is_some();
         let (_media, _runs, following, schedules) = if demo {
@@ -340,6 +367,10 @@ impl StudioApp {
             demanding: None,
             pending_session: None,
             extensions: ExtensionsView::default(),
+            profile: None,
+            profile_saving: false,
+            profile_error: None,
+            profile_drop_target: None,
             extension_config: None,
             grant_editor: None,
             pending_action: None,
@@ -368,20 +399,28 @@ impl StudioApp {
             // 打开 `GUYU_STUDIO_DEMO` 时载入，避免把它当成真实数据看。
             media: Vec::new(),
             runs: Vec::new(),
+            run_events: Vec::new(),
             following,
             schedules,
             follow_draft: FollowSchedule::default(),
             follow_time_input,
+            profile_name_input,
+            studio_scroll: gpui_kit::ScrollHandle::new(),
             route: Route::Theater,
             overlay: Overlay::None,
+            closing_overlay: None,
             selection: BTreeSet::new(),
             last_episode: None,
             episode_page: 0,
             kind_filter: None,
+            hovered_media: None,
+            hovered_run: None,
+            hovered_episode: None,
             search_input,
             search_index: 0,
             query: String::new(),
             notice: None,
+            closing_notice: None,
             range_input,
             selection_error: None,
             focus_handle,
@@ -409,6 +448,7 @@ impl StudioApp {
             app.route = match route.as_str() {
                 "library" => Route::Library,
                 "runs" => Route::Runs,
+                "profiles" => Route::Profiles,
                 "extensions" => Route::Extensions,
                 "settings" => Route::Settings,
                 other if other.starts_with("detail:") => Route::Detail {
@@ -458,6 +498,19 @@ impl StudioApp {
                 // 输入停下后自动查一次数据源，让用户先看到匹配结果再决定点播。
                 app.schedule_preview(cx);
                 cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &app.profile_name_input,
+            |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+                let name = app.profile_name_input.read(cx).value().to_string();
+                if let Some(profile) = app.profile.as_mut() {
+                    profile.name = name;
+                    app.profile_error = None;
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -521,6 +574,7 @@ impl StudioApp {
             app.route = match route.as_str() {
                 "library" => Route::Library,
                 "runs" => Route::Runs,
+                "profiles" => Route::Profiles,
                 "extensions" => Route::Extensions,
                 "settings" => Route::Settings,
                 other if other.starts_with("detail:") => Route::Detail {
@@ -645,7 +699,7 @@ impl StudioApp {
             media_id: media_id.to_owned(),
             season,
         };
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.episode_page = 0;
         self.last_episode = None;
         self.reset_selection();
@@ -904,7 +958,7 @@ impl StudioApp {
                         // 详情页点播也会让宿主的媒体快照变化（集状态、入库数），顺手刷新。
                         app.refresh_media_soon(cx);
                         app.route = Route::Runs;
-                        app.overlay = Overlay::None;
+                        app.close_overlay(cx);
                         app.toast(
                             &if count > 1 {
                                 format!("已提交 {count} 个任务连续点播")
@@ -978,7 +1032,7 @@ impl StudioApp {
         self.follow_draft.time = (!time.is_empty()).then_some(time);
         let schedule = self.follow_draft.clone();
         self.set_following(media_id, true, Some(schedule), cx);
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -986,7 +1040,7 @@ impl StudioApp {
     /// 取消追更并关闭弹层。
     pub fn unfollow(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.set_following(media_id, false, None, cx);
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -1082,7 +1136,7 @@ impl StudioApp {
     /// 打开扩展页并刷新数据。
     pub fn open_extensions(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Extensions;
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.reload_extensions(cx);
         cx.notify();
     }
@@ -1090,7 +1144,7 @@ impl StudioApp {
     /// 打开设置页并读取宿主配置。
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.route = Route::Settings;
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.reload_settings(cx);
         cx.notify();
     }
@@ -1169,10 +1223,14 @@ impl StudioApp {
                     Ok(profile) => {
                         app.extensions.pipeline = profile_extension_names(&profile);
                         app.extensions.pipeline_error = None;
+                        app.profile = Some(profile);
+                        app.profile_error = None;
                     }
                     Err(error) => {
                         app.extensions.pipeline.clear();
                         app.extensions.pipeline_error = Some(describe_client_error(&error));
+                        app.profile = None;
+                        app.profile_error = Some(describe_client_error(&error));
                     }
                 }
                 cx.notify();
@@ -1602,7 +1660,7 @@ impl StudioApp {
                         editor.configured_secrets = status.configured_secrets;
                         editor.error = None;
                         app.notice = Some(format!("{label} 的配置已保存"));
-                        app.overlay = Overlay::None;
+                        app.close_overlay(cx);
                         app.extension_config = None;
                         // 地址类配置会成为 `http.fetch` 的可批准域名：保存后重新读声明，
                         // 授权弹层才能按新地址显示范围，否则批准永远被宿主判成空范围。
@@ -1878,7 +1936,7 @@ impl StudioApp {
                     Ok(saved) => {
                         app.extensions.grants.insert(extension.clone(), saved);
                         app.grant_editor = None;
-                        app.overlay = Overlay::None;
+                        app.close_overlay(cx);
                         app.notice = Some(format!("已更新 {label} 的能力授权"));
                         app.resume_pending(cx);
                     }
@@ -1900,7 +1958,7 @@ impl StudioApp {
     pub fn decline_grants(&mut self, cx: &mut Context<Self>) {
         self.grant_editor = None;
         self.pending_action = None;
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.notice = Some("已取消授权，操作未执行".to_owned());
         cx.notify();
     }
@@ -1932,7 +1990,7 @@ impl StudioApp {
     /// 关闭扩展配置弹层。
     pub fn close_extension_config(&mut self, cx: &mut Context<Self>) {
         self.extension_config = None;
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         // 从授权弹层跳来配置又直接退出时，挂起的操作一并放弃。
         self.pending_action = None;
         self.resume_after_reload = false;
@@ -1948,7 +2006,7 @@ impl StudioApp {
         };
         let extension = editor.extension.clone();
         self.grant_editor = None;
-        self.overlay = Overlay::None;
+        self.close_overlay(cx);
         self.open_extension_config(extension, window, cx);
     }
 
@@ -2076,7 +2134,7 @@ impl StudioApp {
                         // 剧场/片库只读本地快照，必须重新拉一次，否则「创建点播」后
                         // 剧场里没有这部片子。
                         app.refresh_media_soon(cx);
-                        app.overlay = Overlay::None;
+                        app.close_overlay(cx);
                         app.route = Route::Runs;
                         app.toast(&format!("已提交《{title}》"), window, cx);
                     }
@@ -2380,6 +2438,7 @@ impl StudioApp {
         let generation = self.event_generation + 1;
         self.event_generation = generation;
         self.events_live = true;
+        self.run_events.clear();
 
         cx.spawn(async move |this, cx| {
             let mut subscription = match client.subscribe_tasks().await {
@@ -2415,6 +2474,38 @@ impl StudioApp {
                                     super::adapter::apply_event_to_runs(&mut app.runs, &event);
                                 if applied {
                                     super::adapter::apply_runs_to_media(&mut app.media, &app.runs);
+                                    let entry =
+                                        app.runs.iter().find(|run| run.id == event.task_id).map(
+                                            |run| {
+                                                let title = app
+                                                    .media
+                                                    .iter()
+                                                    .find(|media| media.id == run.media_id)
+                                                    .map(|media| media.title.clone())
+                                                    .unwrap_or_else(|| "点播任务".to_owned());
+                                                RunEventEntry {
+                                                    run_id: event.task_id.clone(),
+                                                    title,
+                                                    message: event
+                                                        .message
+                                                        .clone()
+                                                        .or_else(|| event.error.clone())
+                                                        .unwrap_or_else(|| {
+                                                            run.status.label().to_owned()
+                                                        }),
+                                                    at: if run.updated_at.is_empty() {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        run.updated_at.clone()
+                                                    },
+                                                    status: run.status,
+                                                }
+                                            },
+                                        );
+                                    if let Some(entry) = entry {
+                                        app.run_events.insert(0, entry);
+                                        app.run_events.truncate(30);
+                                    }
                                     let status = app
                                         .runs
                                         .iter()
@@ -2511,6 +2602,27 @@ impl StudioApp {
         self.media = fixtures::media();
         self.runs = fixtures::runs();
         self.bootstrap_data = false;
+        self.run_events = self
+            .runs
+            .iter()
+            .take(6)
+            .map(|run| RunEventEntry {
+                run_id: run.id.clone(),
+                title: self
+                    .media
+                    .iter()
+                    .find(|media| media.id == run.media_id)
+                    .map(|media| media.title.clone())
+                    .unwrap_or_else(|| "点播任务".to_owned()),
+                message: if run.message.is_empty() {
+                    run.status.label().to_owned()
+                } else {
+                    run.message.clone()
+                },
+                at: run.updated_at.clone(),
+                status: run.status,
+            })
+            .collect();
 
         self.following.insert("m1".to_owned());
         self.following.insert("m6".to_owned());
@@ -2521,6 +2633,110 @@ impl StudioApp {
                 time: Some("18:00".to_owned()),
             },
         );
+    }
+
+    /// 方案步骤上移/下移。越界或没有方案时不做任何事。
+    pub fn move_profile_step(&mut self, index: usize, delta: isize) {
+        let Some(profile) = self.profile.as_mut() else {
+            return;
+        };
+        let Some(target) = index.checked_add_signed(delta) else {
+            return;
+        };
+        if target >= profile.steps.len() {
+            return;
+        }
+        profile.steps.swap(index, target);
+        self.profile_error = None;
+    }
+
+    /// 把步骤从 `from` 拖到 `to`（`to` 是插入位置）。
+    pub fn move_profile_step_to(&mut self, from: usize, to: usize) {
+        let Some(profile) = self.profile.as_mut() else {
+            return;
+        };
+        if from >= profile.steps.len() || from == to {
+            return;
+        }
+        let step = profile.steps.remove(from);
+        let target = to.min(profile.steps.len());
+        profile.steps.insert(target, step);
+        self.profile_error = None;
+    }
+
+    /// 删除方案步骤。
+    pub fn remove_profile_step(&mut self, index: usize) {
+        if let Some(profile) = self.profile.as_mut()
+            && index < profile.steps.len()
+        {
+            profile.steps.remove(index);
+            self.profile_error = None;
+        }
+    }
+
+    /// 在方案末尾追加一个扩展步骤。
+    pub fn add_profile_step(&mut self, extension: String) {
+        if let Some(profile) = self.profile.as_mut() {
+            profile
+                .steps
+                .push(guyu_api::ProfileStep::Extension(extension));
+            self.profile_error = None;
+        }
+    }
+
+    /// 保存默认方案。宿主会校验扩展存在性与端口兼容性。
+    pub fn save_profile(&mut self, cx: &mut Context<Self>) {
+        if let Some(profile) = self.profile.as_mut() {
+            let name = self.profile_name_input.read(cx).value().trim().to_owned();
+            if !name.is_empty() {
+                profile.name = name;
+            }
+        }
+        let Some(client) = self.client.clone() else {
+            self.profile_error = Some("还没有连接宿主，保存方案需要先连接。".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(profile) = self.profile.clone() else {
+            self.profile_error = Some("还没有读到宿主方案。".to_owned());
+            cx.notify();
+            return;
+        };
+        if profile.name.trim().is_empty() {
+            self.profile_error = Some("方案名不能为空。".to_owned());
+            cx.notify();
+            return;
+        }
+        if profile.steps.is_empty() {
+            self.profile_error = Some("方案至少要有一个步骤。".to_owned());
+            cx.notify();
+            return;
+        }
+
+        self.profile_saving = true;
+        self.profile_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = client.put_profile(&profile).await;
+            this.update(cx, |app, cx| {
+                app.profile_saving = false;
+                match result {
+                    Ok(saved) => {
+                        app.extensions.pipeline = profile_extension_names(&saved);
+                        app.extensions.pipeline_error = None;
+                        app.profile = Some(saved);
+                        app.profile_error = None;
+                        app.notice = Some("方案已保存".to_owned());
+                    }
+                    Err(error) => {
+                        app.profile_error = Some(describe_client_error(&error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 用宿主返回的任务替换界面数据。
@@ -2578,7 +2794,7 @@ impl StudioApp {
     /// 处理搜索命令：已打开则收起，未打开则打开。
     pub fn handle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, Overlay::Search) {
-            self.overlay = Overlay::None;
+            self.close_overlay(cx);
         } else {
             self.open_search(window, cx);
         }
@@ -2775,6 +2991,27 @@ impl StudioApp {
         cx.notify();
     }
 
+    /// 关闭当前浮层，并保留一份快照播 160ms 退场动画。
+    pub fn close_overlay(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        self.closing_overlay = Some(self.overlay.clone());
+        self.overlay = Overlay::None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(160))
+                .await;
+            this.update(cx, |app, cx| {
+                app.closing_overlay = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 收起浮层；没有浮层时退回剧场。纯状态转移，不碰窗口，便于单测覆盖。
     pub fn dismiss_layer(&mut self) -> bool {
         if !matches!(self.overlay, Overlay::None) {
@@ -2790,8 +3027,18 @@ impl StudioApp {
 
     /// 关闭最上层浮层，并把焦点还给根视图。
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, Overlay::None) {
+            self.close_overlay(cx);
+            self.focus_handle.focus(window, cx);
+            return;
+        }
+        if self.notice.is_some() {
+            self.dismiss_notice(cx);
+            self.focus_handle.focus(window, cx);
+            return;
+        }
         let dismissed_layer = self.dismiss_layer();
-        if dismissed_layer && matches!(self.overlay, Overlay::None) {
+        if dismissed_layer {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
@@ -2799,8 +3046,41 @@ impl StudioApp {
 
     /// 显示一条短提示。首版只记录到状态，界面在底部状态栏展示。
     pub fn toast(&mut self, message: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.notice = Some(message.to_owned());
+        let message = message.to_owned();
+        self.notice = Some(message.clone());
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            this.update(cx, |app, cx| {
+                if app.notice.as_deref() == Some(message.as_str()) {
+                    app.dismiss_notice(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 关闭提示条，并保留 120ms 播退场动画。
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.notice.take() else {
+            return;
+        };
+        self.closing_notice = Some(message);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            this.update(cx, |app, cx| {
+                app.closing_notice = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 

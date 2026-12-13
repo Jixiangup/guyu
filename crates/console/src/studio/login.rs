@@ -92,14 +92,17 @@ pub fn render(
         .child(field(
             "服务器地址",
             TextField::new("connect-server", &app.connect.server),
+            cx,
         ))
         .child(field(
             "API Key",
             TextField::new("connect-key", &app.connect.key),
+            cx,
         ))
         .child(field(
             "连接名称",
             TextField::new("connect-name", &app.connect.name),
+            cx,
         ))
         .child(
             div()
@@ -246,7 +249,8 @@ pub fn render(
         .into_any_element()
 }
 
-fn field(label: &str, field: impl IntoElement) -> impl IntoElement {
+fn field(label: &str, field: impl IntoElement, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let colors = cx.guyu_theme().tokens.colors;
     div()
         .flex()
         .flex_col()
@@ -254,7 +258,7 @@ fn field(label: &str, field: impl IntoElement) -> impl IntoElement {
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x86868f)))
+                .text_color(colors.muted_foreground)
                 .child(label.to_owned()),
         )
         .child(field)

@@ -1,10 +1,15 @@
 //! 片库：类型过滤 + 完整海报墙。
 
+use std::time::Duration;
+
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    Context, IntoElement, ParentElement as _, Styled as _, Window,
+    base::{Transition, transition},
+    div, px,
 };
-use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, EmptyState, PosterTile};
+use guyu_ui::{
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, EmptyState, PosterTile,
+};
 
 use super::super::{model::MediaKind, state::StudioApp};
 
@@ -18,7 +23,11 @@ pub const KINDS: [Option<MediaKind>; 5] = [
 ];
 
 /// 渲染片库。
-pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+pub fn render(
+    app: &StudioApp,
+    window: &mut Window,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let filtered: Vec<_> = app
@@ -72,44 +81,69 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                         }
                     })
                     .unwrap_or(0.);
-                let media_id = media.id.clone();
-                div()
-                    .id(gpui_kit::ElementId::Name(format!("lib-{media_id}").into()))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .w(px(158.))
+                let card_id = format!("lib-{}", media.id);
+                let open_id = media.id.clone();
+                let hover_id = media.id.clone();
+                let app_entity = cx.entity();
+                let hovered = app.hovered_media.as_deref() == Some(media.id.as_str());
+                let hover_progress = transition(
+                    ("library-hover", media.id.clone()),
+                    if hovered { 1. } else { 0. },
+                    Transition::new(Duration::from_millis(180)),
+                    window,
+                    cx,
+                );
+                let description = media.first_season().map_or_else(
+                    || format!("{} · 已入库 {}", media.kind.label(), media.library_total()),
+                    |season| {
+                        format!(
+                            "{} · 已入库 {}/{} 集",
+                            media.kind.label(),
+                            season.library_count(),
+                            season.aired.len()
+                        )
+                    },
+                );
+
+                let card = CardButton::new(card_id, format!("打开 {}", media.title))
+                    .description(description.clone())
+                    .on_hover(move |is_hovered, _, cx| {
+                        let hover_id = hover_id.clone();
+                        app_entity.update(cx, |this, cx| {
+                            if *is_hovered {
+                                this.hovered_media = Some(hover_id.clone());
+                            } else if this.hovered_media.as_deref() == Some(hover_id.as_str()) {
+                                this.hovered_media = None;
+                            }
+                            cx.notify();
+                        });
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_media(&media_id, window, cx);
+                        this.open_media(&open_id, window, cx);
                     }))
                     .child(
-                        PosterTile::new(media.title.clone(), 158.)
-                            .progress(progress)
-                            .poster_opt(media.poster_url.clone()),
-                    )
-                    .child(div().text_size(px(13.)).child(media.title.clone()))
-                    .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(colors.muted_foreground)
-                            .child(media.first_season().map_or_else(
-                                || {
-                                    format!(
-                                        "{} · 已入库 {}",
-                                        media.kind.label(),
-                                        media.library_total()
-                                    )
-                                },
-                                |season| {
-                                    format!(
-                                        "{} · 已入库 {}/{} 集",
-                                        media.kind.label(),
-                                        season.library_count(),
-                                        season.aired.len()
-                                    )
-                                },
-                            )),
-                    )
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .w(px(158.))
+                            .cursor_pointer()
+                            .child(
+                                PosterTile::new(media.title.clone(), 158.)
+                                    .progress(progress)
+                                    .hover_progress(hover_progress)
+                                    .poster_opt(media.poster_url.clone()),
+                            )
+                            .child(div().text_size(px(13.)).child(media.title.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted_foreground)
+                                    .child(description),
+                            ),
+                    );
+
+                card
             }))
             .into_any_element()
     };

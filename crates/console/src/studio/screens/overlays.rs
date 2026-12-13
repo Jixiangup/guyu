@@ -1,9 +1,12 @@
 //! 浮层：搜索台、运行抽屉、演职员、简介、追更设置。
 
+use std::time::Duration;
+
+use gpui_kit::base::animation::ease_out_cubic;
 use gpui_kit::{
-    ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, ClickEvent, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, Pill, PillTone, Spinner,
@@ -20,7 +23,12 @@ use super::{
 };
 
 /// 渲染当前浮层。
-pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -> impl IntoElement {
+pub fn render(
+    app: &StudioApp,
+    overlay: &Overlay,
+    closing: bool,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let backdrop = gpui_kit::Hsla::from(gpui_kit::rgba(0x05050ad0));
 
@@ -35,6 +43,37 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         Overlay::None => div().child("").into_any_element(),
     };
 
+    let panel = div()
+        .id("overlay-panel")
+        .flex()
+        .flex_col()
+        .rounded(theme.tokens.radius.lg)
+        .border_1()
+        .border_color(theme.tokens.colors.border)
+        .bg(theme.tokens.colors.surface)
+        .shadow_lg()
+        // 面板内的点击不再冒泡到背景，否则点输入框会把浮层关掉。
+        .on_click(cx.listener(|_, _, _, cx| {
+            cx.stop_propagation();
+        }))
+        .child(content);
+
+    let panel = if closing { panel.occlude() } else { panel };
+
+    let panel = if closing {
+        panel.with_animation(
+            "overlay-panel-out",
+            Animation::new(Duration::from_millis(160)).with_easing(ease_out_cubic),
+            |panel, progress| panel.opacity(1. - progress).mt(px(6. * progress)),
+        )
+    } else {
+        panel.with_animation(
+            "overlay-panel-in",
+            Animation::new(Duration::from_millis(160)).with_easing(ease_out_cubic),
+            |panel, progress| panel.opacity(progress).mt(px(6. * (1. - progress))),
+        )
+    };
+
     div()
         .absolute()
         .inset_0()
@@ -44,26 +83,11 @@ pub fn render(app: &StudioApp, overlay: &Overlay, cx: &mut Context<StudioApp>) -
         .pt(px(90.))
         .bg(backdrop)
         .id("overlay-backdrop")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.overlay = Overlay::None;
-            cx.notify();
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.focus_handle.focus(window, cx);
+            this.close_overlay(cx);
         }))
-        .child(
-            div()
-                .id("overlay-panel")
-                .flex()
-                .flex_col()
-                .rounded(theme.tokens.radius.lg)
-                .border_1()
-                .border_color(theme.tokens.colors.border)
-                .bg(theme.tokens.colors.surface)
-                .shadow_lg()
-                // 面板内的点击不再冒泡到背景，否则点输入框会把浮层关掉。
-                .on_click(cx.listener(|_, _, _, cx| {
-                    cx.stop_propagation();
-                }))
-                .child(content),
-        )
+        .child(panel)
 }
 
 /// 搜索行的缩略图：有海报就显示海报，否则退回标题首字占位。
@@ -687,8 +711,7 @@ fn follow_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -
                         .size(ButtonSize::XSmall)
                         .label("关闭")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.overlay = Overlay::None;
-                            cx.notify();
+                            this.close_overlay(cx);
                         })),
                 ),
         )

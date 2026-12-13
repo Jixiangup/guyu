@@ -1,8 +1,14 @@
 //! 剧场首页：主视觉 + 追更中 + 待补齐 + 全部影片。
 
+use std::time::Duration;
+
+use gpui_kit::base::animation::Lerp;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Context, IntoElement, ParentElement as _, Styled as _, Window,
+    base::{Transition, transition},
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use guyu_ui::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, EmptyState, PosterTile,
@@ -14,7 +20,11 @@ use super::super::{
 };
 
 /// 渲染剧场首页。
-pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElement {
+pub fn render(
+    app: &StudioApp,
+    window: &mut Window,
+    cx: &mut Context<StudioApp>,
+) -> gpui_kit::AnyElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let following: Vec<&Media> = app
@@ -163,20 +173,20 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> gpui_kit::AnyElem
                     page.child(section(
                         "追更中",
                         format!("{} 部 · 新集自动入库", following.len()),
-                        follow_strip(app, &following, cx),
+                        follow_strip(app, &following, window, cx),
                     ))
                 })
                 .when(!filling.is_empty(), |page| {
                     page.child(section(
                         "待补齐",
                         format!("{} 部", filling.len()),
-                        fill_strip(app, &filling, cx),
+                        fill_strip(app, &filling, window, cx),
                     ))
                 })
                 .child(section(
                     "全部影片",
                     format!("{} 部", app.media.len()),
-                    poster_wall(app, &app.media, cx),
+                    poster_wall(app, &app.media, window, cx),
                 )),
         )
         .into_any_element()
@@ -209,6 +219,7 @@ fn featured_media(app: &StudioApp) -> Option<&Media> {
 fn follow_strip(
     app: &StudioApp,
     following: &[&Media],
+    window: &mut Window,
     cx: &mut Context<StudioApp>,
 ) -> impl IntoElement {
     let theme = cx.guyu_theme();
@@ -241,53 +252,82 @@ fn follow_strip(
                 .unwrap_or_else(|| "下集时间未定".to_owned());
 
             let media_id = media.id.clone();
-            div()
-                .id(gpui_kit::ElementId::Name(
-                    format!("follow-{media_id}").into(),
-                ))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .w(px(320.))
-                .p(px(12.))
-                .rounded(theme.tokens.radius.md)
-                .border_1()
-                .border_color(colors.border)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_media(&media_id, window, cx);
-                }))
-                .child(
-                    PosterTile::new(media.title.clone(), 42.)
-                        .radius(7.)
-                        .poster_opt(media.poster_url.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .flex_1()
-                        .child(div().text_size(px(13.)).child(media.title.clone()))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(colors.muted_foreground)
-                                .child(next),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.status.accent)
-                        .child("追更中"),
-                )
+            let hover_id = media.id.clone();
+            let app_entity = cx.entity();
+            let hovered = app.hovered_media.as_deref() == Some(media.id.as_str());
+            let hover_progress = transition(
+                ("follow-hover", media.id.clone()),
+                if hovered { 1. } else { 0. },
+                Transition::new(Duration::from_millis(150)),
+                window,
+                cx,
+            );
+            CardButton::new(
+                format!("follow-{media_id}"),
+                format!("打开 {}", media.title),
+            )
+            .description(next.clone())
+            .on_hover(move |is_hovered, _, cx| {
+                let hover_id = hover_id.clone();
+                app_entity.update(cx, |this, cx| {
+                    if *is_hovered {
+                        this.hovered_media = Some(hover_id.clone());
+                    } else if this.hovered_media.as_deref() == Some(hover_id.as_str()) {
+                        this.hovered_media = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .bg(colors.surface.lerp(&colors.secondary, hover_progress))
+            .border_color(
+                colors
+                    .border
+                    .lerp(&colors.foreground.opacity(0.16), hover_progress),
+            )
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .w(px(320.))
+            .p(px(12.))
+            .rounded(theme.tokens.radius.md)
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_media(&media_id, window, cx);
+            }))
+            .child(
+                PosterTile::new(media.title.clone(), 42.)
+                    .radius(7.)
+                    .poster_opt(media.poster_url.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .flex_1()
+                    .child(div().text_size(px(13.)).child(media.title.clone()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.muted_foreground)
+                            .child(next),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.status.accent)
+                    .child("追更中"),
+            )
         }))
         .into_any_element()
 }
 
 fn fill_strip(
-    _app: &StudioApp,
+    app: &StudioApp,
     filling: &[&Media],
+    window: &mut Window,
     cx: &mut Context<StudioApp>,
 ) -> gpui_kit::AnyElement {
     let theme = cx.guyu_theme();
@@ -308,8 +348,35 @@ fn fill_strip(
             };
 
             let media_id = media.id.clone();
-            div()
-                .id(gpui_kit::ElementId::Name(format!("fill-{media_id}").into()))
+            let hover_id = media.id.clone();
+            let app_entity = cx.entity();
+            let hovered = app.hovered_media.as_deref() == Some(media.id.as_str());
+            let hover_progress = transition(
+                ("fill-hover", media.id.clone()),
+                if hovered { 1. } else { 0. },
+                Transition::new(Duration::from_millis(150)),
+                window,
+                cx,
+            );
+            CardButton::new(format!("fill-{media_id}"), format!("打开 {}", media.title))
+                .description(note.clone())
+                .on_hover(move |is_hovered, _, cx| {
+                    let hover_id = hover_id.clone();
+                    app_entity.update(cx, |this, cx| {
+                        if *is_hovered {
+                            this.hovered_media = Some(hover_id.clone());
+                        } else if this.hovered_media.as_deref() == Some(hover_id.as_str()) {
+                            this.hovered_media = None;
+                        }
+                        cx.notify();
+                    });
+                })
+                .bg(colors.surface.lerp(&colors.secondary, hover_progress))
+                .border_color(
+                    colors
+                        .border
+                        .lerp(&colors.foreground.opacity(0.16), hover_progress),
+                )
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -317,7 +384,7 @@ fn fill_strip(
                 .p(px(12.))
                 .rounded(theme.tokens.radius.md)
                 .border_1()
-                .border_color(colors.border)
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_media(&media_id, window, cx);
                 }))
@@ -344,7 +411,12 @@ fn fill_strip(
         .into_any_element()
 }
 
-fn poster_wall(app: &StudioApp, media: &[Media], cx: &mut Context<StudioApp>) -> impl IntoElement {
+fn poster_wall(
+    app: &StudioApp,
+    media: &[Media],
+    window: &mut Window,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_wrap()
@@ -374,36 +446,59 @@ fn poster_wall(app: &StudioApp, media: &[Media], cx: &mut Context<StudioApp>) ->
                 "未点播"
             };
 
-            let media_id = media.id.clone();
-            // 用真正的按钮承载交互：指针、Tab、Enter 与读屏激活都走同一条路径。
-            CardButton::new(
-                format!("poster-{media_id}"),
-                format!("打开 {}", media.title),
-            )
-            .description(format!("{} · {}", media.kind.label(), badge))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_media(&media_id, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .w(px(158.))
-                    .child(
-                        PosterTile::new(media.title.clone(), 158.)
-                            .badge(badge)
-                            .progress(progress)
-                            .poster_opt(media.poster_url.clone()),
-                    )
-                    .child(div().text_size(px(13.)).child(media.title.clone()))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x86868f)))
-                            .child(media.kind.label()),
-                    ),
-            )
+            let card_id = format!("poster-{}", media.id);
+            let open_id = media.id.clone();
+            let hover_id = media.id.clone();
+            let app_entity = cx.entity();
+            let hovered = app.hovered_media.as_deref() == Some(media.id.as_str());
+            let hover_progress = transition(
+                ("theater-hover", media.id.clone()),
+                if hovered { 1. } else { 0. },
+                Transition::new(Duration::from_millis(180)),
+                window,
+                cx,
+            );
+
+            let card = CardButton::new(card_id, format!("打开 {}", media.title))
+                .description(format!("{} · {}", media.kind.label(), badge))
+                .on_hover(move |is_hovered, _, cx| {
+                    let hover_id = hover_id.clone();
+                    app_entity.update(cx, |this, cx| {
+                        if *is_hovered {
+                            this.hovered_media = Some(hover_id.clone());
+                        } else if this.hovered_media.as_deref() == Some(hover_id.as_str()) {
+                            this.hovered_media = None;
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_media(&open_id, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .w(px(158.))
+                        .cursor_pointer()
+                        .child(
+                            PosterTile::new(media.title.clone(), 158.)
+                                .badge(badge)
+                                .progress(progress)
+                                .hover_progress(hover_progress)
+                                .poster_opt(media.poster_url.clone()),
+                        )
+                        .child(div().text_size(px(13.)).child(media.title.clone()))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(gpui_kit::Hsla::from(gpui_kit::rgb(0x86868f)))
+                                .child(media.kind.label()),
+                        ),
+                );
+
+            card
         }))
         .into_any_element()
 }

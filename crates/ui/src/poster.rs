@@ -4,7 +4,7 @@
 //! 可见，不会出现空白格子。
 
 use gpui_kit::{
-    App, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
+    App, BoxShadow, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
     StyledImage as _, Window, div, hsla, linear_color_stop, linear_gradient, px,
 };
 
@@ -28,6 +28,7 @@ pub struct PosterTile {
     progress: Option<f32>,
     badge: Option<SharedString>,
     poster_url: Option<SharedString>,
+    hover_progress: f32,
 }
 
 impl PosterTile {
@@ -40,6 +41,7 @@ impl PosterTile {
             progress: None,
             badge: None,
             poster_url: None,
+            hover_progress: 0.,
         }
     }
 
@@ -72,6 +74,12 @@ impl PosterTile {
     /// 左上角的状态文字，例如「已入库」「连载中」。
     pub fn badge(mut self, badge: impl Into<SharedString>) -> Self {
         self.badge = Some(badge.into());
+        self
+    }
+
+    /// 指针悬停进度 0–1：抬升海报、加投影并显示「查看」提示。
+    pub fn hover_progress(mut self, progress: f32) -> Self {
+        self.hover_progress = progress.clamp(0., 1.);
         self
     }
 }
@@ -165,6 +173,36 @@ impl RenderOnce for PosterTile {
             );
         }
 
-        tile
+        if self.hover_progress > 0.001 {
+            tile = tile.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .h(px(20.))
+                    .px(px(7.))
+                    .rounded_full()
+                    .bg(Hsla::from(gpui_kit::rgba(0x0c0c10c4)))
+                    .text_size(px(9.5))
+                    .text_color(gpui_kit::white())
+                    .opacity(self.hover_progress)
+                    .child("查看"),
+            );
+        }
+
+        let lift = 4. * self.hover_progress;
+        let mut frame = div().relative().top(px(-lift)).rounded(px(self.radius));
+        if self.hover_progress > 0.001 {
+            frame.style().box_shadow = Some(vec![
+                BoxShadow::new(
+                    px(0.),
+                    px(10. * self.hover_progress),
+                    hsla(0., 0., 0., 0.24 * self.hover_progress),
+                )
+                .blur_radius(px(24. * self.hover_progress))
+                .spread_radius(px(0.)),
+            ]);
+        }
+        frame.child(tile)
     }
 }

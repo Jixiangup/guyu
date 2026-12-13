@@ -4,8 +4,9 @@
 //! 全部由 [`Platform`] 在运行时决定。
 
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use guyu_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, Pill, PillTone};
 
@@ -16,16 +17,21 @@ use super::{
 };
 
 /// 渲染已连接状态下的应用外壳。
-pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+pub fn render(
+    app: &StudioApp,
+    window: &mut Window,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let platform = Platform::current();
 
     let body = match &app.route {
-        Route::Theater => screens::theater::render(app, cx).into_any_element(),
-        Route::Library => screens::library::render(app, cx).into_any_element(),
-        Route::Detail { .. } => screens::detail::render(app, cx).into_any_element(),
-        Route::Runs => screens::runs::render(app, cx).into_any_element(),
+        Route::Theater => screens::theater::render(app, window, cx).into_any_element(),
+        Route::Library => screens::library::render(app, window, cx).into_any_element(),
+        Route::Detail { .. } => screens::detail::render(app, window, cx).into_any_element(),
+        Route::Runs => screens::runs::render(app, window, cx).into_any_element(),
+        Route::Profiles => screens::profiles::render(app, window, cx).into_any_element(),
         Route::Extensions => screens::extensions::render(app, cx).into_any_element(),
         Route::Settings => screens::settings::render(app, cx).into_any_element(),
     };
@@ -46,49 +52,72 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .id("studio-scroll")
                 .flex_1()
                 .min_h_0()
+                .track_scroll(&app.studio_scroll)
                 .overflow_y_scroll()
                 // 宽屏时内容居中并限宽，避免版面被拉散。
-                .child(div().w_full().max_w(px(1560.)).mx_auto().child(body)),
+                .child(div().w_full().max_w(px(1440.)).mx_auto().child(body)),
         )
-        .children(overlay_layer(app, cx))
+        .children(overlay_layer(app, window, cx))
 }
 
 /// 顶部提示条：显示最近一次操作结果或错误，可手动关闭。
 fn notice_bar(app: &StudioApp, cx: &mut Context<StudioApp>) -> Option<impl IntoElement> {
-    let message = app.notice.clone()?;
+    let (message, closing) = match (&app.notice, &app.closing_notice) {
+        (Some(message), _) => (message.clone(), false),
+        (None, Some(message)) => (message.clone(), true),
+        (None, None) => return None,
+    };
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
 
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .flex_shrink_0()
-            .px(px(20.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(colors.border)
-            .bg(colors.surface)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(theme.status.accent)
-                    .child(message),
-            )
-            .child(
-                Button::new("notice-dismiss")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::XSmall)
-                    .label("知道了")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    })),
+    let bar = div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .flex_shrink_0()
+        .px(px(20.))
+        .py(px(10.))
+        .border_b_1()
+        .border_color(colors.border)
+        .bg(colors.surface)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(theme.status.accent)
+                .child(message),
+        )
+        .child(
+            Button::new("notice-dismiss")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::XSmall)
+                .label("知道了")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.dismiss_notice(cx);
+                })),
+        );
+
+    if closing {
+        Some(
+            bar.with_animation(
+                "notice-out",
+                Animation::new(std::time::Duration::from_millis(120))
+                    .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                |bar, progress| bar.opacity(1. - progress).mt(px(4. * progress)),
             ),
-    )
+        )
+    } else {
+        Some(
+            bar.with_animation(
+                "notice-in",
+                Animation::new(std::time::Duration::from_millis(120))
+                    .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                |bar, progress| bar.opacity(progress).mt(px(-4. * (1. - progress))),
+            ),
+        )
+    }
 }
 
 /// 标题栏：桌面端把品牌、导航、操作与窗口控件放在同一条 52px 横条上。
@@ -364,7 +393,7 @@ fn round_button(
 fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
-    let current = matches!(&app.route, Route::Runs);
+    let current = matches!(&app.route, Route::Runs | Route::Profiles);
 
     div()
         .flex()
@@ -383,9 +412,10 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 .size(ButtonSize::XSmall)
                 .selected(!current)
                 .label("剧场")
+                .accessibility_label("剧场")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.route = Route::Theater;
-                    this.overlay = Overlay::None;
+                    this.close_overlay(cx);
                     // 剧场只读本地媒体快照：切回来时重新读一次，别让新建的点播缺席。
                     this.refresh_media(cx);
                     cx.notify();
@@ -401,18 +431,30 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 .size(ButtonSize::XSmall)
                 .selected(current)
                 .label("运行")
+                .accessibility_label("运行")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.route = Route::Runs;
-                    this.overlay = Overlay::None;
+                    this.close_overlay(cx);
                     cx.notify();
                 })),
         )
 }
 
-fn overlay_layer(app: &StudioApp, cx: &mut Context<StudioApp>) -> Option<impl IntoElement> {
+fn overlay_layer(
+    app: &StudioApp,
+    window: &mut Window,
+    cx: &mut Context<StudioApp>,
+) -> Option<impl IntoElement> {
+    // 退场期间把焦点拉回根视图，避免键盘继续停在正在消失的浮层里。
+    if app.closing_overlay.is_some() {
+        app.focus_handle.focus(window, cx);
+    }
     match &app.overlay {
-        Overlay::None => None,
-        other => Some(screens::overlays::render(app, other, cx)),
+        Overlay::None => app
+            .closing_overlay
+            .as_ref()
+            .map(|closing| screens::overlays::render(app, closing, true, cx)),
+        other => Some(screens::overlays::render(app, other, false, cx)),
     }
 }
 

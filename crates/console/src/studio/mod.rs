@@ -48,7 +48,7 @@ impl Render for StudioApp {
         }
         let platform = Platform::current();
         let body = if self.connected {
-            shell::render(self, cx).into_any_element()
+            shell::render(self, window, cx).into_any_element()
         } else {
             login::render(self, platform, cx).into_any_element()
         };
@@ -60,6 +60,12 @@ impl Render for StudioApp {
             .h_full()
             .track_focus(&self.focus_handle)
             .key_context("Studio")
+            .on_key_down(cx.listener(|this, _: &gpui_kit::KeyDownEvent, _, cx| {
+                // 退场快照期间不再接受键盘操作，避免焦点落回正在消失的控件。
+                if this.closing_overlay.is_some() || this.closing_notice.is_some() {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &state::StudioSearch, window, cx| {
                 this.handle_search(window, cx);
             }))

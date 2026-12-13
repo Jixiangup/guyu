@@ -1,8 +1,14 @@
 //! 媒体详情：档案头 + 选集 + 演职员 + 运行历史。
 
+use std::time::Duration;
+
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window,
+    base::{Transition, transition},
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use guyu_ui::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, EmptyState, PosterTile,
@@ -16,7 +22,11 @@ use super::super::{
 };
 
 /// 渲染媒体详情。
-pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+pub fn render(
+    app: &StudioApp,
+    window: &mut Window,
+    cx: &mut Context<StudioApp>,
+) -> impl IntoElement {
     let Some(media) = app.current_media() else {
         return EmptyState::new("detail-missing", "没有找到这部媒体")
             .description("它可能已经被删除")
@@ -38,7 +48,7 @@ pub fn render(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .gap(px(34.))
                 .px(px(40.))
                 .py(px(28.))
-                .child(selection(app, media, season, cx))
+                .child(selection(app, media, season, window, cx))
                 .child(cast_section(app, media, cx))
                 .child(runs_section(app, media, cx)),
         )
@@ -327,6 +337,7 @@ fn selection(
     app: &StudioApp,
     media: &Media,
     season: &Season,
+    window: &mut Window,
     cx: &mut Context<StudioApp>,
 ) -> impl IntoElement {
     let theme = cx.guyu_theme();
@@ -382,7 +393,7 @@ fn selection(
 
     let mut cells = Vec::new();
     for episode in from..=to {
-        cells.push(episode_cell(app, season, episode, cx));
+        cells.push(episode_cell(app, season, episode, window, cx));
     }
 
     div()
@@ -478,6 +489,7 @@ fn episode_cell(
     app: &StudioApp,
     season: &Season,
     episode: u32,
+    window: &mut Window,
     cx: &mut Context<StudioApp>,
 ) -> gpui_kit::AnyElement {
     let theme = cx.guyu_theme();
@@ -503,6 +515,16 @@ fn episode_cell(
         (background, foreground)
     };
     let episode_id = episode;
+    let season_number = season.number;
+    let hovered = app.hovered_episode == Some((season_number, episode));
+    let hover_progress = transition(
+        ("episode-hover", format!("{season_number}-{episode}")),
+        if hovered { 1. } else { 0. },
+        Transition::new(Duration::from_millis(140)),
+        window,
+        cx,
+    );
+    let app_entity = cx.entity();
 
     // 集格子用真正的按钮：Tab 能到、Enter/Space 能选、读屏能念出「第几集、什么状态」。
     CardButton::new(
@@ -511,6 +533,17 @@ fn episode_cell(
     )
     .selected(selected)
     .disabled(state == EpisodeState::Unaired)
+    .on_hover(move |is_hovered, _, cx| {
+        let key = (season_number, episode);
+        app_entity.update(cx, |this, cx| {
+            if *is_hovered {
+                this.hovered_episode = Some(key);
+            } else if this.hovered_episode == Some(key) {
+                this.hovered_episode = None;
+            }
+            cx.notify();
+        });
+    })
     .on_click(
         cx.listener(move |this, event: &ClickEvent, _: &mut Window, cx| {
             this.toggle_episode(episode_id, event.modifiers().shift, cx);
@@ -518,6 +551,7 @@ fn episode_cell(
     )
     .child(
         div()
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -527,6 +561,8 @@ fn episode_cell(
             .border_1()
             .border_color(if selected {
                 status.accent
+            } else if hover_progress > 0.001 {
+                colors.foreground.opacity(0.18 * hover_progress)
             } else {
                 colors.border
             })
@@ -534,6 +570,13 @@ fn episode_cell(
             .text_size(px(12.5))
             .text_color(foreground)
             .when(state == EpisodeState::Unaired, |cell| cell.opacity(0.45))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(10.))
+                    .bg(colors.foreground.opacity(0.07 * hover_progress)),
+            )
             .child(episode.to_string()),
     )
     .into_any_element()

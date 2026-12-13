@@ -421,6 +421,21 @@ impl Run {
     }
 }
 
+/// 运行事件流里的一条记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunEventEntry {
+    /// 产生事件的运行 ID。
+    pub run_id: String,
+    /// 展示用媒体标题。
+    pub title: String,
+    /// 事件说明。
+    pub message: String,
+    /// 事件时间；宿主未提供时为空，由界面退回 `—`。
+    pub at: String,
+    /// 事件对应的运行状态。
+    pub status: RunStatus,
+}
+
 /// 运行的分集统计。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunSummary {

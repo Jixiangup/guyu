@@ -19,12 +19,15 @@
 //! ```
 
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, IntoElement, ParentElement as _, Refineable as _,
-    RenderOnce, SharedString, Styled as _, Window, base::Button as BaseButton,
+    AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Refineable as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, base::Button as BaseButton,
 };
 
 /// 点击回调签名。
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+/// 悬停回调签名。
+type HoverHandler = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
 
 /// 自定义外观的可点击卡片。
 #[derive(IntoElement)]
@@ -37,6 +40,9 @@ pub struct CardButton {
     disabled: bool,
     style: gpui_kit::StyleRefinement,
     on_click: Option<ClickHandler>,
+    on_hover: Option<HoverHandler>,
+    hover_background: Option<Hsla>,
+    hover_border: Option<Hsla>,
 }
 
 impl CardButton {
@@ -53,6 +59,9 @@ impl CardButton {
             disabled: false,
             style: gpui_kit::StyleRefinement::default(),
             on_click: None,
+            on_hover: None,
+            hover_background: None,
+            hover_border: None,
         }
     }
 
@@ -88,6 +97,23 @@ impl CardButton {
         self.on_click = Some(Box::new(handler));
         self
     }
+    /// 设置悬停回调。指针进入/离开卡片按钮时触发，与点击共用同一个命中盒。
+    pub fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_hover = Some(Box::new(handler));
+        self
+    }
+
+    /// 悬停时的背景色；用于追更 / 待补齐这类整行卡片。
+    pub fn hover_background(mut self, color: Hsla) -> Self {
+        self.hover_background = Some(color);
+        self
+    }
+
+    /// 悬停时的边框色。
+    pub fn hover_border(mut self, color: Hsla) -> Self {
+        self.hover_border = Some(color);
+        self
+    }
 }
 
 impl gpui_kit::Styled for CardButton {
@@ -113,12 +139,29 @@ impl RenderOnce for CardButton {
         let label = SharedString::from(label);
 
         let mut button = BaseButton::new(self.id)
+            .cursor_pointer()
             .accessibility_label(label)
             .disabled(self.disabled)
             .selected(self.selected);
 
         if let Some(handler) = self.on_click {
             button = button.on_click(move |event, window, cx| handler(event, window, cx));
+        }
+        if let Some(handler) = self.on_hover {
+            button = button.on_hover(move |hovered, window, cx| handler(hovered, window, cx));
+        }
+        let hover_background = self.hover_background;
+        let hover_border = self.hover_border;
+        if hover_background.is_some() || hover_border.is_some() {
+            button = button.hover(move |mut style| {
+                if let Some(background) = hover_background {
+                    style = style.bg(background);
+                }
+                if let Some(border) = hover_border {
+                    style = style.border_color(border);
+                }
+                style
+            });
         }
         if let Some(content) = self.content {
             button = button.child(content);
