@@ -19,3 +19,14 @@ config:
   - key: PUBLISH_OPENLIST_ROOT
     label: 发布目录
     type: string
+  - key: PUBLISH_OPENLIST_VERIFY
+    label: 上传后校验
+    type: enum
+    options:
+      - value: full
+        label: 完整 sha256
+      - value: sample
+        label: 抽样校验
+      - value: size
+        label: 只比大小
+    default: full

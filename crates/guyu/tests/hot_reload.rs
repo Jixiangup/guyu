@@ -58,6 +58,7 @@ fn query() -> SearchQuery {
         title: "测试".into(),
         episode: Some(1),
         season: None,
+        year: None,
         kind: MediaKind::Series,
         categories: Vec::new(),
         params: "{}".into(),

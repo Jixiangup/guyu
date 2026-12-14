@@ -15,8 +15,8 @@
 | `studio-hero-crossfade.png` | 主视觉切换的中间帧（交叉淡入进行中），用于确认不是硬切 |
 | `studio-library.png` | 片库：类型过滤与海报墙 |
 | `studio-detail.png` | 媒体详情：档案头、选集、演职员 |
-| `studio-runs.png` | 运行：待处理事项与六条泳道 |
-| `studio-drawer.png` | 运行抽屉：步骤、候选选择 |
+| `studio-runs.png` | 运行：需要处理／进行中／最近完成三组清单 |
+| `studio-drawer.png` | 运行抽屉：步骤、分集与失败原因 |
 | `studio-search.png` | 搜索台（重构前）：片库匹配与「创建点播」在同一张列表里；浮层现在是「剧场」与「数据源」两组，待重新抓图 |
 | `studio-search-page.png` | 搜索页（新）：大搜索框、全部／剧集／电影／动画／综艺筛选，结果按剧集与电影分组；本次为空查询状态 |
 | `studio-cast.png` | 演职员弹层 |

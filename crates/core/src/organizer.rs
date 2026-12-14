@@ -27,6 +27,9 @@ static EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         r"(?i)(?:第\s*(\d{1,4})\s*[集话話]|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,4})(?:$|[^a-z0-9]))",
     )
 });
+/// 综艺的「第 10 期上 / 第 10 期下」：上下两集在媒体库里可能是两个连续集号。
+static VARIETY_PART: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"第\s*(\d{1,4})\s*期\s*[（(\-—_\s]*([上下])?"));
 static BARE_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^\s*(\d{1,4})(?:$|\s|[.\-_(\[])"));
 /// 去掉季标记后剩下的独立数字段，用于「第七季 03.mkv」这类集号不带标记的写法。
@@ -34,7 +37,7 @@ static BARE_TOKEN: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"(?:^|[^0-9])(\d{1,4})(?:$|[^0-9])"));
 static MULTI_EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:E\d{1,4}[ ._]*[-~至][ ._]*(?:E|S\d+E)?\d{1,4}|E\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話])",
+        r"(?i)(?:E\d{1,4}[ ._]*[-~至][ ._]*(?:E|S\d+E)?\d{1,4}|E\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話期])",
     )
 });
 
@@ -216,6 +219,15 @@ fn bare_episode_token(text: &str) -> Option<u16> {
 }
 
 fn episode_of(stem: &str) -> Option<u16> {
+    if let Some(parts) = VARIETY_PART.as_ref().ok()?.captures(stem) {
+        let number = parts.get(1)?.as_str().parse::<u32>().ok()?;
+        let episode = match parts.get(2).map(|part| part.as_str()) {
+            Some("上") => number.checked_mul(2)?.checked_sub(1)?,
+            Some("下") => number.checked_mul(2)?,
+            _ => number,
+        };
+        return u16::try_from(episode).ok().filter(|episode| *episode > 0);
+    }
     if let Some(parts) = EPISODE.as_ref().ok()?.captures(stem) {
         return parts
             .get(1)

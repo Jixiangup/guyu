@@ -572,15 +572,19 @@ fn poster_wall(
             // 主视觉要显示最新一季的进度：用第一季会把「第 4 季更新到 19 集」写成
             // 「更新至第 20 集」，因为第一季早就播完了。
             let season = media.seasons.last();
-            let progress = season
-                .map(|season| {
-                    if season.aired.is_empty() {
-                        0.
-                    } else {
-                        season.library_count() as f32 / season.aired.len() as f32
-                    }
-                })
-                .unwrap_or(0.);
+            let progress = if media.kind.is_movie() {
+                if media.in_library { 1. } else { 0. }
+            } else {
+                season
+                    .map(|season| {
+                        if season.aired.is_empty() {
+                            0.
+                        } else {
+                            season.library_count() as f32 / season.aired.len() as f32
+                        }
+                    })
+                    .unwrap_or(0.)
+            };
             let badge = if media.kind.is_movie() {
                 if media.in_library {
                     "已入库"

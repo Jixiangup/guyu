@@ -33,6 +33,34 @@ const SUGGESTED_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 /// 单个块遇到 429/409 时的最大重试次数（含退避等待）。
 const CHUNK_RETRIES: u64 = 8;
 
+/// 抽样校验每段的大小。
+const SAMPLE_SEGMENT: u64 = 4 * 1024 * 1024;
+
+/// 上传后校验档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyMode {
+    /// 完整 sha256：现有行为，读取远端整份文件。
+    Full,
+    /// 抽样校验：首/中/尾各 4 MiB；文件不足 12 MiB 时退化为完整校验。
+    Sample,
+    /// 只比大小，不做内容校验。
+    Size,
+}
+
+impl VerifyMode {
+    /// 解析配置值。缺失视为 `full`，未知值必须报错并带上原值。
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("") | Some("full") => Ok(Self::Full),
+            Some("sample") => Ok(Self::Sample),
+            Some("size") => Ok(Self::Size),
+            Some(other) => Err(format!(
+                "未知的上传后校验档位「{other}」，可选 full、sample、size"
+            )),
+        }
+    }
+}
+
 /// 退避起点毫秒数；OpenList 的并发窗口一般在一个网络往返内释放。
 const CHUNK_BACKOFF_BASE_MS: u64 = 150;
 
@@ -784,9 +812,11 @@ fn verify_remote(
     base: &str,
     token: &str,
     path: &str,
+    local_source: &str,
     local_size: u64,
     local_digest: &str,
     display_name: &str,
+    mode: VerifyMode,
 ) -> Result<(), String> {
     let Some(remote) = remote_file(base, token, path)? else {
         return Err(format!(
@@ -799,11 +829,59 @@ fn verify_remote(
             remote.size
         ));
     }
+    if mode == VerifyMode::Size {
+        log::warn(&format!(
+            "publisher-openlist：{path} 只比大小（{local_size} 字节），未做内容校验"
+        ));
+        return Ok(());
+    }
     let Some(raw_url) = remote.raw_url else {
         return Err(format!(
             "上传后 OpenList 没有返回 {path} 的可访问地址（raw_url），无法做摘要校验。请确认该文件在 OpenList 里可见、存储未禁用直链"
         ));
     };
+    if mode == VerifyMode::Sample && local_size >= SAMPLE_SEGMENT * 3 {
+        let ranges = sample_ranges(local_size, SAMPLE_SEGMENT)?;
+        for (index, (offset, length)) in ranges.iter().copied().enumerate() {
+            let local = filesystem::digest_range(local_source, "sha256", offset, length).map_err(
+                |error| {
+                    format!(
+                        "抽样校验第 {} 段本地摘要失败（{offset}-{}）：{error}",
+                        index + 1,
+                        offset + length - 1
+                    )
+                },
+            )?;
+            let remote = http::digest_range(
+                &raw_url,
+                &auth_headers(token),
+                "sha256",
+                display_name,
+                offset,
+                length,
+            )
+            .map_err(|error| {
+                format!(
+                    "抽样校验第 {} 段远端摘要失败（{offset}-{}）：{}",
+                    index + 1,
+                    offset + length - 1,
+                    digest_error(error)
+                )
+            })?;
+            if local != remote {
+                return Err(format!(
+                    "抽样校验第 {} 段不一致（字节 {offset}-{}）：本地 {local}，远端 {remote}",
+                    index + 1,
+                    offset + length - 1
+                ));
+            }
+        }
+        log::info(&format!(
+            "publisher-openlist：{path} 抽样校验通过（首/中/尾各 4 MiB）"
+        ));
+        return Ok(());
+    }
+
     let remote_digest = http::digest(&raw_url, &auth_headers(token), "sha256", display_name)
         .map_err(|error| {
             format!(
@@ -820,12 +898,32 @@ fn verify_remote(
     Ok(())
 }
 
+/// 首/中/尾三段抽样区间，保证不重叠、不越界。
+/// 中段以文件中点为中心，避免 12–16 MiB 文件的中段与尾段相交。
+pub fn sample_ranges(size: u64, segment: u64) -> Result<Vec<(u64, u64)>, String> {
+    if segment == 0 {
+        return Err("抽样段大小不能为 0".to_string());
+    }
+    if size < segment.saturating_mul(3) {
+        return Ok(Vec::new());
+    }
+    let tail = size - segment;
+    let middle = size / 2 - segment / 2;
+    Ok(vec![(0, segment), (middle, segment), (tail, segment)])
+}
+
 /// 取 target 的最后一段作为展示名：`http.digest` 用它上报「校验第 N 集」的进度。
 fn display_name(target: &str) -> &str {
     target.rsplit('/').next().unwrap_or(target)
 }
 
-fn publish_one(base: &str, token: &str, root: &str, file: &PublishedFile) -> Result<(), String> {
+fn publish_one(
+    base: &str,
+    token: &str,
+    root: &str,
+    file: &PublishedFile,
+    mode: VerifyMode,
+) -> Result<(), String> {
     let path = remote_path(root, &file.target)?;
     let local_size = filesystem::size(&file.source)
         .map_err(|error| format!("读取本地文件 {} 的大小失败：{error}", file.source))?;
@@ -872,9 +970,11 @@ fn publish_one(base: &str, token: &str, root: &str, file: &PublishedFile) -> Res
         base,
         token,
         &path,
+        &file.source,
         local_size,
         &local_digest,
         display_name(&file.target),
+        mode,
     )
 }
 
@@ -890,9 +990,11 @@ fn publish(files: &[PublishedFile]) -> Result<bool, String> {
         .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
     let token = env_value(&cfg, "OPENLIST_TOKEN")
         .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
+    let verify = env_value(&cfg, "PUBLISH_OPENLIST_VERIFY");
+    let mode = VerifyMode::parse(verify.as_deref())?;
 
     for file in files {
-        publish_one(&base, &token, &root, file)?;
+        publish_one(&base, &token, &root, file, mode)?;
     }
     log::info(&format!(
         "publisher-openlist：已发布 {} 个文件",

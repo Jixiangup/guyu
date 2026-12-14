@@ -1,7 +1,7 @@
 //! 引擎：按任务保存的方案顺序执行扩展，并持久化续跑产物。
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     time::Duration,
@@ -658,11 +658,26 @@ impl Engine {
             };
             self.library_files(id, &request, &record.local_files)?;
         }
+        record = self.reload(id)?;
+        let failed: Vec<u32> = record
+            .items
+            .iter()
+            .filter(|item| item.status == ItemStatus::Failed)
+            .map(|item| item.episode)
+            .collect();
+        let message = if failed.is_empty() {
+            "完成".to_string()
+        } else {
+            format!(
+                "完成入库，缺{}；可按分集失败原因重试",
+                episode_range_label(&record.req, &failed)
+            )
+        };
         self.update(
             id,
             ScheduleStatus::Done,
             100,
-            Some("完成"),
+            Some(message.as_str()),
             None,
             None,
             None,
@@ -756,7 +771,7 @@ impl Engine {
                 if let Some(candidate) = direct_candidate(request) {
                     found.push(candidate);
                 } else {
-                    let query = query_of(request);
+                    let query = self.query_of(request);
                     for extension in group {
                         found.extend(extension.call_search(query.clone(), &episodes)?);
                     }
@@ -769,7 +784,7 @@ impl Engine {
             (Candidates, Candidates) => {
                 let candidates = step_candidates(record, request)?;
                 let mut found = Vec::new();
-                let query = query_of(request);
+                let query = self.query_of(request);
                 for extension in group {
                     found.extend(extension.call_validate(
                         query.clone(),
@@ -836,6 +851,7 @@ impl Engine {
                 }
                 let files =
                     self.download_files(id, group, &record.files, &episodes, progress, end)?;
+                let files = self.normalize_downloaded_names(request, &record, files)?;
                 let files =
                     self.scope_files(id, request, files, "没有下载到目标集", |file| {
                         file_episode(&file.path, season)
@@ -1026,6 +1042,42 @@ impl Engine {
         Ok(extension)
     }
 
+    /// 搜索/校验查询。媒体有分集标题与首播日期时一起带上，让校验扩展能按
+    /// 「第10期下」这样的原始标题匹配，而不是猜期号与集号的换算关系。
+    fn query_of(&self, req: &TaskRequest) -> SearchQuery {
+        let mut query = base_query(req);
+        let Some(media_id) = req.media_id.as_deref() else {
+            return query;
+        };
+        let Ok(Some(media)) = self.state.get_media(media_id) else {
+            return query;
+        };
+        query.year = media.year;
+        let Some(season) = media
+            .seasons
+            .iter()
+            .find(|season| season.number == req.effective_season())
+        else {
+            return query;
+        };
+        if season.episodes.is_empty() {
+            return query;
+        }
+        let episodes: Vec<serde_json::Value> = season
+            .episodes
+            .iter()
+            .map(|episode| {
+                serde_json::json!({
+                    "number": episode.number,
+                    "name": episode.name,
+                    "air_date": episode.air_date,
+                })
+            })
+            .collect();
+        query.params = serde_json::json!({ "episodes": episodes }).to_string();
+        query
+    }
+
     fn transfer_files(
         &self,
         group: &[Arc<LoadedExtension>],
@@ -1033,7 +1085,7 @@ impl Engine {
         candidate: &Candidate,
         episodes: &[u32],
     ) -> Result<Vec<CloudFile>> {
-        let mut query = query_of(request);
+        let mut query = self.query_of(request);
         query.params = serde_json::json!({
             "episodes": episodes,
             "title": request.title,
@@ -1067,11 +1119,16 @@ impl Engine {
         let mut last_reason: Option<String> = None;
         let mut tried = 0usize;
         let season = request.effective_season();
+        let attempt_limit = self
+            .reload(id)?
+            .candidates
+            .len()
+            .clamp(1, MAX_TRANSFER_CANDIDATES);
 
-        for _ in 0..MAX_TRANSFER_CANDIDATES {
+        for _ in 0..attempt_limit {
             let record = self.reload(id)?;
             let remaining = remaining_episodes(&record, request);
-            if remaining.is_empty() {
+            if remaining.is_empty() && request.kind != MediaKind::Movie {
                 // 所有目标集都已转存过：不要再用空目标集调一次扩展，否则会覆盖已落库的文件。
                 return Ok(TransferOutcome::Done(if files.is_empty() {
                     record.files.clone()
@@ -1106,6 +1163,10 @@ impl Engine {
                     for episode in &attempt_episodes {
                         self.state.set_episode_result(id, *episode, false, None)?;
                     }
+                    // 电影没有分集，转存扩展返回整片即完成；不能等下一轮再用空分集判断。
+                    if request.kind == MediaKind::Movie && !files.is_empty() {
+                        return Ok(TransferOutcome::Done(files));
+                    }
                 }
                 Err(error) => {
                     let reason = summarize_transfer_error(&error);
@@ -1118,7 +1179,7 @@ impl Engine {
 
         let record = self.reload(id)?;
         let remaining = remaining_episodes(&record, request);
-        if remaining.is_empty() {
+        if remaining.is_empty() && (request.kind != MediaKind::Movie || !files.is_empty()) {
             return Ok(TransferOutcome::Done(files));
         }
         let reason =
@@ -1126,6 +1187,29 @@ impl Engine {
         for episode in &remaining {
             self.state
                 .set_episode_result(id, *episode, true, Some(&reason))?;
+        }
+        // 已经转存到一部分集时，不能因为剩下的集找不到就把整条任务判失败：
+        // 先把找到的集送进下载、发布和入库，缺集在分集结果里如实标失败。
+        let transferred = if files.is_empty() {
+            record.files.clone()
+        } else {
+            files
+        };
+        if !transferred.is_empty() {
+            let done = task_episodes(request).len().saturating_sub(remaining.len());
+            self.update(
+                id,
+                ScheduleStatus::Running,
+                progress,
+                Some(&format!(
+                    "已转存 {done} 集，缺{}；继续整理已找到的集",
+                    episode_range_label(request, &remaining)
+                )),
+                None,
+                None,
+                None,
+            )?;
+            return Ok(TransferOutcome::Done(transferred));
         }
         if record.chosen_source == Some(crate::state::ChoiceSource::User) {
             // 人工选中的候选失败：清掉选择，带着失败原因回到候选选择。
@@ -1144,8 +1228,8 @@ impl Engine {
             return Ok(TransferOutcome::AwaitUser);
         }
         bail!(
-            "转存失败：{reason}（已尝试 {tried} 个候选，剩余第 {:?} 集）",
-            remaining
+            "转存失败：{reason}（已尝试 {tried} 个候选，剩余{}）",
+            episode_range_label(request, &remaining)
         )
     }
 
@@ -1170,7 +1254,7 @@ impl Engine {
         let targets = if episodes.is_empty() {
             "整条分享".to_string()
         } else {
-            format!("第 {episodes:?} 集")
+            episode_range_label(&record.req, episodes)
         };
         self.update(
             id,
@@ -1215,6 +1299,87 @@ impl Engine {
             }
         }
         Ok(files)
+    }
+
+    /// 把下载得到的文件按校验阶段确认的「文件名 → 集号」改名成规范命名。
+    ///
+    /// 综艺的「第10期下」这类名字不能只靠文件名猜绝对集号；校验时已经用
+    /// 元数据标题确认过它属于第 20 集，这里把结果固化成 `S04E20`，后续整理、
+    /// 入库和界面都按同一个集号走。
+    fn normalize_downloaded_names(
+        &self,
+        request: &TaskRequest,
+        record: &TaskRecord,
+        files: Vec<DownloadedFile>,
+    ) -> Result<Vec<DownloadedFile>> {
+        if request.kind != MediaKind::Series {
+            return Ok(files);
+        }
+        let mut episodes_by_file: HashMap<String, u32> = HashMap::new();
+        for candidate in &record.candidates {
+            let meta: serde_json::Value = serde_json::from_str(&candidate.meta).unwrap_or_default();
+            let Some(map) = meta
+                .get("episode_files")
+                .and_then(|value| value.as_object())
+            else {
+                continue;
+            };
+            for (name, episode) in map {
+                if let Some(episode) = episode.as_u64().and_then(|value| u32::try_from(value).ok())
+                {
+                    episodes_by_file.insert(name.clone(), episode);
+                }
+            }
+        }
+        if episodes_by_file.is_empty() {
+            return Ok(files);
+        }
+
+        let staging = self.config().staging_dir.clone();
+        let season = request.effective_season();
+        let mut normalized = Vec::with_capacity(files.len());
+        for mut file in files {
+            let relative = PathBuf::from(&file.path);
+            let path = if relative.is_absolute() {
+                relative.clone()
+            } else {
+                staging.join(&relative)
+            };
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                normalized.push(file);
+                continue;
+            };
+            let Some(episode) = episodes_by_file.get(name).copied() else {
+                normalized.push(file);
+                continue;
+            };
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| format!(".{extension}"))
+                .unwrap_or_default();
+            let target = path.with_file_name(format!(
+                "{} S{season:02}E{episode:02}{extension}",
+                request.title
+            ));
+            if target != path {
+                std::fs::rename(&path, &target).with_context(|| {
+                    format!(
+                        "无法把下载文件 {} 改名为 {}",
+                        path.display(),
+                        target.display()
+                    )
+                })?;
+            }
+            file.path = target
+                .strip_prefix(&staging)
+                .map(Path::to_path_buf)
+                .unwrap_or(target)
+                .to_string_lossy()
+                .into_owned();
+            normalized.push(file);
+        }
+        Ok(normalized)
     }
 
     /// 构造下载/上传共用的进度回调：当前文件进度独立，任务总进度按文件数推进。
@@ -1301,7 +1466,7 @@ impl Engine {
                         id,
                         episode,
                         true,
-                        Some(&format!("{missing}（第 {episode} 集）")),
+                        Some(&format!("{missing}（{}）", episode_label(request, episode))),
                     )?;
                 }
             }
@@ -1338,7 +1503,10 @@ impl Engine {
                         return Err(error);
                     }
                     if let Some(episode) = episode {
-                        failures.push((episode, format!("整理第 {episode} 集失败:{error:#}")));
+                        failures.push((
+                            episode,
+                            format!("整理{}失败:{error:#}", episode_label(request, episode)),
+                        ));
                     }
                 }
             }
@@ -1836,8 +2004,9 @@ fn step_candidates(record: &TaskRecord, request: &TaskRequest) -> Result<Vec<Can
     bail!("缺少候选资源；请重试任务或提供分享链接")
 }
 
-/// 一次转存允许尝试的候选数量上限，避免候选池很大时反复失败。
-const MAX_TRANSFER_CANDIDATES: usize = 4;
+/// 一次转存允许尝试的候选数量上限。多集任务可能要靠多条分享拼出覆盖，
+/// 4 条不够；上限仍然保留，避免候选池异常大时把整个阶段拖死。
+const MAX_TRANSFER_CANDIDATES: usize = 24;
 
 /// 转存阶段的结果。
 enum TransferOutcome {
@@ -2034,7 +2203,25 @@ fn task_episodes(req: &TaskRequest) -> Vec<u32> {
     req.episodes.clone()
 }
 
-fn query_of(req: &TaskRequest) -> SearchQuery {
+/// 面向用户的集号说明。多季作品必须带季号，否则「第 20 集」无法区分是哪一季。
+fn episode_label(request: &TaskRequest, episode: u32) -> String {
+    if request.kind == MediaKind::Movie {
+        format!("第 {episode} 集")
+    } else {
+        format!("第 {} 季第 {episode} 集", request.effective_season())
+    }
+}
+
+fn episode_range_label(request: &TaskRequest, episodes: &[u32]) -> String {
+    let ranges = format_episode_ranges(episodes);
+    if request.kind == MediaKind::Movie {
+        format!("第 {ranges} 集")
+    } else {
+        format!("第 {} 季第 {ranges} 集", request.effective_season())
+    }
+}
+
+fn base_query(req: &TaskRequest) -> SearchQuery {
     let episodes = task_episodes(req);
     SearchQuery {
         title: req.title.clone(),
@@ -2045,6 +2232,7 @@ fn query_of(req: &TaskRequest) -> SearchQuery {
             episodes.first().copied()
         },
         season: req.season,
+        year: None,
         kind: req.kind,
         categories: req.categories.clone(),
         params: "{}".into(),

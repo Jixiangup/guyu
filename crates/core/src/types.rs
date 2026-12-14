@@ -17,6 +17,9 @@ pub struct SearchQuery {
     pub title: String,
     pub episode: Option<u32>,
     pub season: Option<u32>,
+    /// 目标作品年份。按片名临时建的任务没有可靠年份时为空。
+    #[serde(default)]
+    pub year: Option<u32>,
     pub kind: MediaKind,
     /// 作品分类，来自所属媒体。
     pub categories: Vec<Category>,
@@ -48,6 +51,20 @@ pub struct SeasonInfo {
     pub air_date: Option<String>,
     /// 已播出的集号，升序。
     pub aired: Vec<u32>,
+    /// 每集标题与首播日期。只有刚查询过的那一季有值，其它季可以为空。
+    #[serde(default)]
+    pub episodes: Vec<EpisodeInfo>,
+}
+
+/// 单集的展示信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeInfo {
+    /// 集号，从 1 开始。
+    pub number: u32,
+    /// 集标题，例如「第10期下：我和春城有个约会」。
+    pub name: Option<String>,
+    /// 首播日期，形如 `2026-12-13`。
+    pub air_date: Option<String>,
 }
 
 /// 一页搜索结果。

@@ -31,8 +31,8 @@ pub use extension::{
     ManifestError, Profile, ProfileError, ProfileStep, authorize, resolve_config, validate_grant,
 };
 pub use media::{
-    AddMediaRequest, AiringInfo, AiringStatus, CastMember, MediaFound, MediaRecord, MediaRef,
-    MediaSource, SeasonRecord, SourceSeason,
+    AddMediaRequest, AiringInfo, AiringStatus, CastMember, EpisodeRecord, MediaFound, MediaRecord,
+    MediaRef, MediaSource, SeasonRecord, SourceSeason,
 };
 pub use response::{
     ActionResult, ConfigPatch, ConfigService, ConfigTestRequest, ConfigTestResponse, ConfigView,

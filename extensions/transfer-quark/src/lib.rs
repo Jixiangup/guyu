@@ -674,7 +674,8 @@ fn find_in_directories<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     stoken: &str,
     top: &[ShareEntry],
     season: u32,
-    episode: u32,
+    episode: Option<u32>,
+    wanted: &[String],
 ) -> Result<Vec<ShareEntry>, QuarkError> {
     let mut level: Vec<ShareEntry> = top.iter().filter(|entry| entry.dir).cloned().collect();
     let mut listings = 0;
@@ -688,7 +689,18 @@ fn find_in_directories<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
             listings += 1;
 
             let entries = list_share_dir(session, pwd_id, stoken, &dir.fid)?;
-            let found = select(&entries, season, Some(episode), &[]);
+            let found: Vec<ShareEntry> = if episode.is_some() || !wanted.is_empty() {
+                select(&entries, season, episode, wanted)
+                    .into_iter()
+                    .filter(|entry| !entry.dir)
+                    .collect()
+            } else {
+                entries
+                    .iter()
+                    .filter(|entry| !entry.dir && is_video(&entry.name))
+                    .cloned()
+                    .collect()
+            };
             if !found.is_empty() {
                 return Ok(found);
             }
@@ -862,9 +874,21 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
                 &stoken,
                 &share,
                 request.season,
-                *episode,
+                Some(*episode),
+                &request.files,
             )?);
         }
+    }
+    if selection.is_empty() && request.episodes.is_empty() {
+        selection = find_in_directories(
+            &mut session,
+            &pwd_id,
+            &stoken,
+            &share,
+            request.season,
+            None,
+            &request.files,
+        )?;
     }
     if selection.is_empty() {
         return Err(if request.episodes.is_empty() {

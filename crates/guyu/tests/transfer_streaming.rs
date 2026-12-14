@@ -13,8 +13,8 @@ use axum::{
 };
 use guyu_api::TransferPhase;
 use guyu_host::extension::{
-    TransferProgressFn, TransferSample, digest_file, digest_url, download_into, file_length,
-    upload_segment,
+    TransferProgressFn, TransferSample, digest_file, digest_file_range, digest_url,
+    digest_url_range, download_into, file_length, upload_segment,
 };
 use sha2::{Digest, Sha256};
 
@@ -35,27 +35,48 @@ async fn range_file(State(state): State<Arc<ServerState>>, headers: HeaderMap) -
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("bytes="))
-        .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok());
+        .and_then(|value| {
+            let (start, end) = value.split_once('-')?;
+            let start = start.parse::<usize>().ok()?;
+            let end = (!end.is_empty())
+                .then(|| end.parse::<usize>().ok())
+                .flatten();
+            Some((start, end))
+        });
     match range {
-        Some(start) if start < payload.len() => {
-            let body = payload[start..].to_vec();
+        Some((start, end)) if start < payload.len() => {
+            let last = end
+                .map(|end| end.min(payload.len() - 1))
+                .unwrap_or(payload.len() - 1);
+            let body = payload[start..=last].to_vec();
             (
                 StatusCode::PARTIAL_CONTENT,
                 [(
                     header::CONTENT_RANGE,
-                    format!("bytes {start}-{}/{}", payload.len() - 1, payload.len()),
+                    format!("bytes {start}-{last}/{}", payload.len()),
                 )],
                 body,
             )
                 .into_response()
         }
-        Some(_) => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+        Some((_, _)) => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
         None => (StatusCode::OK, payload).into_response(),
     }
 }
 
 async fn full_file(State(state): State<Arc<ServerState>>) -> Response {
     (StatusCode::OK, state.payload.clone()).into_response()
+}
+
+/// 返回的区间比请求短：模拟远端文件被截断或存储少写。
+async fn short_range(State(state): State<Arc<ServerState>>) -> Response {
+    let body = state.payload[..1.min(state.payload.len())].to_vec();
+    (
+        StatusCode::PARTIAL_CONTENT,
+        [(header::CONTENT_RANGE, "bytes 0-0/1".to_string())],
+        body,
+    )
+        .into_response()
 }
 
 async fn sink(State(state): State<Arc<ServerState>>, body: Bytes) -> Response {
@@ -78,6 +99,7 @@ fn start_server(payload: Vec<u8>) -> (String, Arc<ServerState>) {
     let app = Router::new()
         .route("/file", get(range_file))
         .route("/full", get(full_file))
+        .route("/short", get(short_range))
         .route("/sink", put(sink))
         .with_state(state.clone());
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -310,6 +332,96 @@ fn unsupported_digest_algorithm_is_rejected() {
 
     let error = digest_file(&source, "摘要.bin", "md5").expect_err("未实现的算法要报错");
     assert!(error.contains("sha256"), "{error}");
+}
+
+#[test]
+fn digest_range_reads_only_the_requested_remote_bytes() {
+    let payload: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    let (base, _) = start_server(payload.clone());
+    let directory = tempfile::tempdir().expect("临时目录");
+    let source = directory.path().join("摘要.bin");
+    std::fs::write(&source, &payload).expect("写入源文件");
+
+    let local =
+        digest_file_range(&source, "摘要.bin", "sha256", 100, Some(200)).expect("本地区间摘要");
+    let remote = digest_url_range(
+        &client(),
+        &None,
+        &url(&format!("{base}/file")),
+        &[],
+        "sha256",
+        "摘要.bin",
+        100,
+        200,
+    )
+    .expect("远端区间摘要");
+
+    assert_eq!(local, sha256_hex(&payload[100..300]));
+    assert_eq!(remote, local);
+}
+
+#[test]
+fn digest_range_accepts_a_full_200_response_only_from_zero() {
+    let payload: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+    let (base, _) = start_server(payload.clone());
+
+    let remote = digest_url_range(
+        &client(),
+        &None,
+        &url(&format!("{base}/full")),
+        &[],
+        "sha256",
+        "摘要.bin",
+        0,
+        128,
+    )
+    .expect("offset 0 可以退化为整份响应");
+    assert_eq!(remote, sha256_hex(&payload[..128]));
+
+    let error = digest_url_range(
+        &client(),
+        &None,
+        &url(&format!("{base}/full")),
+        &[],
+        "sha256",
+        "摘要.bin",
+        64,
+        128,
+    )
+    .expect_err("offset 非 0 时必须拒绝整份响应");
+    assert!(error.contains("不支持区间请求"), "{error}");
+}
+
+#[test]
+fn digest_range_reports_416_and_short_ranges() {
+    let payload = vec![7u8; 32];
+    let (base, _) = start_server(payload);
+
+    let error = digest_url_range(
+        &client(),
+        &None,
+        &url(&format!("{base}/file")),
+        &[],
+        "sha256",
+        "摘要.bin",
+        999,
+        4,
+    )
+    .expect_err("越界要报 416");
+    assert!(error.contains("416"), "{error}");
+
+    let error = digest_url_range(
+        &client(),
+        &None,
+        &url(&format!("{base}/short")),
+        &[],
+        "sha256",
+        "摘要.bin",
+        0,
+        2,
+    )
+    .expect_err("区间短于请求长度要报错");
+    assert!(error.contains("区间不完整"), "{error}");
 }
 
 #[test]

@@ -102,7 +102,7 @@ pub fn media_from_record(record: &MediaRecord) -> Media {
 /// 把任务映射成界面用的运行列表，按更新时间倒序。
 pub fn runs_from_tasks(tasks: &[TaskRow]) -> Vec<Run> {
     let mut runs: Vec<Run> = tasks.iter().map(run_from_task).collect();
-    runs.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    runs.sort_by_key(|run| std::cmp::Reverse(run.updated_at_ms));
     runs
 }
 
@@ -132,39 +132,73 @@ fn run_from_task(task: &TaskRow) -> Run {
         })
         .collect();
 
-    let candidates = task
-        .candidates
-        .iter()
-        .map(|candidate| super::model::Candidate {
-            id: candidate.id.clone(),
-            name: candidate.title.clone(),
-            source: "宿主".to_owned(),
-            size: candidate
-                .size
-                .map(|size| format!("{:.1} GB", size as f64 / 1_073_741_824.0))
-                .unwrap_or_else(|| "未知".to_owned()),
-            episodes: Vec::new(),
-        })
-        .collect();
+    let candidates = task.candidates.iter().map(candidate_from_api).collect();
 
     Run {
         id: task.id.clone(),
         // 任务挂在媒体上；按片名临时建的任务没有媒体归属，界面里不归入任何一部片子。
         media_id: task.media_id.clone().unwrap_or_default(),
+        kind: ViewKind::from(task.kind),
         title: task.title.clone(),
         season: task.season.unwrap_or(1),
         episodes: task.episodes.clone(),
         status,
         progress: task.progress,
-        step_index: 0,
+        step_index: step_index_of(task.step.as_deref()),
         step_label: task.step_label.clone().unwrap_or_default(),
-        message: task.message.clone().unwrap_or_default(),
-        updated_at: task.updated_at.to_string(),
+        message: task
+            .message
+            .clone()
+            .or_else(|| task.error.clone())
+            .unwrap_or_default(),
+        updated_at: super::model::relative_time(task.updated_at, super::model::now_ms()),
+        updated_at_ms: task.updated_at,
         items,
         candidates,
         // 列表接口不带当前文件进度：它在事件里推进，收到事件后再填。
         transfer: None,
         auto: false,
+    }
+}
+
+/// 候选展示信息。覆盖集号与缺口由校验扩展写进 `meta`，这里只读不推断：
+/// 没有校验信息时保持空列表，界面不会把「未知」说成「缺集」。
+fn candidate_from_api(candidate: &guyu_api::Candidate) -> super::model::Candidate {
+    let meta: serde_json::Value =
+        serde_json::from_str(&candidate.meta).unwrap_or(serde_json::Value::Null);
+    let episodes = meta
+        .get("covered_episodes")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(|value| value as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+    let missing = meta
+        .get("missing_episodes")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(|value| value as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    super::model::Candidate {
+        id: candidate.id.clone(),
+        name: candidate.title.clone(),
+        source: "宿主".to_owned(),
+        size: candidate
+            .size
+            .map(|size| format!("{:.1} GB", size as f64 / 1_073_741_824.0))
+            .unwrap_or_else(|| "未知".to_owned()),
+        episodes,
+        missing,
     }
 }
 
@@ -214,9 +248,16 @@ pub fn apply_event_to_runs(runs: &mut [Run], event: &guyu_api::TaskEvent) -> boo
     }
     if let Some(message) = event.message.clone() {
         run.message = message;
+    } else if event.status == ApiRunStatus::Failed
+        && let Some(error) = event.error.clone()
+    {
+        run.message = error;
     }
     if let Some(label) = event.step_label.clone() {
         run.step_label = label;
+    }
+    if let Some(step) = event.step.as_deref() {
+        run.step_index = step_index_of(Some(step));
     }
     if !event.items.is_empty() {
         run.items = event
@@ -230,22 +271,34 @@ pub fn apply_event_to_runs(runs: &mut [Run], event: &guyu_api::TaskEvent) -> boo
             .collect();
     }
     if !event.candidates.is_empty() {
-        run.candidates = event
-            .candidates
-            .iter()
-            .map(|candidate| super::model::Candidate {
-                id: candidate.id.clone(),
-                name: candidate.title.clone(),
-                source: "宿主".to_owned(),
-                size: candidate
-                    .size
-                    .map(|size| format!("{:.1} GB", size as f64 / 1_073_741_824.0))
-                    .unwrap_or_else(|| "未知".to_owned()),
-                episodes: Vec::new(),
-            })
-            .collect();
+        run.candidates = event.candidates.iter().map(candidate_from_api).collect();
     }
+    run.updated_at_ms = event.at;
+    run.updated_at = super::model::relative_time(event.at, super::model::now_ms());
     true
+}
+
+/// 扩展名 → 方案步骤下标。接口没有单独的步骤序号，按扩展角色映射；
+/// 通知器排在发布之后，映射到 `steps.len()` 表示全部步骤已完成。
+pub fn step_index_of(step: Option<&str>) -> usize {
+    let Some(step) = step else {
+        return 0;
+    };
+    if step.starts_with("search") {
+        0
+    } else if step.starts_with("validator") {
+        1
+    } else if step.starts_with("decider") {
+        2
+    } else if step.starts_with("transfer") {
+        3
+    } else if step.starts_with("downloader") {
+        4
+    } else if step.starts_with("publisher") {
+        5
+    } else {
+        6
+    }
 }
 
 /// 宿主状态 → 界面状态。事件处理也要用它判断「状态是否真的变了」。
@@ -303,6 +356,13 @@ pub fn apply_runs_to_media(media: &mut [Media], runs: &[Run]) {
         let mut in_library = false;
 
         for run in runs.iter().filter(|run| run.media_id == entry.id) {
+            // 电影没有季与集，运行完成就代表正片已入库；不能因为没有季而丢掉状态。
+            if entry.kind == ViewKind::Movie {
+                if run.status == RunStatus::Done {
+                    in_library = true;
+                }
+                continue;
+            }
             let Some(season) = entry
                 .seasons
                 .iter_mut()

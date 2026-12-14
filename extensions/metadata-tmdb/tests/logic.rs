@@ -1,11 +1,31 @@
 //! metadata-tmdb 的纯逻辑测试：季解析、选剧、已播出集号、凭据类型。
 
 use guyu_metadata_tmdb::{
-    Credential, aired_episodes, credential, credits_from, date_days, has_season,
+    Credential, aired_episodes, credential, credits_from, date_days, episodes_from, has_season,
     last_episode_to_air, normalize, pick_show, pick_shows, resolve_title_season, resolved_season,
     split_season_suffix,
 };
 use serde_json::json;
+
+#[test]
+fn season_episodes_keep_titles_and_air_dates() {
+    let details = json!({
+        "episodes": [
+            {"episode_number": 19, "name": "第10期上：我和春城有个约会", "air_date": "2026-12-12"},
+            {"episode_number": 20, "name": "第10期下：我和春城有个约会", "air_date": "2026-12-13"},
+            {"episode_number": 21, "name": "第 21 集", "air_date": null}
+        ]
+    });
+    let episodes = episodes_from(&details);
+    assert_eq!(episodes.len(), 3);
+    assert_eq!(episodes[1].number, 20);
+    assert_eq!(
+        episodes[1].name.as_deref(),
+        Some("第10期下：我和春城有个约会")
+    );
+    assert_eq!(episodes[1].air_date.as_deref(), Some("2026-12-13"));
+    assert_eq!(episodes[2].air_date, None);
+}
 
 /// 没指定季时跟着「最新播出的季」走，避免多季剧永远停在第 1 季。
 #[test]

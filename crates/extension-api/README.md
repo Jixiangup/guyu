@@ -29,8 +29,10 @@ Guyu 官方扩展的 Rust SDK（guest 端）。它把 `wit-bindgen` 生成的 WA
 | `filesystem::upload-range(src, url, method, headers, offset, length, total)` | 只发文件的 `[offset, offset+length)` 区间，进度按整份 `total` 上报 |
 | `filesystem::size(path)` | 暂存文件字节数，文件不存在返回 0 |
 | `filesystem::digest(path, "sha256")` | 流式计算暂存文件的 SHA-256（小写十六进制） |
+| `filesystem::digest-range(path, "sha256", offset, length)` | 只读暂存文件的 `[offset, offset+length)` 区间算 SHA-256；区间超出文件大小时报错并给出实际字节数 |
 | `filesystem::remove(path)` | 删除暂存文件，本来不存在不算失败 |
 | `http::digest(url, headers, "sha256", label)` | 流式 GET 远端文件并算摘要，按「校验中」上报进度，`label` 用于展示集号 |
+| `http::digest-range(url, headers, "sha256", label, offset, length)` | 带 `Range` 只流式读取远端区间算摘要；200 且 `offset != 0`、416 或区间不完整都报错 |
 | `clock::sleep-ms(ms)` | 分块上传的流控退避；宿主单次上限 2 秒 |
 
 约定：

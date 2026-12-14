@@ -26,7 +26,7 @@ mindmap
     校验 validator-pansou
       PanSou 检测分享链接是否还有效
       指定集号时逐个查看分享的真实内容
-      只保留确实含有目标集文件的候选
+      按目标集的原始标题/首播日期对齐文件名，只保留确实覆盖目标集的候选
       被清空或取消的分享在这里剔除
     决策 decider
       decider-auto 选第一个
@@ -88,7 +88,7 @@ flowchart TD
 | 转存 | `transfer-quark` | 无（扩展页面完成夸克授权） | 与 OpenList 里 Quark 存储用同一个账号；凭据保存在扩展私有 KV 并自动轮换 |
 | 下载 | `downloader-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`OPENLIST_ROOT` | `OPENLIST_ROOT` 必须等于 OpenList 里 Quark 存储的挂载路径 |
 | 整理 | 宿主 | `MEDIA_ROOT`、`STAGING_DIR` | 目录会自动创建 |
-| 发布 | `publisher-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PUBLISH_OPENLIST_ROOT`（可选） | 不填 `PUBLISH_OPENLIST_ROOT` 就跳过，适用于宿主与 Jellyfin 在同一台机器 |
+| 发布 | `publisher-openlist` | `OPENLIST_URL`、`OPENLIST_TOKEN`、`PUBLISH_OPENLIST_ROOT`（可选）、`PUBLISH_OPENLIST_VERIFY`（可选，默认 `full`） | 不填 `PUBLISH_OPENLIST_ROOT` 就跳过，适用于宿主与 Jellyfin 在同一台机器 |
 | 通知 | `notifier-jellyfin` | `JELLYFIN_URL`、`JELLYFIN_API_KEY` | Jellyfin 12 起只接受 `Authorization: MediaBrowser Token="…"` |
 
 运行前还需逐扩展批准所需的网络、暂存和键值能力。[配置参考](/docs/configuration/)
@@ -118,14 +118,14 @@ CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径
 3. 为 `publisher-openlist` 配置 `PUBLISH_OPENLIST_ROOT=/nas-media`，并设置它的 `OPENLIST_URL`、`OPENLIST_TOKEN`。
 4. `MEDIA_ROOT` 仍是宿主本机的整理目录，不需要与 Jellyfin 共享。
 
-宿主和 Jellyfin 在同一台机器时可从方案中省略发布扩展。发布扩展会跳过已存在且大小一致的文件；媒体库里缺失、被删掉或上次没传完（大小不一致）的集会重新上传。任务在整理/发布阶段被打断后重试，宿主会用本机 `MEDIA_ROOT` 里已整理的文件续跑发布，不重新下载。
+宿主和 Jellyfin 在同一台机器时可从方案中省略发布扩展。发布扩展会跳过已存在且大小一致的文件；媒体库里缺失、被删掉或上次没传完（大小不一致）的集会重新上传。任务在整理/发布阶段被打断后重试，宿主会用本机 `MEDIA_ROOT` 里已整理的文件续跑发布，不重新下载。上传后默认做完整 sha256 核对；`PUBLISH_OPENLIST_VERIFY=sample` 改查首/中/尾各 4 MiB，`size` 只比大小。
 
 > 发布步骤对真实环境的验证状态见 [第 6 节](#6-已验证与未验证)。
 
 ## 5. 已知限制
 
-- **集号要写出来才会按内容过滤**：命令里带集号时，`validator-pansou` 会查看分享内容并剔除不含该集的候选；不带集号（补缺集）时不做这一步。查看次数有上限（最多 15 个分享、命中 4 个就停），所以搜索结果特别多时只有靠前的候选会被检查。
-- **`decider-auto` 仍然只选排序第一的候选**，不会在转存失败后自动换下一个。
+- **集号要写出来才会按内容过滤**：命令里带集号时，`validator-pansou` 会查看分享内容，跨分享累计覆盖并剔除确认不含目标集的候选；不带集号（补缺集）时不做这一步。查看次数有上限（最多 32 个分享、96 次列目录），目标集凑齐后提前结束。
+- **转存失败会自动换源**：`decider-auto` 先选排序第一的候选，失败后按剩余集数继续尝试池里的其它候选，最多 24 条；已找到的集照常下载和入库，缺集单独标失败。
 - **集号编号方式**：分享里常见两种，`S01E203`（第一季累计）和按季编号。目前只按文件名里的季与集号匹配，不做跨季换算；文件名里的季与任务目标季不一致时整理会失败。
 - **只处理夸克**：`search-pansou` 只保留夸克候选，因为现在唯一的转存扩展是 `transfer-quark`。
 - **Jellyfin 的元数据依赖出网**：Jellyfin 从 TMDb 取简介和海报，所在主机没有出网时条目只有文件名，扫描还会被超时拖慢。给容器配代理即可，代理进程若跑在别的机器上，那台机器关机就会让元数据刷新重新失败。

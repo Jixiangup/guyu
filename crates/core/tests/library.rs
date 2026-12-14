@@ -76,6 +76,18 @@ fn episode_ref_reads_the_season_from_file_names() {
     assert_eq!(chinese.episode, 3);
 }
 
+#[test]
+fn variety_parts_map_to_sequential_episodes() {
+    let upper = guyu_core::episode_ref("20261212 第10期上：我和春城有个约会.mp4").expect("上集");
+    assert_eq!(upper.episode, 19);
+    let lower = guyu_core::episode_ref("20261213 第10期下：我和春城有个约会.mp4").expect("下集");
+    assert_eq!(lower.episode, 20);
+
+    // 没有上下标记的一期仍然按原期号算。
+    let single = guyu_core::episode_ref("20261206 第9期.mp4").expect("单集");
+    assert_eq!(single.episode, 9);
+}
+
 #[cfg(feature = "archive")]
 #[test]
 fn extract_archive_video_unpacks_first_video_and_uses_only_file_name() {

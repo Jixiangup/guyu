@@ -22,6 +22,10 @@ use url::Url;
 
 struct Component;
 
+/// 单次搜索保留的候选上限。候选池要足够大，校验阶段才有机会跨分享凑齐多集；
+/// 每个候选只是一条链接，真正昂贵的目录盘点由 validator 分预算控制。
+const MAX_CANDIDATES: usize = 120;
+
 /// 读取宿主注入的环境变量（manifest 的 env_keys 声明过才会注入）
 fn env_get(key: &str) -> Option<String> {
     kv::get(&format!("env/{key}")).filter(|v| !v.trim().is_empty())
@@ -186,6 +190,48 @@ pub fn is_full(text: &str) -> bool {
         .any(|k| lower.contains(k))
 }
 
+/// 中文季号（1–99）：搜索结果里的分享标题常写「第四季」而不是「第4季」，
+/// 两种写法都要查，否则会漏掉同一部作品的部分来源。
+pub fn chinese_season(number: u32) -> Option<String> {
+    const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    let text = match number {
+        1..=9 => DIGITS[number as usize].to_string(),
+        10 => "十".to_string(),
+        11..=19 => format!("十{}", DIGITS[(number - 10) as usize]),
+        20..=99 => {
+            let tens = number / 10;
+            let ones = number % 10;
+            if ones == 0 {
+                format!("{}十", DIGITS[tens as usize])
+            } else {
+                format!("{}十{}", DIGITS[tens as usize], DIGITS[ones as usize])
+            }
+        }
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// 除片名本身外还要查的季号写法。搜索结果标题里的季号和数字写法经常不一致。
+pub fn season_queries(title: &str, season: Option<u32>) -> Vec<String> {
+    let Some(season) = season.filter(|season| *season > 0) else {
+        return Vec::new();
+    };
+    let mut queries = vec![format!("{title} 第{season}季")];
+    if let Some(chinese) = chinese_season(season)
+        && chinese != season.to_string()
+    {
+        queries.push(format!("{title} 第{chinese}季"));
+    }
+    queries
+}
+
+/// 带年份的查询。同名翻拍很多，年份往往是区分版本最便宜的信号。
+pub fn year_queries(title: &str, year: Option<u32>) -> Vec<String> {
+    year.map(|year| vec![format!("{title} {year}")])
+        .unwrap_or_default()
+}
+
 /// 单个条目 → Candidate。字段缺失时不 panic，直接跳过或留空。
 pub fn entry_candidate(
     idx: &mut u32,
@@ -318,21 +364,37 @@ fn perform_search(query: SearchQuery) -> Result<Vec<Candidate>, String> {
     if title.is_empty() {
         return Err("搜索标题为空".to_string());
     }
-    log::info(&format!("PanSou 搜索:{title}"));
-    let result = pansou_search(&base, token.as_deref(), title)?;
+    let mut keywords = vec![title.to_string()];
+    keywords.extend(season_queries(title, query.season));
+    keywords.extend(year_queries(title, query.year));
+    log::info(&format!(
+        "PanSou 搜索:{title}（{} 种关键词）",
+        keywords.len()
+    ));
+
     let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut idx = 0u32;
-    for (disk_type, entry) in entries_of(&result) {
-        if candidates.len() >= 30 {
+    for keyword in keywords {
+        let result = pansou_search(&base, token.as_deref(), &keyword)?;
+        for (disk_type, entry) in entries_of(&result) {
+            if candidates.len() >= MAX_CANDIDATES {
+                break;
+            }
+            // 目前只有 transfer-quark 一个转存扩展，其它网盘的候选选中后必然转存失败，
+            // 所以在这里丢掉，也免得它们占满候选上限。
+            if disk_type != "quark" {
+                continue;
+            }
+            // 用原始片名核对 note：季号关键词只是为了扩大召回，不改变匹配口径。
+            if let Some(candidate) = entry_candidate(&mut idx, &disk_type, &entry, title)
+                && seen.insert(candidate.share_url.clone())
+            {
+                candidates.push(candidate);
+            }
+        }
+        if candidates.len() >= MAX_CANDIDATES {
             break;
-        }
-        // 目前只有 transfer-quark 一个转存扩展，其它网盘的候选选中后必然转存失败，
-        // 所以在这里丢掉，也免得它们占满 30 条上限。
-        if disk_type != "quark" {
-            continue;
-        }
-        if let Some(c) = entry_candidate(&mut idx, &disk_type, &entry, title) {
-            candidates.push(c);
         }
     }
     log::info(&format!(

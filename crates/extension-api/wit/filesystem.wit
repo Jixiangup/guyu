@@ -31,6 +31,9 @@ interface filesystem {
   size: func(path: string) -> result<u64, string>;
   // 暂存内文件的摘要（小写十六进制）。algorithm 目前支持 "sha256"。
   digest: func(path: string, algorithm: string) -> result<string, string>;
+  // 暂存内文件一个字节区间的摘要（小写十六进制）：从 offset 开始只读 length 字节。
+  // 实际可读字节少于 length 时返回错误并写明实际读到的字节数。
+  digest-range: func(path: string, algorithm: string, offset: u64, length: u64) -> result<string, string>;
   // 删除暂存内文件；文件本来不存在不算失败。
   remove: func(path: string) -> result<_, string>;
   // 列出目录下的文件名（仅文件名）

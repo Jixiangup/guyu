@@ -53,6 +53,7 @@ macro_rules! define_conversions {
                     title: v.title,
                     episode: v.episode,
                     season: v.season,
+                    year: v.year,
                     kind: v.kind.into(),
                     categories: v.categories.into_iter().map(Into::into).collect(),
                     params: v.params,
@@ -65,6 +66,7 @@ macro_rules! define_conversions {
                     title: v.title,
                     episode: v.episode,
                     season: v.season,
+                    year: v.year,
                     kind: v.kind.into(),
                     categories: v.categories.into_iter().map(Into::into).collect(),
                     params: v.params,
@@ -179,6 +181,17 @@ macro_rules! define_conversions {
                     episode_count: v.episode_count,
                     air_date: v.air_date,
                     aired: v.aired,
+                    episodes: v.episodes.into_iter().map(Into::into).collect(),
+                }
+            }
+        }
+
+        impl From<guyu_core::EpisodeInfo> for $m::guyu::abi::types::EpisodeInfo {
+            fn from(v: guyu_core::EpisodeInfo) -> Self {
+                Self {
+                    number: v.number,
+                    name: v.name,
+                    air_date: v.air_date,
                 }
             }
         }
@@ -206,6 +219,17 @@ macro_rules! define_conversions {
                     episode_count: v.episode_count,
                     air_date: v.air_date,
                     aired: v.aired,
+                    episodes: v.episodes.into_iter().map(Into::into).collect(),
+                }
+            }
+        }
+
+        impl From<$m::guyu::abi::types::EpisodeInfo> for guyu_core::EpisodeInfo {
+            fn from(v: $m::guyu::abi::types::EpisodeInfo) -> Self {
+                Self {
+                    number: v.number,
+                    name: v.name,
+                    air_date: v.air_date,
                 }
             }
         }

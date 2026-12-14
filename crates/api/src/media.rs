@@ -69,6 +69,22 @@ pub struct SeasonRecord {
     /// 已播出集号，升序。电影为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aired: Vec<u32>,
+    /// 每集的标题与首播日期；数据源没有给出时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<EpisodeRecord>,
+}
+
+/// 单集的展示信息。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeRecord {
+    /// 集号，从 1 开始。
+    pub number: u32,
+    /// 集标题，例如「第10期下：我和春城有个约会」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 首播日期，形如 `2026-12-13`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_date: Option<String>,
 }
 
 /// 片库里的一部媒体。

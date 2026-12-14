@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use console::studio::{
-    model::LibraryFilter,
+    model::{EpisodeState, LibraryFilter},
     platform::{Platform, WindowControls},
     state::{
         Overlay, PendingAction, Preset, Route, SearchItem, SearchState, SessionPayload, StudioApp,
@@ -199,6 +199,55 @@ async fn demand_without_a_client_reports_instead_of_faking_success(cx: &mut Test
         assert!(
             app.notice.is_some(),
             "没有 client 时应给出提示而不是静默失败"
+        );
+    });
+}
+
+/// 电影没有季与集：详情页必须渲染「正片」而不是「这部媒体没有这一季」。
+#[gpui_kit::test]
+async fn movie_detail_shows_the_feature_instead_of_an_empty_season(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Detail {
+                media_id: "m2".to_owned(),
+                season: 1,
+            };
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("detail-movie-feature").is_some(),
+            "电影详情页应显示正片区块"
+        );
+        assert!(
+            window.try_find("detail-no-season").is_none(),
+            "电影没有季，不能显示「这部媒体没有这一季」"
+        );
+        assert!(
+            window.try_find("detail-demand").is_some(),
+            "电影详情页应保留点播按钮"
+        );
+        window.click("detail-demand", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.movie_state("m2"),
+            EpisodeState::InLibrary,
+            "演示数据里的电影运行已完成，正片应视为已入库"
+        );
+        assert!(!app.routes_to_runs(), "没有 client 时不应跳到运行页");
+        assert!(
+            app.notice.is_some(),
+            "点播电影没有 client 时也要提示，而不是静默失败"
         );
     });
 }
@@ -2022,57 +2071,170 @@ async fn hovering_a_poster_tracks_the_hovered_media(cx: &mut TestAppContext) {
     assert_eq!(hovered, None, "指针移出后悬停状态必须复位");
 }
 
-/// 运行泳道卡也要有独立的悬停目标；抬升动画以它为输入。
+/// 运行行必须是真按钮，名字里带作品与状态；点击打开同一条运行的抽屉。
 #[gpui_kit::test]
-async fn hovering_a_run_card_tracks_the_hovered_run(cx: &mut TestAppContext) {
+async fn run_rows_are_real_buttons(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
 
-    let (run_id, center) = cx
+    let run_id = cx
         .update_window(handle, |_, window, cx| {
-            let run_id = app
-                .read(cx)
-                .runs
-                .iter()
-                .find(|run| run.status.is_active())
-                .expect("演示数据至少有一条活动运行")
-                .id
-                .clone();
             app.update(cx, |app, cx| {
                 app.connected = true;
                 app.route = Route::Runs;
                 cx.notify();
             });
             window.render_frame(cx);
-            let id = format!("lane-{run_id}");
-            let bounds = window
-                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
-                .unwrap_or_else(|| panic!("运行卡 {id} 应可观察"))
-                .bounds();
-            (run_id, bounds.center())
+
+            for run in app.read(cx).runs.iter() {
+                let id = format!("run-row-{}", run.id);
+                let snapshot = window
+                    .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                    .unwrap_or_else(|| panic!("运行行 {id} 应可观察"));
+                assert_eq!(
+                    snapshot.role(),
+                    Some(gpui_kit::Role::Button),
+                    "{id} 必须是按钮，否则键盘与读屏都到不了"
+                );
+                assert!(
+                    snapshot
+                        .label()
+                        .unwrap_or_default()
+                        .starts_with("查看运行 "),
+                    "{id} 的名字要写清动作"
+                );
+            }
+
+            app.read(cx)
+                .runs
+                .first()
+                .expect("演示数据至少有一条运行")
+                .id
+                .clone()
         })
         .unwrap();
 
     cx.update_window(handle, |_, window, cx| {
-        window.simulate_mouse_move(center, cx);
+        window.click(format!("run-row-{run_id}"), cx);
         window.render_frame(cx);
     })
     .unwrap();
 
-    let hovered = cx.update(|cx| app.read(cx).hovered_run.clone());
-    assert_eq!(
-        hovered.as_deref(),
-        Some(run_id.as_str()),
-        "指针在运行卡上时应记录悬停运行"
-    );
+    cx.update(|cx| {
+        assert!(
+            matches!(
+                app.read(cx).overlay,
+                console::studio::state::Overlay::RunDrawer(ref id) if *id == run_id
+            ),
+            "点击运行行应打开对应运行的抽屉"
+        );
+    });
+}
+
+/// 失败运行保留的候选只作解释，不能再让用户点选；只有「待选源」才出现「选用」。
+#[gpui_kit::test]
+async fn only_parked_runs_offer_candidate_picking(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Runs;
+            let failed = app
+                .runs
+                .iter_mut()
+                .find(|run| run.status == console::studio::model::RunStatus::Failed)
+                .expect("演示数据至少有一条失败运行");
+            failed.candidates = vec![console::studio::model::Candidate {
+                id: "c-failed".to_owned(),
+                name: "失败运行留下的候选".to_owned(),
+                source: "夸克".to_owned(),
+                size: "1 GB".to_owned(),
+                episodes: vec![6],
+                missing: vec![10],
+            }];
+            app.overlay = console::studio::state::Overlay::RunDrawer(failed.id.clone());
+            cx.notify();
+        });
+    });
 
     cx.update_window(handle, |_, window, cx| {
-        window.simulate_mouse_move(point(px(1.), px(1.)), cx);
         window.render_frame(cx);
+        assert!(
+            window
+                .try_find(gpui_kit::ElementId::Name("candidate-pick-c-failed".into()))
+                .is_none(),
+            "失败运行显示候选选择会让用户以为还要手动选源"
+        );
     })
     .unwrap();
 
-    let hovered = cx.update(|cx| app.read(cx).hovered_run.clone());
-    assert_eq!(hovered, None, "指针移出后运行悬停状态必须复位");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let parked = app
+                .runs
+                .iter()
+                .find(|run| run.status == console::studio::model::RunStatus::Parked)
+                .expect("演示数据至少有一条待选源运行");
+            app.overlay = console::studio::state::Overlay::RunDrawer(parked.id.clone());
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let parked = app
+            .read(cx)
+            .runs
+            .iter()
+            .find(|run| run.status == console::studio::model::RunStatus::Parked);
+        let id = format!(
+            "candidate-pick-{}",
+            parked
+                .and_then(|run| run.candidates.first())
+                .expect("候选")
+                .id
+        );
+        assert!(
+            window
+                .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                .is_some(),
+            "待选源必须提供候选按钮：{id}"
+        );
+    })
+    .unwrap();
+}
+
+/// 电影没有分集，失败时也会提供整条运行的重试入口。
+#[gpui_kit::test]
+async fn failed_movie_run_offers_retry(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Runs;
+            let run = app
+                .runs
+                .iter_mut()
+                .find(|run| run.kind == console::studio::model::MediaKind::Movie)
+                .expect("演示数据至少有一部电影运行");
+            run.status = console::studio::model::RunStatus::Failed;
+            run.message = "没有找到 2026 年的版本".to_owned();
+            app.overlay = console::studio::state::Overlay::RunDrawer(run.id.clone());
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(gpui_kit::ElementId::Name("drawer-retry".into()))
+                .is_some(),
+            "电影失败也要有重试入口"
+        );
+    })
+    .unwrap();
 }
 
 /// 集格子悬停要进入独立状态，选集本身不被悬停动画改变。

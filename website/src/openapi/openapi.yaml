@@ -3323,6 +3323,23 @@ components:
           type: array
           description: 已播出集号，升序。
           items: { type: integer, minimum: 0 }
+        episodes:
+          type: array
+          description: 每集的标题与首播日期；数据源没有给出时省略。
+          items: { $ref: '#/components/schemas/EpisodeRecord' }
+
+    EpisodeRecord:
+      x-rust-type: guyu_api::EpisodeRecord
+      type: object
+      required: [number]
+      properties:
+        number: { type: integer, minimum: 1 }
+        name:
+          type: string
+          description: 集标题，例如「第10期下：我和春城有个约会」。
+        air_date:
+          type: string
+          description: 首播日期，形如 `2026-12-13`。
 
     TaskMetadata:
       x-rust-type: guyu_api::TaskMetadata

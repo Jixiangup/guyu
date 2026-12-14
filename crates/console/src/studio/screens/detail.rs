@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
     base::{Transition, transition},
     div,
     prelude::FluentBuilder as _,
@@ -33,9 +33,11 @@ pub fn render(
             .into_any_element();
     };
     let season_number = app.current_season();
-    let Some(season) = media.season(season_number) else {
+    let season = media.season(season_number);
+    // 电影没有季与集，详情页用「正片」表达；剧集找不到目标季才是数据问题。
+    if season.is_none() && !media.kind.is_movie() {
         return EmptyState::new("detail-no-season", "这部媒体没有这一季").into_any_element();
-    };
+    }
 
     div()
         .flex()
@@ -48,7 +50,12 @@ pub fn render(
                 .gap(px(34.))
                 .px(px(40.))
                 .py(px(28.))
-                .child(selection(app, media, season, window, cx))
+                .when_some(season, |body, season| {
+                    body.child(selection(app, media, season, window, cx))
+                })
+                .when(media.kind.is_movie(), |body| {
+                    body.child(movie_section(app, media, cx))
+                })
                 .child(cast_section(app, media, cx))
                 .child(runs_section(app, media, cx)),
         )
@@ -58,19 +65,21 @@ pub fn render(
 fn head(
     app: &StudioApp,
     media: &Media,
-    season: &Season,
+    season: Option<&Season>,
     cx: &mut Context<StudioApp>,
 ) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
     let status = theme.status;
 
-    let aired = season.aired.len();
-    let library = season.library_count();
-    let failed = season.failed_count();
+    let aired = season.map(|season| season.aired.len()).unwrap_or(0);
+    let library = season.map(Season::library_count).unwrap_or(0);
+    let failed = season.map(Season::failed_count).unwrap_or(0);
     let status_line = match media.airing.status {
         AiringStatus::Released => {
-            if media.in_library {
+            if media.kind.is_movie() {
+                app.movie_state(&media.id).label().to_owned()
+            } else if media.in_library {
                 "已入库".to_owned()
             } else {
                 "未点播".to_owned()
@@ -105,11 +114,27 @@ fn head(
 
     let follow_note = follow_note(app, media);
     let selected = app.selection.len();
-    let primary_label = if selected == 0 {
+    let primary_label = if media.kind.is_movie() {
+        "点播这部电影".to_owned()
+    } else if selected == 0 {
         "点播全部已播".to_owned()
     } else {
         "点播所选".to_owned()
     };
+
+    // 电影没有集数，播出摘要为空；拼元信息时不能留下空的分隔段。
+    let mut meta_parts = vec![media.kind.label().to_owned()];
+    let summary = media.airing.summary(aired);
+    if !summary.is_empty() {
+        meta_parts.push(summary);
+    }
+    if !media.source.is_empty() {
+        meta_parts.push(format!("来源 {}", media.source));
+    }
+    if !status_line.is_empty() {
+        meta_parts.push(status_line);
+    }
+    let meta_line = meta_parts.join(" · ");
 
     // 详情头用作品背景图打底，文字与海报都在左侧，因此压一层从左到右的深色渐变：
     // 左边保证可读，右边留出画面，和剧场主视觉同一套处理。
@@ -193,12 +218,7 @@ fn head(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(status.accent)
-                                .child(format!(
-                                    "{} · {} · 来源 {} · {status_line}",
-                                    media.kind.label(),
-                                    media.airing.summary(aired),
-                                    media.source
-                                )),
+                                .child(meta_line),
                         )
                         .child(div().text_size(px(40.)).child(media.title.clone()))
                         .child(
@@ -352,6 +372,69 @@ fn follow_note(app: &StudioApp, media: &Media) -> Option<String> {
     } else {
         Some(format!("开启追更后，{when}；{policy}"))
     }
+}
+
+/// 电影的「正片」区块。
+///
+/// 电影没有季与集，不能渲染选集网格；整片只有一条状态，点播也只会建一个任务。
+fn movie_section(app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) -> impl IntoElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+    let state = app.movie_state(&media.id);
+    let note = match state {
+        EpisodeState::InLibrary => "正片已入库，可以在 Jellyfin 里观看",
+        EpisodeState::Running => "正在点播正片",
+        EpisodeState::Parked => "正片正在等待选择资源",
+        EpisodeState::Failed => "上次点播失败，可以重新点播",
+        EpisodeState::Requested => "还没有点播正片",
+        EpisodeState::Unaired => "正片尚未上映",
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(16.)).child("正片"))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child("电影没有季与集"),
+                ),
+        )
+        .child(
+            div()
+                .id("detail-movie-feature")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .w(px(420.))
+                .p(px(14.))
+                .rounded(theme.tokens.radius.md)
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.surface)
+                .child(div().text_size(px(13.)).child("正片"))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors.muted_foreground)
+                        .child(state.label()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(colors.muted_foreground)
+                .child(note),
+        )
 }
 
 fn selection(

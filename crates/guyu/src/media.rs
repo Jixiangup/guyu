@@ -16,7 +16,8 @@
 
 use anyhow::{Context, Result};
 use guyu_api::{
-    AiringInfo, AiringStatus, CastMember, Category, MediaKind, MediaRecord, MediaRef, SeasonRecord,
+    AiringInfo, AiringStatus, CastMember, Category, EpisodeRecord, MediaKind, MediaRecord,
+    MediaRef, SeasonRecord,
 };
 use guyu_core::{MediaInfo, SeasonInfo};
 use rusqlite::{OptionalExtension, params};
@@ -152,15 +153,18 @@ impl State {
         transaction.execute("DELETE FROM media_season WHERE media_id = ?1", [media_id])?;
         for season in seasons {
             let aired = serde_json::to_string(&season.aired).context("已播集序列化失败")?;
+            let episodes = serde_json::to_string(&season.episodes).context("分集信息序列化失败")?;
             transaction.execute(
-                "INSERT INTO media_season(media_id, number, episode_count, air_date, aired)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO media_season(
+                    media_id, number, episode_count, air_date, aired, episodes_json
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     media_id,
                     season.number,
                     season.episode_count,
                     season.air_date,
-                    aired
+                    aired,
+                    episodes
                 ],
             )?;
         }
@@ -270,7 +274,7 @@ impl State {
 
     fn build_record(&self, conn: &rusqlite::Connection, row: Row) -> Result<MediaRecord> {
         let mut statement = conn.prepare(
-            "SELECT number, episode_count, aired FROM media_season
+            "SELECT number, episode_count, aired, episodes_json FROM media_season
              WHERE media_id = ?1 ORDER BY number",
         )?;
         let mut rows = statement.query([&row.id])?;
@@ -280,10 +284,13 @@ impl State {
             let total_episodes: u32 = season.get(1)?;
             let aired: String = season.get(2)?;
             let aired: Vec<u32> = serde_json::from_str(&aired).unwrap_or_default();
+            let episodes: String = season.get(3)?;
+            let episodes: Vec<EpisodeRecord> = serde_json::from_str(&episodes).unwrap_or_default();
             seasons.push(SeasonRecord {
                 number,
                 total_episodes,
                 aired,
+                episodes,
             });
         }
 

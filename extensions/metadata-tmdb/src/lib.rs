@@ -13,8 +13,8 @@
 use guyu_extension_api as guyu;
 
 use guyu::abi::types::{
-    CastMember, Category, LookupStatus, MediaInfo, MediaKind, MediaQuery, MediaRef, SeasonInfo,
-    StepOutput,
+    CastMember, Category, EpisodeInfo, LookupStatus, MediaInfo, MediaKind, MediaQuery, MediaRef,
+    SeasonInfo, StepOutput,
 };
 use guyu::abi::{clock, http, kv, log};
 use guyu::{CallContext, StepInput, StepResult};
@@ -728,6 +728,7 @@ pub fn seasons_from(details: &Value, latest: u32) -> Vec<SeasonInfo> {
                         episode_count,
                         air_date: text(season, "air_date"),
                         aired,
+                        episodes: Vec::new(),
                     })
                 })
                 .collect()
@@ -736,12 +737,20 @@ pub fn seasons_from(details: &Value, latest: u32) -> Vec<SeasonInfo> {
 }
 
 /// 把这一季刚查到的已播集号写回季列表；列表里没有这一季时补一条。
-fn with_aired(mut seasons: Vec<SeasonInfo>, number: u32, aired: &[u32]) -> Vec<SeasonInfo> {
+fn with_aired(
+    mut seasons: Vec<SeasonInfo>,
+    number: u32,
+    aired: &[u32],
+    episodes: Vec<EpisodeInfo>,
+) -> Vec<SeasonInfo> {
     if number == 0 {
         return seasons;
     }
     match seasons.iter_mut().find(|season| season.number == number) {
-        Some(season) => season.aired = aired.to_vec(),
+        Some(season) => {
+            season.aired = aired.to_vec();
+            season.episodes = episodes;
+        }
         None => {
             let episode_count = aired.last().copied().unwrap_or(0);
             seasons.push(SeasonInfo {
@@ -749,11 +758,33 @@ fn with_aired(mut seasons: Vec<SeasonInfo>, number: u32, aired: &[u32]) -> Vec<S
                 episode_count,
                 air_date: None,
                 aired: aired.to_vec(),
+                episodes,
             });
             seasons.sort_by_key(|season| season.number);
         }
     }
     seasons
+}
+
+/// 从 TMDb 的季详情里读出每集标题与首播日期。
+pub fn episodes_from(season_details: &Value) -> Vec<EpisodeInfo> {
+    season_details
+        .get("episodes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|episode| {
+                    let number = episode.get("episode_number").and_then(Value::as_u64)?;
+                    Some(EpisodeInfo {
+                        number: u32::try_from(number).ok()?,
+                        name: text(episode, "name"),
+                        air_date: text(episode, "air_date"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 一次查询共用的 TMDb 接口参数。
@@ -913,7 +944,12 @@ fn lookup_show(
         overview: text(&details, "overview"),
         poster_url: poster_url(endpoint.image_base, &details),
         backdrop_url: backdrop_url(endpoint.image_base, &details),
-        seasons: with_aired(seasons_from(&details, season), season, &aired),
+        seasons: with_aired(
+            seasons_from(&details, season),
+            season,
+            &aired,
+            episodes_from(&season_details),
+        ),
         season,
         latest_aired,
         aired,
@@ -1215,7 +1251,12 @@ fn detail(reference: MediaRef) -> Result<MediaInfo, String> {
             let aired = aired_episodes(&season_details, last, season, today_days());
             let latest_aired = aired.last().copied();
             (
-                with_aired(seasons_from(&details, season), season, &aired),
+                with_aired(
+                    seasons_from(&details, season),
+                    season,
+                    &aired,
+                    episodes_from(&season_details),
+                ),
                 season,
                 latest_aired,
                 aired,

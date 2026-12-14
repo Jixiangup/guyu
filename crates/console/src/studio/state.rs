@@ -12,7 +12,7 @@ use guyu_ui::GuyuTheme;
 
 use super::{
     fixtures,
-    model::{LibraryFilter, Media, Run, RunEventEntry, RunStatus},
+    model::{EpisodeState, LibraryFilter, Media, Run, RunEventEntry, RunStatus},
 };
 
 /// 搜索台快捷键：macOS 用 Command，其余平台用 Control。
@@ -309,8 +309,6 @@ pub struct StudioApp {
     pub search_filter: LibraryFilter,
     /// 当前指针悬停的媒体；海报卡的抬升动画据此决定目标值。
     pub hovered_media: Option<String>,
-    /// 当前指针悬停的运行卡；泳道卡的抬升动画据此决定目标值。
-    pub hovered_run: Option<String>,
     /// 当前指针悬停的集格子；`(季号, 集号)`，用于选集格子的悬停过渡。
     pub hovered_episode: Option<(u32, u32)>,
     /// 搜索台输入状态。
@@ -479,7 +477,6 @@ impl StudioApp {
             library_filter: LibraryFilter::All,
             search_filter: LibraryFilter::All,
             hovered_media: None,
-            hovered_run: None,
             hovered_episode: None,
             search_input,
             search_index: 0,
@@ -746,6 +743,36 @@ impl StudioApp {
             .iter()
             .filter(|run| run.media_id == media_id)
             .collect()
+    }
+
+    /// 电影的「正片」状态：从挂在这部电影上的运行记录汇总。
+    ///
+    /// 电影没有季与集，不能让界面用集状态推断；优先级与剧集一致：
+    /// 已入库 → 点播中 → 待选源 → 失败 → 未点播。
+    pub fn movie_state(&self, media_id: &str) -> EpisodeState {
+        let runs: Vec<&Run> = self
+            .runs
+            .iter()
+            .filter(|run| run.media_id == media_id)
+            .collect();
+
+        if runs.iter().any(|run| run.status == RunStatus::Done) {
+            EpisodeState::InLibrary
+        } else if runs
+            .iter()
+            .any(|run| matches!(run.status, RunStatus::Running | RunStatus::Queued))
+        {
+            EpisodeState::Running
+        } else if runs.iter().any(|run| run.status == RunStatus::Parked) {
+            EpisodeState::Parked
+        } else if runs
+            .iter()
+            .any(|run| matches!(run.status, RunStatus::Partial | RunStatus::Failed))
+        {
+            EpisodeState::Failed
+        } else {
+            EpisodeState::Requested
+        }
     }
 
     /// 需要处理的运行：待选源与失败。
@@ -1144,16 +1171,22 @@ impl StudioApp {
         let Some(media) = self.current_media().cloned() else {
             return;
         };
+        let movie = media.kind.is_movie();
         let season_number = self.current_season();
-        let Some(season) = media.season(season_number) else {
-            return;
+        let targets = if movie {
+            // 电影没有季与集，整片就是一个目标。
+            Vec::new()
+        } else {
+            let Some(season) = media.season(season_number) else {
+                return;
+            };
+            // 没选具体集 = 全部已播，这是「点播全部已播」的主路径。
+            let targets = demand_targets(&self.selection, &season.aired);
+            if targets.is_empty() {
+                return;
+            }
+            targets
         };
-
-        // 没选具体集 = 全部已播，这是「点播全部已播」的主路径。
-        let targets = demand_targets(&self.selection, &season.aired);
-        if targets.is_empty() {
-            return;
-        }
 
         let Some(client) = self.client.clone() else {
             self.notice = Some("还没有连接宿主，无法提交点播".to_owned());
@@ -1162,11 +1195,21 @@ impl StudioApp {
         };
 
         // 宿主单次最多接收 100 个集号，超出由客户端拆成多个任务。
-        let chunks = split_batches(&targets, DEMAND_BATCH);
+        let chunks = if movie {
+            vec![targets]
+        } else {
+            split_batches(&targets, DEMAND_BATCH)
+        };
         let total = chunks.len();
         let title = media.title.clone();
         let kind = media.kind.to_api();
         let media_id = media.id.clone();
+        let season_key = if movie {
+            "movie".to_owned()
+        } else {
+            season_number.to_string()
+        };
+        let request_season = if movie { None } else { Some(season_number) };
 
         self.selection.clear();
         self.selection_error = None;
@@ -1183,7 +1226,7 @@ impl StudioApp {
                     title: title.clone(),
                     kind: Some(kind),
                     episodes: chunk,
-                    season: Some(season_number),
+                    season: request_season,
                     decision_strategy: None,
                     share_url: None,
                     decision_params: None,
@@ -1194,7 +1237,7 @@ impl StudioApp {
                     "studio",
                     &[
                         &media_id,
-                        &season_number.to_string(),
+                        &season_key,
                         &index.to_string(),
                         &total.to_string(),
                     ],

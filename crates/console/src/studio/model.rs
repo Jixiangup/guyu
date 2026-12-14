@@ -451,6 +451,8 @@ pub struct Candidate {
     pub size: String,
     /// 覆盖的集号。
     pub episodes: Vec<u32>,
+    /// 确认缺的集号；没有校验信息时为空。
+    pub missing: Vec<u32>,
 }
 
 /// 一次运行。
@@ -460,6 +462,8 @@ pub struct Run {
     pub id: String,
     /// 所属媒体 ID；按片名临时建的任务为空。
     pub media_id: String,
+    /// 媒体结构类型；电影没有季。
+    pub kind: MediaKind,
     /// 任务标题；媒体还没进片库时用它兜底展示。
     pub title: String,
     /// 季号。
@@ -478,6 +482,8 @@ pub struct Run {
     pub message: String,
     /// 更新时间，已格式化。
     pub updated_at: String,
+    /// 更新时间，Unix epoch 毫秒；用于排序与「几分钟前」。
+    pub updated_at_ms: i64,
     /// 分集结果。
     pub items: Vec<RunItem>,
     /// 是否需要用户选择资源。
@@ -548,9 +554,99 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 impl Run {
-    /// 集范围的紧凑展示：`第 3–5、9 集`。
+    /// 集范围的紧凑展示：`第 3–5、9 集`；电影没有集，显示「正片」。
     pub fn episode_label(&self) -> String {
+        if self.kind == MediaKind::Movie {
+            return "正片".to_owned();
+        }
+        if self.episodes.is_empty() {
+            return "全部集".to_owned();
+        }
         format!("第 {} 集", format_episodes(&self.episodes))
+    }
+
+    /// 季号展示；电影没有季。
+    pub fn season_label(&self) -> String {
+        if self.kind == MediaKind::Movie || self.season == 0 {
+            "电影".to_owned()
+        } else {
+            format!("第 {} 季", self.season)
+        }
+    }
+
+    /// 带上季号的集号说明。多季作品必须写清是哪一季，避免「第 20 集」歧义。
+    pub fn season_episodes_label(&self, episodes: &[u32]) -> String {
+        if self.kind == MediaKind::Movie || self.season == 0 {
+            format!("第 {} 集", format_episodes(episodes))
+        } else {
+            format!("第 {} 季第 {} 集", self.season, format_episodes(episodes))
+        }
+    }
+
+    /// 已经入库的集数。
+    pub fn done_episodes(&self) -> Vec<u32> {
+        self.items
+            .iter()
+            .filter(|item| item.state == RunItemState::Done)
+            .map(|item| item.episode)
+            .collect()
+    }
+
+    /// 失败的集号。
+    pub fn missing_episodes(&self) -> Vec<u32> {
+        self.items
+            .iter()
+            .filter(|item| item.state == RunItemState::Failed)
+            .map(|item| item.episode)
+            .collect()
+    }
+
+    /// 「8/10 集已入库」；还没有分集结果时返回空。
+    pub fn coverage_label(&self) -> String {
+        if self.items.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{}/{} 集已入库",
+            self.done_episodes().len(),
+            self.items.len()
+        )
+    }
+
+    /// 与运行相关的当前说明：失败原因优先，其次宿主消息。
+    pub fn detail_message(&self) -> String {
+        if !self.message.is_empty() {
+            return self.message.clone();
+        }
+        match self.status {
+            RunStatus::Failed => "运行失败".to_owned(),
+            RunStatus::Parked => "等待选择资源".to_owned(),
+            RunStatus::Done => "已完成".to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    /// 列表行用的短说明：去掉「方案「…」第 N 步（扩展）失败:」前缀。
+    pub fn short_message(&self) -> String {
+        let text = self.detail_message();
+        let reason = text
+            .split_once("失败: ")
+            .or_else(|| text.split_once("失败："))
+            .map(|(_, reason)| reason)
+            .unwrap_or(&text);
+        let mut clipped: String = reason.chars().take(40).collect();
+        if reason.chars().count() > 40 {
+            clipped.push('…');
+        }
+        clipped
+    }
+
+    /// 相对时间；时钟异常或没有时间戳时退回已格式化的字符串。
+    pub fn updated_label(&self, now_ms: i64) -> String {
+        if self.updated_at_ms <= 0 {
+            return self.updated_at.clone();
+        }
+        relative_time(self.updated_at_ms, now_ms)
     }
 
     /// 统计分集结果。
@@ -619,6 +715,38 @@ pub fn format_episodes(episodes: &[u32]) -> String {
         index += 1;
     }
     parts.join("、")
+}
+
+/// 当前 Unix epoch 毫秒。界面用它把时间戳换成人能扫读的相对时间。
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// 相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前。
+///
+/// 超过 7 天显示「很久以前」而不是编造日期：控制台没有本地时区格式化依赖，
+/// 具体时间在运行抽屉里仍可通过事件顺序判断。
+pub fn relative_time(epoch_ms: i64, now_ms: i64) -> String {
+    let delta = now_ms.saturating_sub(epoch_ms);
+    if delta < 60_000 {
+        return "刚刚".to_owned();
+    }
+    let minutes = delta / 60_000;
+    if minutes < 60 {
+        return format!("{minutes} 分钟前");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours} 小时前");
+    }
+    let days = hours / 24;
+    if days < 7 {
+        return format!("{days} 天前");
+    }
+    "7 天前".to_owned()
 }
 
 /// 把集号集合按单次上限分页；空集合返回空。

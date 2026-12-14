@@ -622,6 +622,7 @@ impl State {
                 episode_count INTEGER NOT NULL,
                 air_date TEXT,
                 aired TEXT NOT NULL DEFAULT '[]',
+                episodes_json TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (media_id, number)
             );
             ",
@@ -653,6 +654,18 @@ impl State {
                 [],
             )
             .context("为 tasks 表补充 items_json 列失败")?;
+        }
+        let has_episodes = conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('media_season') WHERE name = 'episodes_json'",
+            )?
+            .exists([])?;
+        if !has_episodes {
+            conn.execute(
+                "ALTER TABLE media_season ADD COLUMN episodes_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .context("为 media_season 表补充 episodes_json 列失败")?;
         }
         let has_schedule = conn
             .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'schedule'")?
@@ -1982,13 +1995,22 @@ impl State {
         let Some(id_num) = parse_id(id) else {
             return Ok(false);
         };
-        let changed = self
-            .conn()
+        let mut conn = self.conn();
+        let transaction = conn.transaction()?;
+        let changed = transaction
             .execute(
                 "UPDATE tasks SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
                 params![id_num, now_ms()],
             )
             .context("删除任务失败")?;
+        // 幂等记录还可能把后续请求指回这条已删除的任务；不清理的话客户端会拿到 404。
+        transaction
+            .execute(
+                "DELETE FROM idempotency WHERE location = ?1",
+                [format!("/api/v1/tasks/{id}")],
+            )
+            .context("清理任务幂等记录失败")?;
+        transaction.commit()?;
         Ok(changed == 1)
     }
 

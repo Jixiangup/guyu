@@ -26,4 +26,8 @@ interface http {
   // `label` 是展示用文件名（如「武动乾坤 S07E03.mp4」），宿主据此上报「校验第 N 集」的进度。
   // 非 2xx 状态返回错误；algorithm 目前支持 "sha256"。
   digest: func(url: string, headers: list<tuple<string, string>>, algorithm: string, label: string) -> result<string, http-error>;
+  // 流式 GET 远端文件的一个字节区间 [offset, offset+length) 并计算摘要。
+  // 返回 206 时最多读取 length 字节；服务端忽略 Range 返回 200 时只在 offset==0 接受，
+  // 读满 length 字节后停止。区间不完整、416 或其它非 2xx 都返回错误。
+  digest-range: func(url: string, headers: list<tuple<string, string>>, algorithm: string, label: string, offset: u64, length: u64) -> result<string, http-error>;
 }

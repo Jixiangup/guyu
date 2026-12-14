@@ -6,8 +6,9 @@ use guyu_extension_api as guyu;
 
 use guyu::abi::types::Candidate;
 use guyu_validator_pansou::{
-    Targets, candidate_episodes, contains_full_keyword, dedup, format_episode_ranges, is_full,
-    is_noise, local_episode_filter, parse_episode, parse_quark_share, rank, share_identity,
+    Targets, candidate_episodes, candidate_title_season, contains_full_keyword, dedup,
+    format_episode_ranges, is_full, is_noise, local_episode_filter, local_year_filter,
+    parse_episode, parse_quark_share, rank, share_identity,
 };
 
 fn candidate(
@@ -53,6 +54,16 @@ fn parse_episode_reads_season_and_episode_from_common_forms() {
     assert_eq!(parse_episode("凡人修仙传 第3集.mkv"), Some((None, 3)));
     assert_eq!(parse_episode("凡人修仙传 EP3.mp4"), Some((None, 3)));
     assert_eq!(parse_episode("03.mkv"), Some((None, 3)));
+    // 综艺按「期」编号；有上下两集时，第 10 期上/下对应连续的第 19/20 集。
+    assert_eq!(
+        parse_episode("现在就出发 第四季 第10期上：出发.mp4"),
+        Some((Some(4), 19))
+    );
+    assert_eq!(
+        parse_episode("现在就出发 第10期下：出发.mp4"),
+        Some((None, 20))
+    );
+    assert_eq!(parse_episode("现在就出发 第20期.mp4"), Some((None, 20)));
 }
 
 #[test]
@@ -372,6 +383,123 @@ fn local_filter_drops_non_quark_and_wrong_episode_candidates() {
         vec!["c1", "c4", "c5"],
         "保留含 201 集与无法判断的全集包；剔除 200 集与非夸克候选"
     );
+}
+
+#[test]
+fn candidate_title_season_reads_digit_and_chinese_markers() {
+    let chinese = candidate(
+        "c1",
+        "现在就出发 第二季",
+        "https://pan.quark.cn/s/a",
+        None,
+        &[],
+        "{}",
+    );
+    assert_eq!(candidate_title_season(&chinese), Some(2));
+
+    let digits = candidate(
+        "c2",
+        "现在就出发 第4季",
+        "https://pan.quark.cn/s/b",
+        None,
+        &[],
+        "{}",
+    );
+    assert_eq!(candidate_title_season(&digits), Some(4));
+
+    let unknown = candidate(
+        "c3",
+        "现在就出发 全季",
+        "https://pan.quark.cn/s/c",
+        None,
+        &[],
+        "{}",
+    );
+    assert_eq!(candidate_title_season(&unknown), None);
+}
+
+#[test]
+fn local_filter_drops_titles_from_another_season_before_inspection() {
+    let targets = Targets::Episodes {
+        season: 4,
+        episodes: vec![20],
+    };
+    let candidates = vec![
+        candidate(
+            "s2",
+            "现在就出发 第二季",
+            "https://pan.quark.cn/s/a",
+            None,
+            &[],
+            "{}",
+        ),
+        candidate(
+            "s4",
+            "现在就出发 第四季",
+            "https://pan.quark.cn/s/b",
+            None,
+            &[],
+            "{}",
+        ),
+        candidate(
+            "unknown",
+            "现在就出发",
+            "https://pan.quark.cn/s/c",
+            None,
+            &[],
+            "{}",
+        ),
+    ];
+
+    let kept = local_episode_filter(candidates, &targets);
+    let ids: Vec<&str> = kept.iter().map(|candidate| candidate.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["s4", "unknown"],
+        "标题写明别的季的候选应在盘点前剔除"
+    );
+}
+
+#[test]
+fn year_filter_rejects_remakes_of_other_years() {
+    let candidates = vec![
+        candidate(
+            "c1",
+            "悲惨世界 Les Misérables (2019)",
+            "https://pan.quark.cn/s/a",
+            None,
+            &["Les.Miserables.2019.mp4"],
+            "{}",
+        ),
+        candidate(
+            "c2",
+            "悲惨世界",
+            "https://pan.quark.cn/s/b",
+            None,
+            &["Les.Miserables.2012.2160p.mkv"],
+            "{}",
+        ),
+        candidate(
+            "c3",
+            "悲惨世界",
+            "https://pan.quark.cn/s/c",
+            None,
+            &["Les.Miserables.2026.WEB-DL.mp4"],
+            "{}",
+        ),
+        candidate(
+            "c4",
+            "悲惨世界",
+            "https://pan.quark.cn/s/d",
+            None,
+            &["Les.Miserables.1080p.mp4"],
+            "{}",
+        ),
+    ];
+    let (kept, rejected) = local_year_filter(candidates, Some(2026));
+    let ids: Vec<&str> = kept.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["c3", "c4"]);
+    assert_eq!(rejected.into_iter().collect::<Vec<_>>(), vec![2012, 2019]);
 }
 
 #[test]

@@ -21,7 +21,7 @@ use guyu_extension_api as guyu;
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
     sync::LazyLock,
 };
@@ -40,14 +40,19 @@ static SEASON_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?:$|[^a-z0-9])"));
 static EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:第\s*(\d{1,4})\s*[集话話]|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,4})(?:$|[^a-z0-9]))",
+        // 综艺按「第 20 期」命名，电视剧按「第 20 集」；两种都要认。
+        r"(?i)(?:第\s*(\d{1,4})\s*[集话話期]|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,4})(?:$|[^a-z0-9]))",
     )
 });
+/// 综艺的「第 10 期上 / 第 10 期下」。上下两集在元数据里可能是两个连续集号，
+/// 例如《现在就出发》第 4 季：第 10 期上 = 第 19 集，第 10 期下 = 第 20 集。
+static VARIETY_PART: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"第\s*(\d{1,4})\s*期\s*[（(\-—_\s]*([上中下])?"));
 static BARE_EPISODE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(r"^\s*(\d{1,4})(?:$|\s|[.\-_(\[])"));
 static MULTI_EPISODE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:E\d{1,4}[ ._]*[-~至][ ._]*(?:E|S\d+E)?\d{1,4}|E\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話])",
+        r"(?i)(?:E\d{1,4}[ ._]*[-~至][ ._]*(?:E|S\d+E)?\d{1,4}|E\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[-~至]\s*\d{1,4}\s*[集话話期])",
     )
 });
 static SEASON_MARKER: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
@@ -55,6 +60,9 @@ static SEASON_MARKER: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         r"(?i)第\s*([0-9]{1,3}|[零〇一二两三四五六七八九十]{1,3})\s*季|(?:^|[^a-z0-9])S(\d{1,3})(?:$|[^a-z0-9])",
     )
 });
+/// 标题/文件名里的年份。排除 `1920` 这类分辨率数字。
+static YEAR: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new(r"(?:19|20)\d{2}"));
 
 /// 中文数字（只覆盖 1-99 会用到的字符）。
 fn chinese_digit(character: char) -> Option<u32> {
@@ -104,12 +112,53 @@ fn parse_episode_number(text: &str) -> Option<u16> {
 
 /// 从一段文本里找集号：先认「第N集」/「EPN」，再认开头或季标记后面的裸数字。
 fn episode_in(text: &str) -> Option<u16> {
+    if let Some(parts) = VARIETY_PART.as_ref().ok()?.captures(text) {
+        let number = u32::from(parse_episode_number(parts.get(1)?.as_str())?);
+        let episode = match parts.get(2).map(|part| part.as_str()) {
+            Some("上") => number.checked_mul(2)?.checked_sub(1)?,
+            Some("下") => number.checked_mul(2)?,
+            // 上/中/下 三期拆分时绝对编号无法只看一个文件名确定；
+            // 由宿主传入的集标题做 token 对齐，这里不瞎猜。
+            Some("中") => return None,
+            _ => number,
+        };
+        return u16::try_from(episode).ok().filter(|episode| *episode > 0);
+    }
     if let Some(parts) = EPISODE.as_ref().ok()?.captures(text) {
         return parse_episode_number(parts.get(1).or_else(|| parts.get(2))?.as_str());
     }
     let parts = BARE_EPISODE.as_ref().ok()?.captures(text)?;
     parse_episode_number(parts.get(1)?.as_str())
         .filter(|episode| *episode != 1080 && *episode != 2160)
+}
+
+/// 综艺节目标题里的 `(期号, 上中下)`。用于把候选文件名和目标集的原始标题
+/// 按同一套 token 对齐；不依赖每期固定拆几集。
+pub fn variety_token(text: &str) -> Option<(u32, Option<char>)> {
+    let parts = VARIETY_PART.as_ref().ok()?.captures(text)?;
+    let number = parts.get(1)?.as_str().parse::<u32>().ok()?;
+    let part = parts.get(2).and_then(|part| part.as_str().chars().next());
+    Some((number, part))
+}
+
+/// 目标集的标题/日期是否能对上这个文件。
+fn hint_matches_file(file_name: &str, hint: &EpisodeHint) -> bool {
+    // 播出日期最可靠：2026-12-13 → 文件名里的 20261213。
+    if let Some(date) = hint.air_date.as_deref() {
+        let compact: String = date.chars().filter(char::is_ascii_digit).collect();
+        if compact.len() == 8 && file_name.contains(&compact) {
+            return true;
+        }
+    }
+
+    let name = hint.name.as_deref().unwrap_or_default();
+    if let (Some(target), Some(file)) = (variety_token(name), variety_token(file_name)) {
+        return target == file;
+    }
+    match (parse_episode(name), parse_episode(file_name)) {
+        (Some((_, target)), Some((_, file))) => target == file,
+        _ => false,
+    }
 }
 
 /// 从文件名解析 `(季, 集)`：季可以没有标记（None）。
@@ -304,10 +353,12 @@ fn range_text(start: u32, end: u32) -> String {
     }
 }
 
-fn episode_range_label(episodes: &[u32]) -> String {
+fn episode_range_label(episodes: &[u32], season: Option<u32>) -> String {
     let ranges = format_episode_ranges(episodes);
     if ranges.is_empty() {
         "无".to_string()
+    } else if let Some(season) = season {
+        format!("第 {season} 季第 {ranges} 集")
     } else {
         format!("第 {ranges} 集")
     }
@@ -339,10 +390,20 @@ pub fn candidate_episodes(c: &Candidate, season: u32) -> Vec<u16> {
     episodes
 }
 
-/// 最多查看内容的夸克分享数，以及凑够多少个命中就停止。每个分享要发几次请求，
-/// 不设上限会拖慢点播；夸克限速时这些上限保证校验阶段有界结束。
-const MAX_INSPECT: usize = 20;
-const MAX_MATCHES: usize = 3;
+/// 候选标题里明确写出的季号。分享标题常写「现在就出发 第二季」，
+/// 这类候选在盘点前就能判断与目标季无关，不必消耗网络预算。
+pub fn candidate_title_season(candidate: &Candidate) -> Option<u32> {
+    let parts = SEASON_MARKER.as_ref().ok()?.captures(&candidate.title)?;
+    let raw = parts.get(1).or_else(|| parts.get(2))?.as_str();
+    parse_season_number(raw)
+}
+
+/// 最多查看内容的夸克分享数。每个分享要发几次请求，不设上限会拖慢点播；
+/// 夸克限速时这个上限保证校验阶段有界结束。多集任务需要跨分享凑覆盖，
+/// 因此比单集任务留出更多余量。
+const MAX_INSPECT: usize = 32;
+/// 最多保留的候选数。覆盖已经凑齐时还会多留几条备选，供转存失败后换源。
+const MAX_KEPT: usize = 12;
 /// 单个分享里最多进入的目录层数与列目录请求数。
 const MAX_DEPTH: usize = 3;
 const MAX_LISTINGS: usize = 10;
@@ -350,7 +411,7 @@ const MAX_LISTINGS: usize = 10;
 const PAGE_SIZE: usize = 50;
 const MAX_PAGES: usize = 5;
 /// 一次校验里所有分享合计的列目录次数上限；用完保留未查验的候选，不再继续请求。
-const MAX_TOTAL_LISTINGS: usize = 48;
+const MAX_TOTAL_LISTINGS: usize = 96;
 
 /// 单个夸克响应允许解析的最大字节数；超出当作「暂时无法查看」保留候选，
 /// 而不是硬啃超大 JSON（可能耗尽 wasm 燃料 trap）。
@@ -380,6 +441,48 @@ pub enum Targets {
     Movie,
     /// 没有目标集号，只做规则过滤与排序。
     Unspecified,
+}
+
+/// 目标集的原始标题与首播日期，来自宿主保存的媒体元数据。
+///
+/// 综艺的集号不能只按数字猜：有的节目一期拆成上/中/下，有的只有一期一集，
+/// 还有的特辑临时多拆一段。用港台/元数据里的原始标题对齐文件名，才能把
+/// 「第10期下」稳定对应到第 20 集，而不是假设每期固定两集。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeHint {
+    pub name: Option<String>,
+    pub air_date: Option<String>,
+}
+
+/// 从 `SearchQuery.params` 读取宿主传来的目标集提示。
+pub fn episode_hints(params: &str) -> BTreeMap<u32, EpisodeHint> {
+    let value: Value = serde_json::from_str(params).unwrap_or(Value::Null);
+    let mut hints = BTreeMap::new();
+    for episode in value
+        .get("episodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(number) = episode.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Ok(number) = u32::try_from(number) else {
+            continue;
+        };
+        let name = episode
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string);
+        let air_date = episode
+            .get("air_date")
+            .and_then(Value::as_str)
+            .filter(|date| !date.trim().is_empty())
+            .map(str::to_string);
+        hints.insert(number, EpisodeHint { name, air_date });
+    }
+    hints
 }
 
 impl Targets {
@@ -538,6 +641,11 @@ impl Budget {
     /// 已用掉多少次列目录。
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    /// 是否还有列目录额度。
+    pub fn has_left(&self) -> bool {
+        self.used < self.limit
     }
 
     /// 申请一次列目录额度；没额度时返回 `false`。
@@ -743,21 +851,29 @@ fn load_dir(
 }
 
 /// 扫描一批条目，把命中目标季目标集的视频记进结果。
-fn scan_items(items: &[ShareItem], targets: &Targets, inspection: &mut Inspection) {
+fn scan_items(
+    items: &[ShareItem],
+    targets: &Targets,
+    inspection: &mut Inspection,
+    hints: &BTreeMap<u32, EpisodeHint>,
+) {
     for item in items
         .iter()
         .filter(|item| !item.dir && is_video(&item.name))
     {
         match targets {
             Targets::Episodes { season, episodes } => {
-                let Some((file_season, episode)) = parse_episode(&item.name) else {
-                    continue;
-                };
-                if file_season.is_some_and(|file_season| file_season != *season) {
+                if file_season(&item.name).is_some_and(|file_season| file_season != *season) {
                     continue;
                 }
-                let episode = u32::from(episode);
-                if episodes.contains(&episode) {
+                let parsed = parse_episode(&item.name).map(|(_, episode)| u32::from(episode));
+                let matched = episodes.iter().copied().find(|episode| {
+                    hints
+                        .get(episode)
+                        .is_some_and(|hint| hint_matches_file(&item.name, hint))
+                        || parsed == Some(*episode)
+                });
+                if let Some(episode) = matched {
                     inspection
                         .episodes
                         .entry(episode)
@@ -769,6 +885,16 @@ fn scan_items(items: &[ShareItem], targets: &Targets, inspection: &mut Inspectio
             Targets::Unspecified => {}
         }
     }
+}
+
+/// 文件名里写明的季号；没写返回 `None`。
+fn file_season(name: &str) -> Option<u32> {
+    if let Some((Some(season), _)) = parse_episode(name) {
+        return Some(season);
+    }
+    let parts = SEASON_MARKER.as_ref().ok()?.captures(name)?;
+    let raw = parts.get(1).or_else(|| parts.get(2))?.as_str();
+    parse_season_number(raw)
 }
 
 fn child_dirs(items: &[ShareItem]) -> Vec<String> {
@@ -800,6 +926,18 @@ pub fn inspect_share(
     targets: &Targets,
     budget: &mut Budget,
 ) -> Inspection {
+    inspect_share_with_hints(source, pwd_id, passcode, targets, budget, &BTreeMap::new())
+}
+
+/// 带目标集标题提示的盘点。提示只用于把文件名与原始标题对齐，不改变覆盖判定。
+pub fn inspect_share_with_hints(
+    source: &mut impl JsonSource,
+    pwd_id: &str,
+    passcode: &str,
+    targets: &Targets,
+    budget: &mut Budget,
+    hints: &BTreeMap<u32, EpisodeHint>,
+) -> Inspection {
     let mut inspection = Inspection::empty(Coverage::Unverified, "");
     if matches!(targets, Targets::Unspecified) {
         inspection.coverage = Coverage::Complete;
@@ -823,7 +961,7 @@ pub fn inspect_share(
         }
     };
     let mut scope_complete = true;
-    scan_items(&root, targets, &mut inspection);
+    scan_items(&root, targets, &mut inspection, hints);
     if satisfied(targets, &inspection) {
         inspection.coverage = Coverage::Complete;
         inspection.detail = "检查范围完整，目标集全部命中".to_string();
@@ -850,7 +988,7 @@ pub fn inspect_share(
                     if !pagination_complete {
                         scope_complete = false;
                     }
-                    scan_items(&items, targets, &mut inspection);
+                    scan_items(&items, targets, &mut inspection, hints);
                     next.extend(child_dirs(&items));
                 }
                 Err(InspectError::Invalid(failure, reason)) => {
@@ -884,6 +1022,7 @@ pub fn inspect_share(
         .copied()
         .filter(|episode| !inspection.episodes.contains_key(episode))
         .collect();
+    let season = targets.season();
     inspection.coverage = match (inspection.episodes.is_empty(), scope_complete) {
         (false, true) => Coverage::Partial,
         (true, true) if matches!(targets, Targets::Movie) && !inspection.files.is_empty() => {
@@ -896,18 +1035,18 @@ pub fn inspect_share(
     inspection.detail = match inspection.coverage {
         Coverage::Partial => format!(
             "已确认{}，缺{}",
-            episode_range_label(&covered),
-            episode_range_label(&missing)
+            episode_range_label(&covered, season),
+            episode_range_label(&missing, season)
         ),
         Coverage::Missing => format!(
             "检查范围完整，分享内没有目标集：缺{}",
-            episode_range_label(&missing)
+            episode_range_label(&missing, season)
         ),
         Coverage::Complete => "检查范围完整，目标已命中".to_string(),
         Coverage::Unverified | Coverage::Invalid => format!(
             "检查范围不完整（已确认{}，待验证{}）",
-            episode_range_label(&covered),
-            episode_range_label(&missing)
+            episode_range_label(&covered, season),
+            episode_range_label(&missing, season)
         ),
     };
     inspection
@@ -941,6 +1080,12 @@ fn annotate(candidate: &mut Candidate, inspection: &Inspection, targets: &Target
         object.insert("covered_episodes".to_string(), json!(covered));
         object.insert("missing_episodes".to_string(), json!(missing));
         object.insert("verify_detail".to_string(), json!(inspection.detail));
+        let episode_files: BTreeMap<&str, u32> = inspection
+            .episodes
+            .iter()
+            .flat_map(|(episode, files)| files.iter().map(move |file| (file.as_str(), *episode)))
+            .collect();
+        object.insert("episode_files".to_string(), json!(episode_files));
     }
     candidate.meta = meta.to_string();
 }
@@ -1024,8 +1169,10 @@ struct InspectSummary {
     invalid: Vec<&'static str>,
     unverified: usize,
     unexamined: usize,
-    /// 确认缺集的分享合起来少哪些目标集，失败信息里用区间说明缺口。
+    /// 所有被保留的候选合起来还缺哪些目标集，失败信息里用区间说明缺口。
     missing_episodes: Vec<u32>,
+    /// 目标季号；失败信息要写清是「第 4 季第 20 集」，不能只写集号。
+    season: Option<u32>,
 }
 
 impl InspectSummary {
@@ -1048,13 +1195,7 @@ impl InspectSummary {
             ));
         }
         if self.missing > 0 {
-            let mut detail = format!("{} 个分享确认没有目标集", self.missing);
-            if !self.missing_episodes.is_empty() {
-                detail.push_str(&format!(
-                    "（缺{}）",
-                    episode_range_label(&self.missing_episodes)
-                ));
-            }
+            let detail = format!("{} 个分享确认没有目标集", self.missing);
             details.push(detail);
         }
         if self.unverified > 0 {
@@ -1066,6 +1207,12 @@ impl InspectSummary {
         if !details.is_empty() {
             message.push('，');
             message.push_str(&details.join("，"));
+        }
+        if !self.missing_episodes.is_empty() {
+            message.push_str(&format!(
+                "；所有候选中仍未找到{}",
+                episode_range_label(&self.missing_episodes, self.season)
+            ));
         }
         if self.unexamined > 0 {
             message.push_str(&format!(
@@ -1082,26 +1229,36 @@ fn inspect_candidates(
     candidates: Vec<Candidate>,
     targets: &Targets,
     budget: &mut Budget,
+    hints: &BTreeMap<u32, EpisodeHint>,
 ) -> (Vec<Candidate>, InspectSummary) {
     let mut kept = Vec::new();
     let mut summary = InspectSummary::default();
     let mut source = HostHttp;
+    let target_episodes = targets.episodes();
+    summary.season = targets.season();
+    let mut covered = BTreeSet::new();
+    let candidate_count = candidates.len();
 
     for (index, mut candidate) in candidates.into_iter().enumerate() {
-        if summary.complete >= MAX_MATCHES {
+        // 覆盖已凑齐且留够备选就停止，避免把时间花在重复的全集分享上。
+        let coverage_complete =
+            !target_episodes.is_empty() && target_episodes.iter().all(|ep| covered.contains(ep));
+        if coverage_complete && kept.len() >= 3 {
             break;
         }
         let Some((pwd_id, passcode)) = parse_quark_share(&candidate.share_url) else {
             // 非夸克链接：当前转存链路走不下去，本地过滤已经剔除；这里再兜一层。
             continue;
         };
-        if summary.inspected >= MAX_INSPECT {
-            summary.unexamined = index;
+        if summary.inspected >= MAX_INSPECT || kept.len() >= MAX_KEPT || !budget.has_left() {
+            summary.unexamined = candidate_count.saturating_sub(index);
             break;
         }
         summary.inspected += 1;
 
-        let inspection = inspect_share(&mut source, &pwd_id, &passcode, targets, budget);
+        let inspection =
+            inspect_share_with_hints(&mut source, &pwd_id, &passcode, targets, budget, hints);
+        covered.extend(inspection.episodes.keys().copied());
         annotate(&mut candidate, &inspection, targets);
         match inspection.coverage {
             Coverage::Complete => {
@@ -1136,9 +1293,6 @@ fn inspect_candidates(
             }
             Coverage::Missing => {
                 summary.missing += 1;
-                summary
-                    .missing_episodes
-                    .extend(targets.episodes().iter().copied());
                 log::info(&format!(
                     "候选 {}（分享 {}…）已确认没有目标：{}",
                     candidate.id,
@@ -1165,6 +1319,11 @@ fn inspect_candidates(
             }
         }
     }
+    summary.missing_episodes = target_episodes
+        .iter()
+        .copied()
+        .filter(|episode| !covered.contains(episode))
+        .collect();
     log::info(&format!(
         "查看 {} 个夸克分享：完整 {}、部分 {}、确认缺集 {}、待验证 {}、不可用 {}",
         summary.inspected,
@@ -1189,6 +1348,7 @@ fn validate(
     candidates: Vec<Candidate>,
 ) -> Result<Vec<Candidate>, String> {
     let targets = targets_of(&q, ctx_episodes);
+    let hints = episode_hints(&q.params);
 
     // b) 规则过滤：title 是 sample/trailer/预告 的候选剔除；文件名是这些词的剔除
     let mut candidates: Vec<Candidate> = candidates
@@ -1218,6 +1378,25 @@ fn validate(
             before - candidates.len()
         ));
     }
+
+    // 同名翻拍：年份是身份的一部分，选错版本比没有资源更糟。
+    let (filtered, rejected_years) = local_year_filter(candidates, q.year);
+    if filtered.is_empty() && !rejected_years.is_empty() {
+        let years: Vec<String> = rejected_years.iter().map(u32::to_string).collect();
+        return Err(format!(
+            "没有找到 {} 年的版本；搜索到的候选是 {} 年的",
+            q.year.unwrap_or_default(),
+            years.join("、")
+        ));
+    }
+    if !rejected_years.is_empty() {
+        log::info(&format!(
+            "年份过滤剔除 {} 个其它年份的候选（目标 {} 年）",
+            rejected_years.len(),
+            q.year.unwrap_or_default()
+        ));
+    }
+    candidates = filtered;
 
     // a) 链接检测：PANSOU_BASE_URL 已配置时剔除 state=bad 的失效链接（API 不可用时跳过）
     if let Some(base) = env_get("PANSOU_BASE_URL")
@@ -1249,12 +1428,25 @@ fn validate(
             log::info(&format!("本地规则先剔除 {dropped} 个明显不含目标的候选"));
         }
         let mut budget = Budget::default();
-        let (kept, summary) = inspect_candidates(local, &targets, &mut budget);
+        let (kept, summary) = inspect_candidates(local, &targets, &mut budget, &hints);
         if kept.is_empty() {
             return Err(summary.failure_message());
         }
         candidates = kept;
     }
+
+    // 盘点后文件名已经回填，再按年份过滤一次：搜索阶段 meta 里的标题常常没有年份，
+    // 年份只写在分享内文件名里（`Les.Miserables.2012...`）。
+    let (filtered, rejected_years) = local_year_filter(candidates, q.year);
+    if filtered.is_empty() && !rejected_years.is_empty() {
+        let years: Vec<String> = rejected_years.iter().map(u32::to_string).collect();
+        return Err(format!(
+            "没有找到 {} 年的版本；搜索到的候选是 {} 年的",
+            q.year.unwrap_or_default(),
+            years.join("、")
+        ));
+    }
+    candidates = filtered;
 
     // c) 排序：覆盖结论优先，再按已确认集数、全集标记与大小
     candidates.sort_by_key(|c| rank(c, target));
@@ -1300,6 +1492,11 @@ pub fn local_episode_filter(candidates: Vec<Candidate>, targets: &Targets) -> Ve
             if parse_quark_share(&candidate.share_url).is_none() {
                 return false;
             }
+            // 标题写明别的季时直接剔除：这类分享的目录再翻也不会有目标集。
+            if candidate_title_season(candidate).is_some_and(|title_season| title_season != *season)
+            {
+                return false;
+            }
             let positions = candidate_positions(candidate);
             positions.is_empty()
                 || positions.iter().any(|(file_season, episode)| {
@@ -1308,6 +1505,55 @@ pub fn local_episode_filter(candidates: Vec<Candidate>, targets: &Targets) -> Ve
                 })
         })
         .collect()
+}
+
+/// 候选里能确认出的年份（标题、note、文件名）。
+pub fn candidate_years(candidate: &Candidate) -> BTreeSet<u32> {
+    let mut text = candidate.title.clone();
+    if !candidate.files.is_empty() {
+        text.push(' ');
+        text.push_str(&candidate.files.join(" "));
+    }
+    if let Ok(meta) = serde_json::from_str::<Value>(&candidate.meta)
+        && let Some(note) = meta.get("note").and_then(Value::as_str)
+    {
+        text.push(' ');
+        text.push_str(note);
+    }
+    YEAR.as_ref()
+        .map(|regex| {
+            regex
+                .find_iter(&text)
+                .filter_map(|found| found.as_str().parse::<u32>().ok())
+                .filter(|year| *year != 1920)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 年份不匹配的候选直接剔除。同名翻拍很常见，选错年份比没有资源更糟。
+///
+/// 返回 `(保留的候选, 被剔除候选里出现过的年份)`。
+pub fn local_year_filter(
+    candidates: Vec<Candidate>,
+    year: Option<u32>,
+) -> (Vec<Candidate>, BTreeSet<u32>) {
+    let Some(year) = year else {
+        return (candidates, BTreeSet::new());
+    };
+    let mut rejected_years = BTreeSet::new();
+    let kept = candidates
+        .into_iter()
+        .filter(|candidate| {
+            let years = candidate_years(candidate);
+            if years.is_empty() || years.contains(&year) {
+                return true;
+            }
+            rejected_years.extend(years);
+            false
+        })
+        .collect();
+    (kept, rejected_years)
 }
 
 impl guyu::Extension for Component {

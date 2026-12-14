@@ -397,6 +397,34 @@ macro_rules! impl_host_traits {
                 )
                 .map_err(HttpError::Transport)
             }
+
+            fn digest_range(
+                &mut self,
+                url: String,
+                headers: Vec<(String, String)>,
+                algorithm: String,
+                label: String,
+                offset: u64,
+                length: u64,
+            ) -> Result<String, abi::$m::guyu::abi::http::HttpError> {
+                use abi::$m::guyu::abi::http::HttpError;
+                let parsed = url::Url::parse(&url)
+                    .map_err(|error| HttpError::Transport(format!("地址无效:{error}")))?;
+                if let Err(reason) = self.check_allowlist(&parsed) {
+                    return Err(HttpError::Denied(reason));
+                }
+                digest_url_range(
+                    &self.http,
+                    &self.upload_progress,
+                    &parsed,
+                    &headers,
+                    &algorithm,
+                    &label,
+                    offset,
+                    length,
+                )
+                .map_err(HttpError::Transport)
+            }
         }
 
         impl abi::$m::guyu::abi::lock::Host for HostState {
@@ -581,6 +609,18 @@ macro_rules! define_fs_host {
                 digest_file(&p, &path, &algorithm)
             }
 
+            fn digest_range(
+                &mut self,
+                path: String,
+                algorithm: String,
+                offset: u64,
+                length: u64,
+            ) -> Result<String, String> {
+                self.require(CAP_FS_STAGE_READ, None)?;
+                let p = self.staging_path(&path)?;
+                digest_file_range(&p, &path, &algorithm, offset, Some(length))
+            }
+
             fn remove(&mut self, path: String) -> Result<(), String> {
                 self.require(CAP_FS_STAGE_WRITE, None)?;
                 let p = self.staging_path(&path)?;
@@ -648,17 +688,45 @@ fn new_hasher(algorithm: &str) -> Result<Sha256, String> {
 
 /// 流式计算暂存文件的摘要，不把整份文件读进内存。
 pub fn digest_file(path: &Path, display: &str, algorithm: &str) -> Result<String, String> {
+    digest_file_range(path, display, algorithm, 0, None)
+}
+
+/// 暂存文件一个字节区间的摘要。`length` 为 `None` 时读到文件末尾。
+///
+/// 区间超出文件大小时按实际可读字节算，但返回错误并写明实际读到的字节数，
+/// 让调用方知道抽样区间没有覆盖到预期内容。
+pub fn digest_file_range(
+    path: &Path,
+    display: &str,
+    algorithm: &str,
+    offset: u64,
+    length: Option<u64>,
+) -> Result<String, String> {
     let mut hasher = new_hasher(algorithm)?;
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("无法读取待校验文件 {display}:{error}"))?;
+    if offset > 0 {
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))
+            .map_err(|error| format!("定位待校验文件 {display} 到 {offset} 失败:{error}"))?;
+    }
+    let mut reader = std::io::Read::take(&mut file, length.unwrap_or(u64::MAX));
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut read_total = 0u64;
     loop {
-        let read = std::io::Read::read(&mut file, &mut buffer)
+        let read = std::io::Read::read(&mut reader, &mut buffer)
             .map_err(|error| format!("读取待校验文件 {display} 失败:{error}"))?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
+        read_total += read as u64;
+    }
+    if let Some(length) = length
+        && read_total != length
+    {
+        return Err(format!(
+            "请求区间超出文件大小：offset={offset}，请求 {length} 字节，实际只读到 {read_total} 字节（{display}）"
+        ));
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -700,20 +768,109 @@ pub fn digest_url(
         episode,
         total,
     );
+    read_and_hash(&mut response, &mut hasher, &mut meter, None)?;
+    meter.report(api_transfer::TransferPhase::Verifying);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// 读取响应体并更新摘要；`limit` 为 `Some(n)` 时最多读 n 字节，读满立即停止。
+///
+/// 返回实际读取的字节数。两种 digest 共用这一段循环，避免区间逻辑和完整逻辑各写一遍。
+fn read_and_hash(
+    reader: &mut impl std::io::Read,
+    hasher: &mut Sha256,
+    meter: &mut TransferMeter,
+    limit: Option<u64>,
+) -> Result<u64, String> {
     let mut buffer = vec![0u8; 256 * 1024];
+    let mut remaining = limit.unwrap_or(u64::MAX);
+    let mut read_total = 0u64;
     loop {
-        let read = std::io::Read::read(&mut response, &mut buffer)
+        if remaining == 0 {
+            break;
+        }
+        let capacity = buffer
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let read = std::io::Read::read(reader, &mut buffer[..capacity])
             .map_err(|error| format!("读取远端文件失败:{}", root_cause(&error)))?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
         meter.record(read as u64);
+        read_total += read as u64;
+        remaining = remaining.saturating_sub(read as u64);
         if meter.should_report() {
             meter.report(api_transfer::TransferPhase::Verifying);
         }
     }
+    Ok(read_total)
+}
+
+/// 读取远端文件的一个区间并计算摘要。
+///
+/// 服务端支持 Range 时返回 206；忽略 Range 返回 200 时只允许从 0 开始抽样，
+/// 否则说明存储不支持区间读取，必须换完整校验或只比大小。
+pub fn digest_url_range(
+    http: &reqwest::blocking::Client,
+    progress: &Option<Arc<TransferProgressFn>>,
+    url: &url::Url,
+    headers: &[(String, String)],
+    algorithm: &str,
+    label: &str,
+    offset: u64,
+    length: u64,
+) -> Result<String, String> {
+    if length == 0 {
+        return Err("区间长度不能为 0".to_string());
+    }
+    let end = offset
+        .checked_add(length)
+        .and_then(|value| value.checked_sub(1))
+        .ok_or_else(|| format!("区间越界：offset={offset} length={length}"))?;
+    let mut hasher = new_hasher(algorithm)?;
+    let mut request = http
+        .get(url.clone())
+        .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS))
+        .header("Range", format!("bytes={offset}-{end}"));
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    let mut response = request
+        .send()
+        .map_err(|error| format!("读取远端文件失败:{}", root_cause(&error)))?;
+    let status = response.status();
+    if status.as_u16() == 416 {
+        return Err(format!("读取远端区间失败（HTTP 416，区间 {offset}-{end}）"));
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "读取远端区间失败（HTTP {}，区间 {offset}-{end}）",
+            status.as_u16()
+        ));
+    }
+    if status.as_u16() == 200 && offset != 0 {
+        return Err(format!(
+            "存储不支持区间请求，无法抽样校验，请把上传后校验改为完整 sha256 或只比大小（HTTP 200，区间 {offset}-{end}）"
+        ));
+    }
+    let episode = guyu_core::episode_number(label).map(u32::from);
+    let mut meter = TransferMeter::new(
+        progress.clone(),
+        api_transfer::TransferDirection::Upload,
+        url.to_string(),
+        label.to_string(),
+        episode,
+        length,
+    );
+    let read = read_and_hash(&mut response, &mut hasher, &mut meter, Some(length))?;
     meter.report(api_transfer::TransferPhase::Verifying);
+    if read != length {
+        return Err(format!(
+            "远端区间不完整：请求 {length} 字节，实际读到 {read} 字节（区间 {offset}-{end}）"
+        ));
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -1429,6 +1586,7 @@ impl LoadedExtension {
             title: context.task.title.clone(),
             episode: (episodes.len() == 1).then(|| episodes[0]),
             season: context.task.season,
+            year: None,
             kind: context.task.kind.into(),
             categories: context
                 .task
@@ -1499,6 +1657,7 @@ impl LoadedExtension {
             title: title.to_string(),
             episode: None,
             season,
+            year: None,
             kind: kind.into(),
             categories: Vec::new(),
             params: params.to_string(),

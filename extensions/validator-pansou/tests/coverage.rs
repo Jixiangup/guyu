@@ -4,7 +4,7 @@
 
 use guyu_validator_pansou::{
     Budget, Coverage, InspectError, Inspection, JsonSource, ShareFailure, Targets,
-    classify_business_error, inspect_share,
+    classify_business_error, episode_hints, inspect_share, inspect_share_with_hints,
 };
 use serde_json::{Value, json};
 
@@ -382,7 +382,47 @@ fn season_marks_must_match_the_target_season() {
         &mut budget,
     );
     assert_eq!(inspection.coverage, Coverage::Missing);
-    assert!(inspection.detail.contains("缺第 3 集"));
+    assert!(
+        inspection.detail.contains("第 1 季第 3 集"),
+        "缺集说明必须带季号：{}",
+        inspection.detail
+    );
+}
+
+#[test]
+fn episode_titles_map_split_variety_parts_to_sequential_numbers() {
+    let mut source = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![
+                file("20261212 第10期上：我和春城有个约会.mp4"),
+                file("20261213 第10期下：我和春城有个约会.mp4"),
+            ]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+    let hints = episode_hints(
+        r#"{"episodes":[
+            {"number":19,"name":"第10期上：我和春城有个约会","air_date":"2026-12-12"},
+            {"number":20,"name":"第10期下：我和春城有个约会","air_date":"2026-12-13"}
+        ]}"#,
+    );
+    let mut budget = Budget::default();
+    let inspection = inspect_share_with_hints(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 4,
+            episodes: vec![19, 20],
+        },
+        &mut budget,
+        &hints,
+    );
+
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(episodes_of(&inspection), vec![19, 20]);
+    assert!(inspection.episodes[&20][0].contains("第10期下"));
 }
 
 #[test]

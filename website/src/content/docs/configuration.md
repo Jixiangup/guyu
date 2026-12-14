@@ -30,6 +30,7 @@ updated: 2026.12.14
 | `TMDB_LANGUAGE` | `metadata-tmdb` | `zh-CN` | 元数据语言 |
 | `GUYU_COMPLETE_LIMIT` | 宿主 | `10` | 一次补全任务最多补几集（1 到 100）；每集约 1 到 2 GB，缺得多就多提交几次 |
 | `PUBLISH_OPENLIST_ROOT` | `publisher-openlist` | 空 | 成品要送到的 OpenList 挂载路径，如 `/nas-media`；该存储须是可写的 Local 存储，且根目录就是 Jellyfin 媒体库根。不填则跳过发布（宿主与媒体库在同一台机器时） |
+| `PUBLISH_OPENLIST_VERIFY` | `publisher-openlist` | `full` | 上传后校验档位：`full` 完整 sha256、`sample` 首/中/尾各 4 MiB、`size` 只比大小 |
 | `JELLYFIN_URL` | `notifier-jellyfin` | 空 | Jellyfin 地址 |
 | `JELLYFIN_API_KEY` | `notifier-jellyfin` | 空 | Jellyfin 控制台生成的 API Key |
 | `JELLYFIN_MEDIA_ROOT` | `notifier-jellyfin` | 空 | Jellyfin 容器内看到的媒体根；与 `MEDIA_ROOT` 一致时留空 |

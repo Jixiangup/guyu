@@ -82,6 +82,7 @@ fn record(id: &str) -> MediaRecord {
             number: 1,
             total_episodes: 10,
             aired: vec![1, 2, 3],
+            episodes: Vec::new(),
         }],
     }
 }
@@ -119,6 +120,26 @@ fn runs_fill_library_state_on_media() {
     assert_eq!(media[0].seasons[0].library, vec![1]);
 }
 
+/// 电影没有季与集，完成的正片运行仍必须让「已入库」成立。
+#[test]
+fn movie_runs_mark_the_feature_as_in_library() {
+    let mut record = record("m-movie");
+    record.kind = ApiMediaKind::Movie;
+    record.seasons.clear();
+    let mut media = media_from_records(&[record]);
+
+    let mut done = task("悲惨世界", "m-movie");
+    done.kind = ApiMediaKind::Movie;
+    done.status = ApiRunStatus::Done;
+    done.episodes.clear();
+    done.season = None;
+    let runs = runs_from_tasks(&[done]);
+
+    apply_runs_to_media(&mut media, &runs);
+    assert!(media[0].seasons.is_empty(), "电影的季列表必须保持为空");
+    assert!(media[0].in_library, "正片完成即整片入库");
+}
+
 #[test]
 fn event_patches_an_existing_run_only() {
     let tasks = vec![task("雾隐之城", "123")];
@@ -154,4 +175,25 @@ fn runs_keep_task_identity() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].id, "t-雾隐之城");
     assert_eq!(runs[0].status, RunStatus::Running);
+}
+
+#[test]
+fn candidate_coverage_comes_from_validation_metadata() {
+    let mut row = task("现在就出发", "m2");
+    row.candidates = vec![guyu_api::Candidate {
+        id: "c1".to_owned(),
+        title: "现在就出发 第四季".to_owned(),
+        share_url: "https://pan.quark.cn/s/abc".to_owned(),
+        source: "pansou".to_owned(),
+        size: Some(2 * 1024 * 1024 * 1024),
+        files: vec!["现在出发 S04E19.mp4".to_owned()],
+        meta: r#"{"coverage":"partial","covered_episodes":[19],"missing_episodes":[20]}"#
+            .to_owned(),
+    }];
+
+    let runs = runs_from_tasks(&[row]);
+    let candidate = &runs[0].candidates[0];
+    assert_eq!(candidate.episodes, vec![19]);
+    assert_eq!(candidate.missing, vec![20]);
+    assert_eq!(candidate.name, "现在就出发 第四季");
 }

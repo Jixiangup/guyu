@@ -290,6 +290,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r6".to_owned(),
             media_id: "m6".to_owned(),
+            kind: MediaKind::Series,
             title: "长风渡口".to_owned(),
             season: 1,
             episodes: vec![201, 202],
@@ -299,6 +300,7 @@ pub fn runs() -> Vec<Run> {
             step_label: "校验".to_owned(),
             message: "正在校验第 201、202 集".to_owned(),
             updated_at: "刚刚".to_owned(),
+            updated_at_ms: 1_797_253_000_000,
             items: vec![
                 RunItem {
                     episode: 201,
@@ -318,6 +320,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r4".to_owned(),
             media_id: "m5".to_owned(),
+            kind: MediaKind::Series,
             title: "周末厨房".to_owned(),
             season: 1,
             episodes: episodes(1, 10),
@@ -327,6 +330,7 @@ pub fn runs() -> Vec<Run> {
             step_label: "转存到夸克".to_owned(),
             message: "正在转存第 4 / 10 集".to_owned(),
             updated_at: "12-12 10:31".to_owned(),
+            updated_at_ms: 1_797_240_000_000,
             items: vec![
                 RunItem {
                     episode: 4,
@@ -346,6 +350,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r2".to_owned(),
             media_id: "m4".to_owned(),
+            kind: MediaKind::Series,
             title: "机械花园".to_owned(),
             season: 1,
             episodes: episodes(1, 8),
@@ -355,6 +360,7 @@ pub fn runs() -> Vec<Run> {
             step_label: "选择资源".to_owned(),
             message: "3 个候选等待确认".to_owned(),
             updated_at: "12-12 10:22".to_owned(),
+            updated_at_ms: 1_797_239_000_000,
             items: Vec::new(),
             candidates: vec![
                 Candidate {
@@ -363,6 +369,7 @@ pub fn runs() -> Vec<Run> {
                     source: "夸克".to_owned(),
                     size: "8.4 GB".to_owned(),
                     episodes: episodes(1, 8),
+                    missing: Vec::new(),
                 },
                 Candidate {
                     id: "c-机械花园 2".to_owned(),
@@ -370,6 +377,7 @@ pub fn runs() -> Vec<Run> {
                     source: "夸克".to_owned(),
                     size: "11.2 GB".to_owned(),
                     episodes: episodes(1, 4),
+                    missing: Vec::new(),
                 },
                 Candidate {
                     id: "c-机械花园 W".to_owned(),
@@ -377,6 +385,7 @@ pub fn runs() -> Vec<Run> {
                     source: "夸克".to_owned(),
                     size: "6.1 GB".to_owned(),
                     episodes: episodes(1, 8),
+                    missing: Vec::new(),
                 },
             ],
             auto: false,
@@ -385,6 +394,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r1".to_owned(),
             media_id: "m1".to_owned(),
+            kind: MediaKind::Series,
             title: "雾隐之城".to_owned(),
             season: 1,
             episodes: vec![6, 10],
@@ -394,6 +404,7 @@ pub fn runs() -> Vec<Run> {
             step_label: "搜索资源".to_owned(),
             message: "第 10 集没有可用候选".to_owned(),
             updated_at: "12-12 09:41".to_owned(),
+            updated_at_ms: 1_797_238_000_000,
             items: vec![
                 RunItem {
                     episode: 6,
@@ -413,6 +424,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r3".to_owned(),
             media_id: "m1".to_owned(),
+            kind: MediaKind::Series,
             title: "雾隐之城".to_owned(),
             season: 1,
             episodes: episodes(1, 9),
@@ -422,6 +434,7 @@ pub fn runs() -> Vec<Run> {
             step_label: "发布".to_owned(),
             message: "8 集已发布到媒体库".to_owned(),
             updated_at: "12-11 22:08".to_owned(),
+            updated_at_ms: 1_797_237_000_000,
             items: episodes(1, 9)
                 .into_iter()
                 .map(|episode| RunItem {
@@ -441,6 +454,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r5".to_owned(),
             media_id: "m2".to_owned(),
+            kind: MediaKind::Movie,
             title: "短短的夏天".to_owned(),
             season: 1,
             episodes: vec![1],
@@ -450,6 +464,7 @@ pub fn runs() -> Vec<Run> {
             step_label: "发布".to_owned(),
             message: "已入库并完成 Jellyfin 索引".to_owned(),
             updated_at: "12-10 20:14".to_owned(),
+            updated_at_ms: 1_797_236_000_000,
             items: vec![RunItem {
                 episode: 1,
                 state: RunItemState::Done,

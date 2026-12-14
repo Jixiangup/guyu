@@ -23,6 +23,8 @@ interface types {
     categories: list<category>,
     /// 附加参数 JSON（质量偏好等）
     params: string,
+    /// 目标作品年份；按片名临时建的任务可能为空。
+    year: option<u32>,
   }
 
   /// 候选资源
@@ -153,6 +155,18 @@ interface types {
     air-date: option<string>,
     /// 已播出的集号（升序）。整季都已播完时就是 1 到 `episode-count`。
     aired: list<u32>,
+    /// 每集的标题与首播日期；只保证目标季有值，其它季可以为空。
+    episodes: list<episode-info>,
+  }
+
+  /// 单集的展示信息。
+  record episode-info {
+    /// 集号，从 1 开始。
+    number: u32,
+    /// 集标题，例如「第10期下：我和春城有个约会」。
+    name: option<string>,
+    /// 首播日期，形如 `2026-12-13`。
+    air-date: option<string>,
   }
 
   /// 媒体元数据（metadata 扩展 → 宿主）。电影没有季与集，`seasons`、`aired` 为空。

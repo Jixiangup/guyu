@@ -59,16 +59,39 @@ pub fn render(
             .flex_wrap()
             .gap(px(20.))
             .children(filtered.into_iter().map(|media| {
-                let season = media.first_season();
-                let progress = season
-                    .map(|season| {
-                        if season.aired.is_empty() {
-                            0.
-                        } else {
-                            season.library_count() as f32 / season.aired.len() as f32
-                        }
-                    })
-                    .unwrap_or(0.);
+                // 电影没有季与集，不能按「已入库 x/y 集」算进度：入库即整片完成。
+                let (progress, description) = if media.kind.is_movie() {
+                    let progress = if media.in_library { 1. } else { 0. };
+                    let description = if media.in_library {
+                        "电影 · 已入库".to_owned()
+                    } else {
+                        "电影 · 未点播".to_owned()
+                    };
+                    (progress, description)
+                } else {
+                    let progress = media
+                        .first_season()
+                        .map(|season| {
+                            if season.aired.is_empty() {
+                                0.
+                            } else {
+                                season.library_count() as f32 / season.aired.len() as f32
+                            }
+                        })
+                        .unwrap_or(0.);
+                    let description = media.first_season().map_or_else(
+                        || format!("{} · 已入库 {}", media.kind.label(), media.library_total()),
+                        |season| {
+                            format!(
+                                "{} · 已入库 {}/{} 集",
+                                media.kind.label(),
+                                season.library_count(),
+                                season.aired.len()
+                            )
+                        },
+                    );
+                    (progress, description)
+                };
                 let card_id = format!("lib-{}", media.id);
                 let open_id = media.id.clone();
                 let hover_id = media.id.clone();
@@ -80,17 +103,6 @@ pub fn render(
                     Transition::new(Duration::from_millis(180)),
                     window,
                     cx,
-                );
-                let description = media.first_season().map_or_else(
-                    || format!("{} · 已入库 {}", media.kind.label(), media.library_total()),
-                    |season| {
-                        format!(
-                            "{} · 已入库 {}/{} 集",
-                            media.kind.label(),
-                            season.library_count(),
-                            season.aired.len()
-                        )
-                    },
                 );
 
                 let card = CardButton::new(card_id, format!("打开 {}", media.title))

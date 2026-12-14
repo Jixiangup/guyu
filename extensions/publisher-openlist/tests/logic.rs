@@ -3,11 +3,42 @@
 //! 这些函数不碰网络与宿主能力，可以在宿主机上直接跑，不需要 wasm 运行时。
 
 use guyu_publisher_openlist::{
-    Chunk, chunk_backoff_ms, chunk_failure_message, chunk_headers, chunk_retryable,
+    Chunk, VerifyMode, chunk_backoff_ms, chunk_failure_message, chunk_headers, chunk_retryable,
     complete_headers, digest_mismatch_message, init_headers, missing_chunks, multipart_unsupported,
     parse_multipart_completion, parse_multipart_status, parse_multipart_upload, parse_remote_file,
-    parse_reply, percent_encode, put_headers, remote_path, remote_size,
+    parse_reply, percent_encode, put_headers, remote_path, remote_size, sample_ranges,
 };
+
+#[test]
+fn verify_mode_parses_known_values_and_rejects_unknown() {
+    assert_eq!(VerifyMode::parse(None), Ok(VerifyMode::Full));
+    assert_eq!(VerifyMode::parse(Some("full")), Ok(VerifyMode::Full));
+    assert_eq!(VerifyMode::parse(Some("sample")), Ok(VerifyMode::Sample));
+    assert_eq!(VerifyMode::parse(Some("size")), Ok(VerifyMode::Size));
+    let error = VerifyMode::parse(Some("fast")).expect_err("未知档位必须报错");
+    assert!(error.contains("fast"), "错误要带原值：{error}");
+}
+
+#[test]
+fn sample_ranges_cover_head_middle_tail_without_overlap() {
+    let segment = 4;
+    // 小于三段的最小值：退化，由调用方走完整校验。
+    assert!(sample_ranges(11, segment).expect("区间").is_empty());
+    // 恰好 12：首/中/尾相接但不重叠。
+    assert_eq!(
+        sample_ranges(12, segment).expect("区间"),
+        vec![(0, 4), (4, 4), (8, 4)]
+    );
+    // 13 字节的奇数文件：中段以中点为中心。
+    let ranges = sample_ranges(13, segment).expect("区间");
+    assert_eq!(ranges, vec![(0, 4), (4, 4), (9, 4)]);
+    for window in ranges.windows(2) {
+        assert!(window[0].0 + window[0].1 <= window[1].0, "区间不能重叠");
+    }
+    for (offset, length) in ranges {
+        assert!(offset + length <= 13, "区间不能越界");
+    }
+}
 
 /// 从请求头列表里取值，找不到返回 None。
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

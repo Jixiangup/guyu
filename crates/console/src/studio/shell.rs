@@ -303,10 +303,14 @@ fn icon_button(
     selected: bool,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
+    // 与前进/后退/刷新同一套几何：图标裸放，悬停块贴着一圈呼吸。
+    // 标题栏里所有图标按钮必须等宽等高，否则视觉上会一高一低、一宽一窄。
     Button::new(id)
         .variant(ButtonVariant::Ghost)
-        .size(ButtonSize::Small)
+        .size(ButtonSize::XSmall)
         .icon(icon)
+        .rounded(px(6.))
+        .px(px(5.))
         .selected(selected)
         .tooltip(tooltip)
         .on_click(on_click)
