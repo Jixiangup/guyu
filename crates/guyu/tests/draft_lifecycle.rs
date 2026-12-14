@@ -9,7 +9,7 @@ use serde_json::json;
 use support::{TOKEN, get, harness, post, request, send};
 
 fn draft_body(title: &str) -> serde_json::Value {
-    json!({"title": title, "kind": "tv", "episodes": [1]})
+    json!({"title": title, "kind": "series", "episodes": [1]})
 }
 
 async fn create(app: &axum::Router, title: &str) -> String {
@@ -87,7 +87,9 @@ async fn drafts_survive_restart_and_stay_unexecuted() {
                 &guyu_core::TaskRequest {
                     title: "重启草稿".into(),
                     episodes: vec![3],
-                    kind: guyu_core::MediaKind::Tv,
+                    kind: guyu_core::MediaKind::Series,
+                    categories: Vec::new(),
+                    media_id: None,
                     decision_strategy: None,
                     share_url: None,
                     decision_params: None,
@@ -132,7 +134,9 @@ fn legacy_episode_only_records_fail_loudly_instead_of_becoming_completion_tasks(
             &guyu_core::TaskRequest {
                 title: "旧记录".into(),
                 episodes: vec![3],
-                kind: guyu_core::MediaKind::Tv,
+                kind: guyu_core::MediaKind::Series,
+                categories: Vec::new(),
+                media_id: None,
                 decision_strategy: None,
                 share_url: None,
                 decision_params: None,
@@ -172,7 +176,7 @@ fn legacy_episode_only_records_fail_loudly_instead_of_becoming_completion_tasks(
             "UPDATE tasks SET req_json = ?2 WHERE id = ?1",
             rusqlite::params![
                 id.parse::<i64>().expect("任务 ID 是整数"),
-                r#"{"title":"旧记录","episodes":[3],"kind":"tv","decision_strategy":null,"share_url":null,"decision_params":null,"force":false}"#,
+                r#"{"title":"旧记录","episodes":[3],"kind":"series","decision_strategy":null,"share_url":null,"decision_params":null,"force":false}"#,
             ],
         )
         .expect("写入迁移后的格式");
@@ -196,7 +200,7 @@ async fn draft_can_be_edited_then_started_once() {
             Method::PATCH,
             &format!("/api/v1/tasks/{id}"),
             Some(TOKEN),
-            Some(&json!({"title": "改过的片名", "episodes": [5, 6], "kind": "anime"})),
+            Some(&json!({"title": "改过的片名", "episodes": [5, 6], "kind": "series"})),
         ),
     )
     .await;
@@ -204,7 +208,7 @@ async fn draft_can_be_edited_then_started_once() {
     let updated = updated.json();
     assert_eq!(updated["title"], "改过的片名");
     assert_eq!(updated["episodes"], json!([5, 6]));
-    assert_eq!(updated["kind"], "anime");
+    assert_eq!(updated["kind"], "series");
 
     assert_eq!(start(&h.app, &id).await.status, StatusCode::ACCEPTED);
     let queued = get(&h.app, &format!("/api/v1/tasks/{id}")).await.json();
@@ -235,7 +239,7 @@ async fn start_validation_failure_keeps_the_draft() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "补全任务", "kind": "tv"})),
+        Some(&json!({"title": "补全任务", "kind": "series"})),
     )
     .await;
     let id = reply.json()["id"].as_str().unwrap_or_default().to_string();
@@ -359,7 +363,8 @@ async fn metadata_results_are_versioned_and_late_results_are_dropped() {
     let mut metadata = guyu_api::TaskMetadata {
         status: MetadataStatus::Matched,
         source: "tmdb".into(),
-        media_id: "42".into(),
+        external_id: "42".into(),
+        kind: Some(guyu_core::MediaKind::Series),
         matched_title: "元数据".into(),
         ..guyu_api::TaskMetadata::default()
     };
@@ -414,7 +419,9 @@ fn cancel_source_round_trips_through_state() {
     let request = guyu_core::TaskRequest {
         title: "来源".into(),
         episodes: vec![1],
-        kind: guyu_core::MediaKind::Tv,
+        kind: guyu_core::MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,
@@ -535,7 +542,9 @@ fn metadata_input_version_depends_on_title_kind_and_explicit_id() {
     let base = guyu_core::TaskRequest {
         title: "示例".into(),
         episodes: vec![1],
-        kind: guyu_core::MediaKind::Tv,
+        kind: guyu_core::MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,
@@ -571,7 +580,9 @@ fn first_claim_fact_survives_a_restart() {
         let request = guyu_core::TaskRequest {
             title: "跨重启领取".into(),
             episodes: vec![1],
-            kind: guyu_core::MediaKind::Tv,
+            kind: guyu_core::MediaKind::Series,
+            categories: Vec::new(),
+            media_id: None,
             decision_strategy: None,
             share_url: None,
             decision_params: None,
@@ -605,7 +616,9 @@ fn interrupted_metadata_queries_are_recovered_on_restart() {
         let request = guyu_core::TaskRequest {
             title: "查询中断".into(),
             episodes: vec![1],
-            kind: guyu_core::MediaKind::Tv,
+            kind: guyu_core::MediaKind::Series,
+            categories: Vec::new(),
+            media_id: None,
             decision_strategy: None,
             share_url: None,
             decision_params: None,
@@ -638,7 +651,9 @@ fn retry_splits_season_suffix_from_legacy_titles() {
     let request = guyu_core::TaskRequest {
         title: "武动乾坤第七季".into(),
         episodes: vec![1, 2],
-        kind: guyu_core::MediaKind::Anime,
+        kind: guyu_core::MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,
@@ -663,7 +678,9 @@ fn attempts_persist_across_retry_and_round_increments() {
     let request = guyu_core::TaskRequest {
         title: "换源".into(),
         episodes: vec![163, 164],
-        kind: guyu_core::MediaKind::Tv,
+        kind: guyu_core::MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,
@@ -719,7 +736,9 @@ fn user_choice_source_is_recorded_and_cleared_when_reverting_to_candidates() {
     let request = guyu_core::TaskRequest {
         title: "人工选择".into(),
         episodes: vec![1],
-        kind: guyu_core::MediaKind::Tv,
+        kind: guyu_core::MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,

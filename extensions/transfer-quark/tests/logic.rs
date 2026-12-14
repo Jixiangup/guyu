@@ -171,10 +171,9 @@ fn select_honours_explicit_wanted_files() {
 }
 
 #[test]
-fn category_name_maps_media_kinds() {
-    assert_eq!(category_name("movie"), "电影");
-    assert_eq!(category_name("anime"), "动画");
-    assert_eq!(category_name("variety"), "综艺");
-    assert_eq!(category_name("tv"), "电视剧");
-    assert_eq!(category_name("unknown"), "电视剧");
+fn category_name_prefers_structure_then_subject() {
+    assert_eq!(category_name("movie", &[]), "电影");
+    assert_eq!(category_name("series", &[]), "电视剧");
+    assert_eq!(category_name("series", &["animation".to_owned()]), "动画");
+    assert_eq!(category_name("series", &["variety".to_owned()]), "综艺");
 }

@@ -18,8 +18,8 @@ use guyu_api::{
 use guyu_ui::PillTone;
 
 use super::model::{
-    Airing, AiringStatus, Credits, EpisodeState, Media, MediaKind as ViewKind, Person, Run,
-    RunItem, RunItemState, RunStatus, Season,
+    Airing, AiringStatus, Category, Credits, EpisodeState, Media, MediaKind as ViewKind, Person,
+    Run, RunItem, RunItemState, RunStatus, Season,
 };
 
 /// 把宿主的媒体记录转换成界面用的媒体，按标题排序。
@@ -29,7 +29,10 @@ pub fn media_from_records(records: &[MediaRecord]) -> Vec<Media> {
     media
 }
 
-fn media_from_record(record: &MediaRecord) -> Media {
+/// 把一条宿主媒体记录转换成界面模型。
+///
+/// 单条转换用在「加入媒体库之后立刻打开详情」：宿主刚返回的记录不必再等一次列表刷新。
+pub fn media_from_record(record: &MediaRecord) -> Media {
     let seasons: Vec<Season> = record
         .seasons
         .iter()
@@ -68,6 +71,7 @@ fn media_from_record(record: &MediaRecord) -> Media {
             .map(|member| Person {
                 name: member.name.clone(),
                 role: member.role.clone(),
+                avatar_url: member.avatar_url.clone(),
             })
             .collect(),
     };
@@ -81,6 +85,12 @@ fn media_from_record(record: &MediaRecord) -> Media {
         source: record.source.clone(),
         overview: record.overview.clone(),
         poster_url: record.poster_url.clone(),
+        backdrop_url: record.backdrop_url.clone(),
+        categories: record
+            .categories
+            .iter()
+            .map(|category| Category::from_api(*category))
+            .collect(),
         seasons,
         // 是否入库由任务的发布结果决定，`apply_runs` 会补上。
         in_library: false,
@@ -139,7 +149,9 @@ fn run_from_task(task: &TaskRow) -> Run {
 
     Run {
         id: task.id.clone(),
-        media_id: format!("{}#{}", normalize(&task.title), task.season.unwrap_or(1)),
+        // 任务挂在媒体上；按片名临时建的任务没有媒体归属，界面里不归入任何一部片子。
+        media_id: task.media_id.clone().unwrap_or_default(),
+        title: task.title.clone(),
         season: task.season.unwrap_or(1),
         episodes: task.episodes.clone(),
         status,
@@ -150,7 +162,36 @@ fn run_from_task(task: &TaskRow) -> Run {
         updated_at: task.updated_at.to_string(),
         items,
         candidates,
+        // 列表接口不带当前文件进度：它在事件里推进，收到事件后再填。
+        transfer: None,
         auto: false,
+    }
+}
+
+/// 宿主传输进度 → 界面进度。
+fn transfer_progress(info: &guyu_api::TransferInfo) -> super::model::TransferProgress {
+    super::model::TransferProgress {
+        episode: info.episode,
+        bytes: info.bytes,
+        total: info.total,
+        rate: info.rate,
+        phase: transfer_phase_label(info.direction, info.phase),
+    }
+}
+
+fn transfer_phase_label(
+    direction: guyu_api::TransferDirection,
+    phase: guyu_api::TransferPhase,
+) -> String {
+    let moving = match direction {
+        guyu_api::TransferDirection::Download => "下载",
+        guyu_api::TransferDirection::Upload => "上传",
+    };
+    match phase {
+        guyu_api::TransferPhase::Sending => format!("{moving}中"),
+        guyu_api::TransferPhase::Sent => format!("{moving}完成"),
+        guyu_api::TransferPhase::Verifying => "校验中".to_owned(),
+        guyu_api::TransferPhase::Done => "已完成".to_owned(),
     }
 }
 
@@ -165,6 +206,12 @@ pub fn apply_event_to_runs(runs: &mut [Run], event: &guyu_api::TaskEvent) -> boo
 
     run.status = map_status(event.status);
     run.progress = event.progress;
+    // 传输进度是高频状态：只更新进度条，不进事件列表。
+    if let Some(transfer) = event.transfer.as_ref() {
+        run.transfer = Some(transfer_progress(transfer));
+    } else if map_status(event.status).is_terminal() {
+        run.transfer = None;
+    }
     if let Some(message) = event.message.clone() {
         run.message = message;
     }
@@ -201,7 +248,8 @@ pub fn apply_event_to_runs(runs: &mut [Run], event: &guyu_api::TaskEvent) -> boo
     true
 }
 
-fn map_status(status: ApiRunStatus) -> RunStatus {
+/// 宿主状态 → 界面状态。事件处理也要用它判断「状态是否真的变了」。
+pub fn map_status(status: ApiRunStatus) -> RunStatus {
     match status {
         ApiRunStatus::Draft | ApiRunStatus::Queued => RunStatus::Queued,
         ApiRunStatus::Running => RunStatus::Running,
@@ -234,10 +282,8 @@ impl ViewKind {
     /// 从宿主媒体类型转换。
     pub fn from(kind: ApiMediaKind) -> Self {
         match kind {
-            ApiMediaKind::Tv => Self::Tv,
+            ApiMediaKind::Series => Self::Series,
             ApiMediaKind::Movie => Self::Movie,
-            ApiMediaKind::Anime => Self::Anime,
-            ApiMediaKind::Variety => Self::Variety,
         }
     }
 }
@@ -296,11 +342,6 @@ pub fn apply_runs_to_media(media: &mut [Media], runs: &[Run]) {
 
         entry.in_library = in_library;
     }
-}
-
-/// 归一化片名，用于拼运行与媒体的关联键。
-fn normalize(title: &str) -> String {
-    title.trim().to_lowercase()
 }
 
 /// 统计某一季中每集的状态，便于界面一次性取用。

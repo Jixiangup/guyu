@@ -53,7 +53,7 @@ pub fn subnav(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .label("运行记录")
                 .accessibility_label("运行记录")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.route = Route::Runs;
+                    this.navigate(Route::Runs, cx);
                     cx.notify();
                 })),
         )
@@ -69,7 +69,7 @@ pub fn subnav(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement 
                 .label("方案编排")
                 .accessibility_label("方案编排")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.route = Route::Profiles;
+                    this.navigate(Route::Profiles, cx);
                     cx.notify();
                 })),
         )

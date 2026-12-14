@@ -17,9 +17,9 @@ use super::{
     super::{
         model::{Media, Run, RunItemState},
         shell::run_pill,
-        state::{Overlay, PreviewState, SearchItem, StudioApp},
+        state::{Overlay, SearchItem, SearchState, StudioApp},
     },
-    detail::avatar,
+    detail::person_avatar,
 };
 
 /// 渲染当前浮层。
@@ -101,7 +101,7 @@ fn search_thumb(item: &SearchItem, theme: &guyu_ui::GuyuTheme) -> gpui_kit::AnyE
             .next()
             .map(|first| first.to_string())
             .unwrap_or_default(),
-        SearchItem::Create { .. } => "+".to_owned(),
+        SearchItem::Found { .. } => "+".to_owned(),
     };
 
     div()
@@ -146,32 +146,47 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let colors = theme.tokens.colors;
     let items = app.search_items();
     let selected_index = app.search_index.min(items.len().saturating_sub(1));
+    let library_count = items
+        .iter()
+        .filter(|item| matches!(item, SearchItem::Open { .. }))
+        .count();
+    let found_count = items.len() - library_count;
 
-    let rows = div()
-        // 列表语义：读屏会把这一组当成可选项，而不是散落的文字。
-        .id("search-results")
-        .role(gpui_kit::Role::List)
-        .aria_label("搜索结果")
-        .flex()
-        .flex_col()
-        .children(items.iter().enumerate().map(|(index, item)| {
-            let selected = index == selected_index;
-            let label = item.accessible_label();
-            let subtitle = item.subtitle().to_owned();
-            let item_id = item.element_id();
-            // 片库条目用成功色（绿）标出「在剧场／已入库」，放在行尾，别挤标题。
-            let badge = match item {
-                SearchItem::Open { in_library, .. } => {
-                    Some((SearchItem::open_badge(*in_library), PillTone::Success))
-                }
-                SearchItem::Create { .. } => None,
+    // 片库已有作品和数据源作品是两种集合：分成两组并各自带标题，
+    // 不混成一张没有说明的列表。
+    let mut children: Vec<gpui_kit::AnyElement> = Vec::new();
+    let mut group: Option<&str> = None;
+    for (index, item) in items.iter().enumerate() {
+        let in_library = matches!(item, SearchItem::Open { .. });
+        let heading = if in_library { "剧场" } else { "数据源" };
+        if group != Some(heading) {
+            let count = if in_library {
+                library_count
+            } else {
+                found_count
             };
-            let overview = item
-                .overview()
-                .map(|text| clip_text(text.trim(), 50))
-                .filter(|text| !text.is_empty());
+            children.push(section_header(heading, count, &theme).into_any_element());
+            group = Some(heading);
+        }
 
-            // 用真按钮承载：指针、Tab、Enter 与读屏激活走同一条路径。
+        let selected = index == selected_index;
+        let label = item.accessible_label();
+        let subtitle = item.subtitle().to_owned();
+        let item_id = item.element_id();
+        let badge = match item {
+            SearchItem::Open { in_library, .. } => {
+                Some((SearchItem::open_badge(*in_library), PillTone::Success))
+            }
+            // 数据源里的作品还没进片库：用中性色标出，避免和「在剧场」混淆。
+            SearchItem::Found { .. } => Some(("未加入", PillTone::Neutral)),
+        };
+        let overview = item
+            .overview()
+            .map(|text| clip_text(text.trim(), 50))
+            .filter(|text| !text.is_empty());
+
+        // 用真按钮承载：指针、Tab、Enter 与读屏激活走同一条路径。
+        children.push(
             CardButton::new(item_id.clone(), label)
                 .description(subtitle.clone())
                 .selected(selected)
@@ -206,15 +221,10 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                                 .gap(px(3.))
                                 .flex_1()
                                 .min_w_0()
-                                .child(match item {
-                                    SearchItem::Open { title, .. } => {
-                                        div().text_size(px(13.)).child(title.clone())
-                                    }
-                                    SearchItem::Create { title, .. } => div()
-                                        .text_size(px(13.))
-                                        .text_color(theme.status.accent)
-                                        .child(format!("创建点播「{title}」")),
-                                })
+                                .child(div().text_size(px(13.)).child(match item {
+                                    SearchItem::Open { title, .. } => title.clone(),
+                                    SearchItem::Found { title, .. } => title.clone(),
+                                }))
                                 .child(
                                     div()
                                         .text_size(px(11.))
@@ -239,7 +249,18 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                             )
                         }),
                 )
-        }));
+                .into_any_element(),
+        );
+    }
+
+    let rows = div()
+        // 列表语义：读屏会把这一组当成可选项，而不是散落的文字。
+        .id("search-results")
+        .role(gpui_kit::Role::List)
+        .aria_label("搜索结果")
+        .flex()
+        .flex_col()
+        .children(children);
 
     div()
         .flex()
@@ -259,70 +280,98 @@ fn search(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
                         .aria_label("搜索或点播"),
                 ),
         )
-        .child(preview_row(app, cx))
+        .child(search_row(app, cx))
         .child(div().h(px(1.)).bg(colors.border))
         .child(rows)
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
                 .px(px(16.))
                 .py(px(10.))
-                .text_size(px(10.5))
-                .text_color(colors.muted_foreground)
-                .child("↑↓ 选择 · Enter 打开或创建 · Esc 关闭"),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.5))
+                        .text_color(colors.muted_foreground)
+                        .child("↑↓ 选择 · Enter 打开或加入媒体库 · Esc 关闭"),
+                )
+                // 浮层只放下最匹配的几条；真的搜过且有结果时，才给一条进入
+                // 完整页面（带分组与筛选）的路。空关键字下片库默认条目不算搜索结果。
+                .when(
+                    !items.is_empty() && !app.query.trim().is_empty(),
+                    |footer| {
+                        footer.child(
+                            Button::new("search-show-all")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::XSmall)
+                                .label("查看全部结果")
+                                .accessibility_label("查看全部结果")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_search_page(window, cx);
+                                })),
+                        )
+                    },
+                ),
         )
 }
 
-/// 数据源预查状态。
+/// 搜索结果的分组标题：说明这一组是什么、有几条。
+fn section_header(title: &str, count: usize, theme: &guyu_ui::GuyuTheme) -> gpui_kit::AnyElement {
+    div()
+        .px(px(16.))
+        .pt(px(10.))
+        .pb(px(6.))
+        .text_size(px(10.5))
+        .text_color(theme.tokens.colors.muted_foreground)
+        .child(format!("{title} · {count}"))
+        .into_any_element()
+}
+
+/// 数据源搜索状态。
 ///
-/// 命中的版本已经作为「创建点播」列表项出现在下面，这里只说明当前状态，
+/// 命中的作品已经作为列表项出现在下面，这里只说明当前状态与结果数量，
 /// 不再单独列一遍可点选项。
-fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
+fn search_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
 
-    let content: gpui_kit::AnyElement = match &app.preview {
-        PreviewState::Idle => div().into_any_element(),
-        PreviewState::Loading => div()
+    let content: gpui_kit::AnyElement = match &app.search {
+        SearchState::Idle => div().into_any_element(),
+        SearchState::Loading => div()
             .flex()
             .items_center()
             .gap(px(8.))
-            // 转圈图标 + 文字：查询期间没有创建入口，别让人误以为能直接建。
-            .child(Spinner::new("preview-spinner").size(SpinnerSize::Small))
+            // 转圈图标 + 文字：查询期间没有可加入的条目，别让人误以为已经搜完。
+            .child(Spinner::new("search-spinner").size(SpinnerSize::Small))
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(colors.muted_foreground)
-                    .child("正在查询元数据源…"),
+                    .child("正在查询数据源…"),
             )
             .into_any_element(),
-        PreviewState::Failed(message) => {
-            preview_note(format!("元数据查询失败：{message}"), theme.status.danger)
+        SearchState::Failed(message) => {
+            search_note(format!("数据源查询失败：{message}"), theme.status.danger)
         }
-        PreviewState::NoExtension => preview_note(
-            "宿主没有安装元数据扩展，无法查询匹配，不能创建",
-            colors.muted_foreground,
-        ),
-        PreviewState::Ready(items) if items.is_empty() => preview_note(
-            "数据源没有匹配到这部片子，不能创建",
-            colors.muted_foreground,
-        ),
-        PreviewState::Ready(items) => {
-            let new_versions = app.preview_new_version_count();
-            if new_versions == 0 {
-                preview_note(
-                    "匹配到的版本都已在剧场，打开上面的条目即可",
-                    colors.muted_foreground,
-                )
-            } else if new_versions == items.len() {
-                preview_note(
-                    format!("数据源匹配到 {} 个版本，选中一行再点创建", items.len()),
+        SearchState::Ready(items) if items.is_empty() => {
+            search_note("数据源没有匹配到这部片子", colors.muted_foreground)
+        }
+        SearchState::Ready(items) => {
+            let new_items = app.search_new_count();
+            if new_items == 0 {
+                search_note(
+                    "匹配到的作品都已在剧场，打开上面的条目即可",
                     colors.muted_foreground,
                 )
             } else {
-                preview_note(
+                search_note(
                     format!(
-                        "数据源匹配到 {} 个版本，已在剧场的只保留上面的条目",
-                        items.len()
+                        "数据源匹配到 {} 部作品，选一条加入媒体库（{} 部未加入）",
+                        items.len(),
+                        new_items
                     ),
                     colors.muted_foreground,
                 )
@@ -341,8 +390,8 @@ fn preview_row(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
         .child(content)
 }
 
-/// 预查区的一行提示文字。
-fn preview_note(
+/// 数据源区的一行提示文字。
+fn search_note(
     text: impl Into<gpui_kit::SharedString>,
     color: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
@@ -362,7 +411,7 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
     let media_title = app
         .media(&run.media_id)
         .map(|media| media.title.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| run.title.clone());
     let steps = ["搜索", "校验", "决策", "转存", "下载", "发布"];
     let run_id = run.id.clone();
     let failed = run.summary().failed;
@@ -396,6 +445,41 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
                 )
                 .children(Some(run_pill(run.status))),
         )
+        // 当前文件的传输进度：字节与速率是高频状态，用一条进度条表达，
+        // 不写进下面的步骤与分集列表，也不进右侧「事件」流。
+        .children(run.transfer.as_ref().map(|transfer| {
+            let ratio = transfer.ratio().unwrap_or(0.);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(16.))
+                .pt(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .text_color(colors.muted_foreground)
+                        .child(transfer.summary())
+                        .child(format!("{:.0}%", ratio * 100.)),
+                )
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(colors.secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(ratio))
+                                .rounded_full()
+                                .bg(theme.status.accent),
+                        ),
+                )
+        }))
         .child(
             div()
                 .flex()
@@ -562,7 +646,7 @@ fn cast_dialog(app: &StudioApp, media_id: &str, cx: &mut Context<StudioApp>) -> 
                         .items_center()
                         .gap(px(10.))
                         .w(px(280.))
-                        .child(avatar(&person.name, 44.))
+                        .child(person_avatar(person, 44.))
                         .child(
                             div()
                                 .flex()

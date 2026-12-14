@@ -58,7 +58,8 @@ fn query() -> SearchQuery {
         title: "测试".into(),
         episode: Some(1),
         season: None,
-        kind: MediaKind::Anime,
+        kind: MediaKind::Series,
+        categories: Vec::new(),
         params: "{}".into(),
     }
 }
@@ -106,12 +107,14 @@ fn publishes_new_version_and_isolates_in_flight_calls() -> Result<()> {
 
     let new_extension = registry.snapshot().get("search-hot").expect("新版本已激活");
     assert_ne!(new_extension.content_hash, old_extension.content_hash);
+    // 两个固件都在 run 里 trap，区别只在慢速固件会先忙等：新调用若还在旧版本上，
+    // 就会像旧调用一样卡住；这里断言它立刻返回错误，证明换的是新组件。
     let new_result = new_extension.call_search(query(), &[1]);
     assert!(
         new_result
             .as_ref()
-            .is_err_and(|error| error.to_string().contains("无法识别")),
-        "新版本应立即返回 skip：{new_result:?}"
+            .is_err_and(|error| error.to_string().contains("调用失败")),
+        "新版本应立即执行自己的存根：{new_result:?}"
     );
     let new_elapsed = started.elapsed();
 

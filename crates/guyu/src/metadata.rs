@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use guyu_api::{MetadataStatus, TaskEvent, TaskMetadata};
-use guyu_core::{ExtensionKind, LookupStatus, MediaInfo, TaskRequest};
+use guyu_core::{ExtensionKind, LookupStatus, MediaInfo, MediaRef, TaskRequest};
 
 use crate::{
     events::event_of,
@@ -49,7 +49,8 @@ pub fn to_metadata(info: MediaInfo) -> TaskMetadata {
             MetadataStatus::NoMatch
         },
         source: info.source,
-        media_id: info.media_id,
+        external_id: info.external_id,
+        kind: Some(info.kind),
         matched_title: info.title,
         year: info.year,
         overview: info.overview,
@@ -57,6 +58,7 @@ pub fn to_metadata(info: MediaInfo) -> TaskMetadata {
         season: (info.season > 0).then_some(info.season),
         latest_aired: info.latest_aired,
         aired: info.aired,
+        categories: info.categories,
         error: None,
     }
 }
@@ -120,12 +122,41 @@ pub fn request(
 fn finish(state: &State, sink: Option<EventSink>, id: &str, version: &str, metadata: TaskMetadata) {
     match state.finish_metadata(id, version, &metadata) {
         Ok(true) => {
+            link_media(state, id, &metadata);
             if let (Some(sink), Ok(Some(record))) = (sink, state.get_task(id)) {
                 sink(event_of(&record, now_ms()));
             }
         }
         Ok(false) => debug!(task_id = id, "元数据结果已过期或任务已删除，丢弃"),
         Err(error) => warn!(task_id = id, %error, "写入元数据结果失败"),
+    }
+}
+
+/// 按片名建的任务匹配到的作品如果已经在片库里，就把它挂到那部媒体上。
+///
+/// CLI、bot 这类客户端只给片名；匹配到的数据源条目已经在库时，任务应当归到
+/// 同一部作品下，否则控制台里它会变成一条没有归属的运行。只在任务还没有媒体
+/// 归属时补一次，已有归属的以创建时指定的为准。
+fn link_media(state: &State, id: &str, metadata: &TaskMetadata) {
+    if !metadata.is_matched() || metadata.external_id.is_empty() {
+        return;
+    }
+    let Some(kind) = metadata.kind else {
+        return;
+    };
+    let reference = MediaRef {
+        source: metadata.source.clone(),
+        kind,
+        external_id: metadata.external_id.clone(),
+    };
+    match state.find_media(&reference) {
+        Ok(Some(media_id)) => {
+            if let Err(error) = state.link_task_media(id, &media_id) {
+                warn!(task_id = id, %error, "补任务媒体归属失败");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => warn!(task_id = id, %error, "查询媒体归属失败"),
     }
 }
 

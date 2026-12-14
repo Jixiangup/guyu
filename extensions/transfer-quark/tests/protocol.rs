@@ -398,7 +398,8 @@ fn transfer_rotates_expired_token_and_saves_only_selected_file() {
             season: 1,
             files: Vec::new(),
             episodes: vec![3],
-            kind: "anime".to_string(),
+            kind: "series".to_string(),
+            categories: vec!["animation".to_string()],
             dest: String::new(),
         },
     )
@@ -406,7 +407,8 @@ fn transfer_rotates_expired_token_and_saves_only_selected_file() {
 
     assert_eq!(
         paths,
-        vec!["/guyu-staging/动画/凡人修仙传/凡人修仙传.S01E03.mkv"]
+        vec!["/guyu-staging/动画/凡人修仙传/凡人修仙传.S01E03.mkv"],
+        "动画是中转目录的分类，剧集是结构"
     );
     assert_eq!(rotate_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -510,6 +512,7 @@ fn temporary_network_error_keeps_credentials() {
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )
@@ -553,6 +556,7 @@ fn missing_episode_does_not_create_directories_or_save() {
             files: Vec::new(),
             episodes: vec![9],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )
@@ -624,6 +628,7 @@ fn season_seven_share_only_saves_episode_from_season_seven() {
             files: Vec::new(),
             episodes: vec![3],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )
@@ -698,6 +703,7 @@ fn explicit_file_is_saved_from_subdirectory() {
             files: Vec::new(),
             episodes: vec![3],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )
@@ -768,6 +774,7 @@ fn configured_stage_fid_uses_real_directory_path() {
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: "stage-fid".to_string(),
         },
     )
@@ -830,6 +837,7 @@ fn http_error_status_is_exposed_without_body_leak() {
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )
@@ -976,6 +984,7 @@ fn authorized_credentials_are_reused_after_restart() {
             files: Vec::new(),
             episodes: vec![1],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )
@@ -1085,6 +1094,7 @@ fn concurrent_transfers_rotate_only_once() {
                     files: Vec::new(),
                     episodes: vec![1],
                     kind: "tv".to_string(),
+                    categories: Vec::new(),
                     dest: String::new(),
                 },
             )
@@ -1163,6 +1173,7 @@ fn unknown_saveas_result_is_verified_before_retrying() {
             files: Vec::new(),
             episodes: vec![3],
             kind: "tv".to_string(),
+            categories: Vec::new(),
             dest: String::new(),
         },
     )

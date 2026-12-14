@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::task::MediaKind;
+use crate::task::{Category, MediaKind};
 
 /// 连载状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +54,9 @@ pub struct CastMember {
     /// 饰演角色或职务。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
+    /// 头像地址；数据源没给时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
 }
 
 /// 一季的集数信息。
@@ -71,7 +74,7 @@ pub struct SeasonRecord {
 /// 片库里的一部媒体。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRecord {
-    /// 媒体 ID。元数据源给出稳定 ID 时用它，否则用宿主生成的标题键。
+    /// 宿主生成的媒体 ID，与任何数据源无关。
     pub id: String,
     /// 媒体类型。
     pub kind: MediaKind,
@@ -92,6 +95,12 @@ pub struct MediaRecord {
     /// 海报地址。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poster_url: Option<String>,
+    /// 背景大图地址；数据源没给时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_url: Option<String>,
+    /// 作品分类，由元数据源的类型标签派生。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<Category>,
     /// 导演。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub director: Option<String>,
@@ -109,22 +118,101 @@ pub struct MediaRecord {
     pub seasons: Vec<SeasonRecord>,
 }
 
-/// 媒体列表响应。
+/// 数据源里的一部作品。
+///
+/// 外部 ID 只在这里出现，永远不进媒体主键与任务：换数据源时媒体身份不变。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaList {
-    /// 当前页的媒体。
-    pub items: Vec<MediaRecord>,
+pub struct MediaRef {
+    /// 数据源名称，例如 `tmdb`。
+    pub source: String,
+    /// 作品结构类型。
+    pub kind: MediaKind,
+    /// 数据源里这部作品自己的 ID。
+    pub external_id: String,
 }
 
-/// 元数据预查请求：在创建任务之前先看看数据源能匹配到什么。
+/// 搜索结果里的一部作品。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetadataPreviewRequest {
-    /// 用户输入的片名。
+pub struct MediaFound {
+    /// 作品在数据源里的位置。
+    pub media: MediaRef,
+    /// 标题。
     pub title: String,
-    /// 媒体类型；缺省时由扩展按片名推断。
+    /// 原名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<MediaKind>,
-    /// 目标季。
+    pub original_title: Option<String>,
+    /// 年份。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub season: Option<u32>,
+    pub year: Option<u32>,
+    /// 简介。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    /// 海报地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    /// 背景大图地址；数据源没给时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_url: Option<String>,
+    /// 作品分类。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<Category>,
+    /// 已经在库时给出媒体 ID，客户端据此显示「已加入」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+}
+
+/// 一季的数据源事实。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSeason {
+    /// 季号，从 1 开始。
+    pub number: u32,
+    /// 总集数。
+    pub episode_count: u32,
+    /// 首播日期，形如 `2019-01-27`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_date: Option<String>,
+}
+
+/// 数据源里一部作品的详情，含全部分季。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSource {
+    /// 作品在数据源里的位置。
+    pub media: MediaRef,
+    /// 标题。
+    pub title: String,
+    /// 原名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    /// 年份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    /// 简介。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    /// 海报地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    /// 背景大图地址；数据源没给时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_url: Option<String>,
+    /// 作品分类。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<Category>,
+    /// 全部分季；电影为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seasons: Vec<SourceSeason>,
+    /// 已经在库时给出媒体 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+}
+
+/// 把数据源里的一部作品加入媒体库。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddMediaRequest {
+    /// 数据源名称。
+    pub source: String,
+    /// 作品结构类型。
+    pub kind: MediaKind,
+    /// 数据源里这部作品自己的 ID。
+    pub external_id: String,
 }

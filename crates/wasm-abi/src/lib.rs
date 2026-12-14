@@ -16,20 +16,33 @@ macro_rules! define_conversions {
         impl From<guyu_core::MediaKind> for $m::guyu::abi::types::MediaKind {
             fn from(v: guyu_core::MediaKind) -> Self {
                 match v {
-                    guyu_core::MediaKind::Tv => Self::Tv,
+                    guyu_core::MediaKind::Series => Self::Series,
                     guyu_core::MediaKind::Movie => Self::Movie,
-                    guyu_core::MediaKind::Anime => Self::Anime,
-                    guyu_core::MediaKind::Variety => Self::Variety,
                 }
             }
         }
         impl From<$m::guyu::abi::types::MediaKind> for guyu_core::MediaKind {
             fn from(v: $m::guyu::abi::types::MediaKind) -> Self {
                 match v {
-                    $m::guyu::abi::types::MediaKind::Tv => Self::Tv,
+                    $m::guyu::abi::types::MediaKind::Series => Self::Series,
                     $m::guyu::abi::types::MediaKind::Movie => Self::Movie,
-                    $m::guyu::abi::types::MediaKind::Anime => Self::Anime,
-                    $m::guyu::abi::types::MediaKind::Variety => Self::Variety,
+                }
+            }
+        }
+
+        impl From<guyu_core::Category> for $m::guyu::abi::types::Category {
+            fn from(v: guyu_core::Category) -> Self {
+                match v {
+                    guyu_core::Category::Animation => Self::Animation,
+                    guyu_core::Category::Variety => Self::Variety,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::Category> for guyu_core::Category {
+            fn from(v: $m::guyu::abi::types::Category) -> Self {
+                match v {
+                    $m::guyu::abi::types::Category::Animation => Self::Animation,
+                    $m::guyu::abi::types::Category::Variety => Self::Variety,
                 }
             }
         }
@@ -41,6 +54,7 @@ macro_rules! define_conversions {
                     episode: v.episode,
                     season: v.season,
                     kind: v.kind.into(),
+                    categories: v.categories.into_iter().map(Into::into).collect(),
                     params: v.params,
                 }
             }
@@ -52,6 +66,7 @@ macro_rules! define_conversions {
                     episode: v.episode,
                     season: v.season,
                     kind: v.kind.into(),
+                    categories: v.categories.into_iter().map(Into::into).collect(),
                     params: v.params,
                 }
             }
@@ -91,6 +106,7 @@ macro_rules! define_conversions {
                     episodes: v.episodes,
                     season: v.season,
                     kind: v.kind.into(),
+                    categories: v.categories.into_iter().map(Into::into).collect(),
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
                     decision_params: v.decision_params,
@@ -105,10 +121,91 @@ macro_rules! define_conversions {
                     episodes: v.episodes,
                     season: v.season,
                     kind: v.kind.into(),
+                    categories: v.categories.into_iter().map(Into::into).collect(),
+                    // 媒体归属由宿主掌握，扩展看不到内部 ID。
+                    media_id: None,
                     decision_strategy: v.decision_strategy,
                     share_url: v.share_url,
                     decision_params: v.decision_params,
                     force: v.force,
+                }
+            }
+        }
+
+        impl From<guyu_core::MediaRef> for $m::guyu::abi::types::MediaRef {
+            fn from(v: guyu_core::MediaRef) -> Self {
+                Self {
+                    source: v.source,
+                    kind: v.kind.into(),
+                    external_id: v.external_id,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::MediaRef> for guyu_core::MediaRef {
+            fn from(v: $m::guyu::abi::types::MediaRef) -> Self {
+                Self {
+                    source: v.source,
+                    kind: v.kind.into(),
+                    external_id: v.external_id,
+                }
+            }
+        }
+
+        impl From<guyu_core::MediaQuery> for $m::guyu::abi::types::MediaQuery {
+            fn from(v: guyu_core::MediaQuery) -> Self {
+                Self {
+                    text: v.text,
+                    kind: v.kind.map(Into::into),
+                    page: v.page,
+                    params: v.params,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::MediaQuery> for guyu_core::MediaQuery {
+            fn from(v: $m::guyu::abi::types::MediaQuery) -> Self {
+                Self {
+                    text: v.text,
+                    kind: v.kind.map(Into::into),
+                    page: v.page,
+                    params: v.params,
+                }
+            }
+        }
+
+        impl From<guyu_core::SeasonInfo> for $m::guyu::abi::types::SeasonInfo {
+            fn from(v: guyu_core::SeasonInfo) -> Self {
+                Self {
+                    number: v.number,
+                    episode_count: v.episode_count,
+                    air_date: v.air_date,
+                    aired: v.aired,
+                }
+            }
+        }
+
+        impl From<guyu_core::MediaPage> for $m::guyu::abi::types::MediaPage {
+            fn from(v: guyu_core::MediaPage) -> Self {
+                Self {
+                    items: v.items.into_iter().map(Into::into).collect(),
+                    has_more: v.has_more,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::MediaPage> for guyu_core::MediaPage {
+            fn from(v: $m::guyu::abi::types::MediaPage) -> Self {
+                Self {
+                    items: v.items.into_iter().map(Into::into).collect(),
+                    has_more: v.has_more,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::SeasonInfo> for guyu_core::SeasonInfo {
+            fn from(v: $m::guyu::abi::types::SeasonInfo) -> Self {
+                Self {
+                    number: v.number,
+                    episode_count: v.episode_count,
+                    air_date: v.air_date,
+                    aired: v.aired,
                 }
             }
         }
@@ -226,14 +323,22 @@ macro_rules! define_conversions {
                 Self {
                     status: v.status.into(),
                     source: v.source,
-                    media_id: v.media_id,
+                    external_id: v.external_id,
+                    kind: v.kind.into(),
                     title: v.title,
+                    original_title: v.original_title,
                     year: v.year,
                     overview: v.overview,
                     poster_url: v.poster_url,
+                    backdrop_url: v.backdrop_url,
+                    seasons: v.seasons.into_iter().map(Into::into).collect(),
                     season: v.season,
                     latest_aired: v.latest_aired,
                     aired: v.aired,
+                    categories: v.categories.into_iter().map(Into::into).collect(),
+                    director: v.director,
+                    writers: v.writers,
+                    cast: v.cast.into_iter().map(Into::into).collect(),
                 }
             }
         }
@@ -242,14 +347,41 @@ macro_rules! define_conversions {
                 Self {
                     status: v.status.into(),
                     source: v.source,
-                    media_id: v.media_id,
+                    external_id: v.external_id,
+                    kind: v.kind.into(),
                     title: v.title,
+                    original_title: v.original_title,
                     year: v.year,
                     overview: v.overview,
                     poster_url: v.poster_url,
+                    backdrop_url: v.backdrop_url,
+                    seasons: v.seasons.into_iter().map(Into::into).collect(),
                     season: v.season,
                     latest_aired: v.latest_aired,
                     aired: v.aired,
+                    categories: v.categories.into_iter().map(Into::into).collect(),
+                    director: v.director,
+                    writers: v.writers,
+                    cast: v.cast.into_iter().map(Into::into).collect(),
+                }
+            }
+        }
+
+        impl From<guyu_core::CastMember> for $m::guyu::abi::types::CastMember {
+            fn from(v: guyu_core::CastMember) -> Self {
+                Self {
+                    name: v.name,
+                    role: v.role,
+                    avatar_url: v.avatar_url,
+                }
+            }
+        }
+        impl From<$m::guyu::abi::types::CastMember> for guyu_core::CastMember {
+            fn from(v: $m::guyu::abi::types::CastMember) -> Self {
+                Self {
+                    name: v.name,
+                    role: v.role,
+                    avatar_url: v.avatar_url,
                 }
             }
         }

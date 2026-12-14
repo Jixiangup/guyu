@@ -12,11 +12,12 @@ use guyu_api::{
 fn task(title: &str, media_id: &str) -> TaskRow {
     TaskRow {
         id: format!("t-{title}"),
+        media_id: Some(media_id.to_owned()),
         title: title.to_owned(),
         episodes: vec![1, 2],
         season: Some(1),
         items: Vec::new(),
-        kind: guyu_api::MediaKind::Tv,
+        kind: ApiMediaKind::Series,
         status: ApiRunStatus::Running,
         progress: 10,
         message: None,
@@ -36,7 +37,8 @@ fn task(title: &str, media_id: &str) -> TaskRow {
         metadata: Some(TaskMetadata {
             status: MetadataStatus::Matched,
             source: "TMDb".to_owned(),
-            media_id: media_id.to_owned(),
+            external_id: media_id.to_owned(),
+            kind: Some(ApiMediaKind::Series),
             matched_title: title.to_owned(),
             year: Some(2024),
             overview: None,
@@ -44,6 +46,7 @@ fn task(title: &str, media_id: &str) -> TaskRow {
             season: Some(1),
             latest_aired: Some(2),
             aired: vec![1, 2],
+            categories: Vec::new(),
             error: None,
         }),
         actions: Default::default(),
@@ -53,18 +56,21 @@ fn task(title: &str, media_id: &str) -> TaskRow {
 fn record(id: &str) -> MediaRecord {
     MediaRecord {
         id: id.to_owned(),
-        kind: ApiMediaKind::Tv,
+        kind: ApiMediaKind::Series,
         title: "雾隐之城".to_owned(),
         original_title: None,
         year: Some(2024),
         source: "tmdb".to_owned(),
         overview: Some("简介".to_owned()),
         poster_url: None,
+        backdrop_url: None,
+        categories: Vec::new(),
         director: Some("林知远".to_owned()),
         writers: None,
         cast: vec![guyu_api::CastMember {
             name: "陈砚".to_owned(),
             role: "林叙".to_owned(),
+            avatar_url: Some("https://image.example/chen.jpg".to_owned()),
         }],
         airing: guyu_api::AiringInfo {
             status: ApiAiringStatus::Returning,

@@ -14,7 +14,9 @@ fn request(episodes: &[u32]) -> TaskRequest {
     TaskRequest {
         title: "仙逆".into(),
         episodes: episodes.to_vec(),
-        kind: MediaKind::Tv,
+        kind: MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,

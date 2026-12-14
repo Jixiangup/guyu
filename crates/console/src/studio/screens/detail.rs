@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
     base::{Transition, transition},
     div,
     prelude::FluentBuilder as _,
@@ -17,7 +17,7 @@ use guyu_ui::{
 
 use super::super::shell::run_pill;
 use super::super::{
-    model::{AiringStatus, EpisodeState, Media, Season},
+    model::{AiringStatus, EpisodeState, Media, Person, Season},
     state::{EPISODE_PAGE_SIZE, StudioApp},
 };
 
@@ -111,7 +111,17 @@ fn head(
         "点播所选".to_owned()
     };
 
+    // 详情头用作品背景图打底，文字与海报都在左侧，因此压一层从左到右的深色渐变：
+    // 左边保证可读，右边留出画面，和剧场主视觉同一套处理。
+    let backdrop = media.backdrop_url.clone();
+    let scrim = gpui_kit::linear_gradient(
+        90.,
+        gpui_kit::linear_color_stop(colors.background.alpha(0.96), 0.),
+        gpui_kit::linear_color_stop(colors.background.alpha(0.6), 1.),
+    );
+
     div()
+        .relative()
         .flex()
         .flex_col()
         .gap(px(20.))
@@ -120,6 +130,17 @@ fn head(
         .pb(px(24.))
         .border_b_1()
         .border_color(colors.border)
+        .when_some(backdrop, |head, url| {
+            head.child(
+                gpui_kit::img(url)
+                    .absolute()
+                    .inset_0()
+                    .w_full()
+                    .h_full()
+                    .object_fit(gpui_kit::ObjectFit::Cover),
+            )
+            .child(div().absolute().inset_0().bg(scrim))
+        })
         .child(
             div()
                 .flex()
@@ -133,7 +154,7 @@ fn head(
                         .size(ButtonSize::XSmall)
                         .label("剧场")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.route = super::super::state::Route::Theater;
+                            this.navigate(super::super::state::Route::Theater, cx);
                             cx.notify();
                         })),
                 )
@@ -144,7 +165,7 @@ fn head(
                         .size(ButtonSize::XSmall)
                         .label("片库")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.route = super::super::state::Route::Library;
+                            this.navigate(super::super::state::Route::Library, cx);
                             cx.notify();
                         })),
                 )
@@ -650,7 +671,7 @@ fn cast_section(_app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) ->
                             .items_center()
                             .gap(px(8.))
                             .w(px(88.))
-                            .child(avatar(&person.name, 64.))
+                            .child(person_avatar(person, 64.))
                             .child(div().text_size(px(12.)).child(person.name.clone()))
                             .child(
                                 div()
@@ -661,6 +682,38 @@ fn cast_section(_app: &StudioApp, media: &Media, cx: &mut Context<StudioApp>) ->
                     })),
             )
         })
+}
+
+/// 演职员头像：有真实头像就显示照片，否则退回按姓名取色的首字占位。
+///
+/// 图片绝对定位盖在占位上：加载失败或没给头像时占位仍然可见，不会出现空白圆圈。
+pub fn person_avatar(person: &Person, size: f32) -> gpui_kit::AnyElement {
+    let placeholder = avatar(&person.name, size);
+    let Some(url) = person
+        .avatar_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+    else {
+        return placeholder.into_any_element();
+    };
+
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .relative()
+        .rounded_full()
+        .overflow_hidden()
+        .child(placeholder)
+        .child(
+            gpui_kit::img(url.to_owned())
+                .absolute()
+                .inset_0()
+                .w_full()
+                .h_full()
+                .object_fit(gpui_kit::ObjectFit::Cover),
+        )
+        .into_any_element()
 }
 
 /// 按姓名取色的圆形头像占位。

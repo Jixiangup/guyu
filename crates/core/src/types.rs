@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use guyu_api::{Candidate, MediaKind, RunStatus, ScheduleStatus, StatusParseError, TaskEvent};
+pub use guyu_api::{
+    Candidate, CastMember, Category, MediaKind, MediaRef, RunStatus, ScheduleStatus,
+    StatusParseError, TaskEvent,
+};
 
 /// 搜索请求
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,8 +18,45 @@ pub struct SearchQuery {
     pub episode: Option<u32>,
     pub season: Option<u32>,
     pub kind: MediaKind,
+    /// 作品分类，来自所属媒体。
+    pub categories: Vec<Category>,
     /// 附加参数 JSON
     pub params: String,
+}
+
+/// 按片名在数据源里搜索作品。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaQuery {
+    /// 用户输入的片名。
+    pub text: String,
+    /// 只搜这一种结构类型；缺省时两种都搜。
+    pub kind: Option<MediaKind>,
+    /// 从 1 开始的页码。
+    pub page: u32,
+    /// 附加参数 JSON。
+    pub params: String,
+}
+
+/// 一季的集数信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonInfo {
+    /// 季号，从 1 开始。
+    pub number: u32,
+    /// 总集数。
+    pub episode_count: u32,
+    /// 首播日期，形如 `2019-01-27`。
+    pub air_date: Option<String>,
+    /// 已播出的集号，升序。
+    pub aired: Vec<u32>,
+}
+
+/// 一页搜索结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPage {
+    /// 本页作品，按数据源的相关性顺序。
+    pub items: Vec<MediaInfo>,
+    /// 数据源是否还有下一页。
+    pub has_more: bool,
 }
 
 /// 任务请求
@@ -35,6 +75,12 @@ pub struct TaskRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season: Option<u32>,
     pub kind: MediaKind,
+    /// 作品分类，来自所属媒体；影响中转目录归类，不参与结构判断。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<Category>,
+    /// 任务所属媒体。缺省表示按 `title` 现场匹配，用于还没入库的临时任务。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
     /// 指定决策策略扩展名；缺省用默认 decider
     pub decision_strategy: Option<String>,
     /// 直接提供的分享链接，跳过搜索
@@ -118,19 +164,35 @@ pub struct MediaInfo {
     pub status: LookupStatus,
     /// 数据源名称，例如 `tmdb`。
     pub source: String,
-    /// 数据源里的稳定媒体 ID。
-    pub media_id: String,
+    /// 数据源里这部作品自己的 ID。
+    pub external_id: String,
+    /// 作品结构类型。
+    pub kind: MediaKind,
     /// 数据源里匹配到的标题。
     pub title: String,
+    /// 原名。
+    pub original_title: Option<String>,
     pub year: Option<u32>,
     pub overview: Option<String>,
     pub poster_url: Option<String>,
+    /// 背景大图地址；数据源没给时为空。
+    pub backdrop_url: Option<String>,
+    /// 作品的全部分季；搜索结果的摘要可以为空。
+    pub seasons: Vec<SeasonInfo>,
     /// 这批剧集所属的季号；电影为 0。请求没指定季时由扩展按最新播出的季给出。
     pub season: u32,
     /// 已播出的最新一集（累计集号）；电影为空。
     pub latest_aired: Option<u32>,
     /// 已播出的全部集号，升序。
     pub aired: Vec<u32>,
+    /// 作品分类，由元数据源的类型标签派生。
+    pub categories: Vec<Category>,
+    /// 导演；数据源没给时为空。
+    pub director: Option<String>,
+    /// 编剧；数据源没给时为空。
+    pub writers: Option<String>,
+    /// 主要演员，按数据源的番位顺序。
+    pub cast: Vec<CastMember>,
 }
 
 /// 追更订阅（M3 使用，M0 先落 schema 字段）

@@ -51,7 +51,7 @@ enum Command {
         /// 直接指定分享链接（跳过搜索）
         #[arg(long)]
         link: Option<String>,
-        /// 媒体类型（tv / movie / anime / variety；缺省由 server 按 ANIME_TITLES 判定）
+        /// 媒体类型（series / movie；缺省按剧集处理）
         #[arg(long)]
         kind: Option<String>,
         /// 强制重新下载并替换媒体库里已有的集（默认跳过已存在的集）
@@ -639,8 +639,7 @@ fn client_addr(listen_addr: SocketAddr) -> SocketAddr {
 }
 
 fn parse_kind(kind: &str) -> anyhow::Result<MediaKind> {
-    MediaKind::parse(kind)
-        .with_context(|| format!("未知媒体类型:{kind}（可选 tv / movie / anime / variety）"))
+    MediaKind::parse(kind).with_context(|| format!("未知媒体类型:{kind}（可选 series / movie）"))
 }
 
 /// 解出 JSON 响应；非 2xx 时把 server 的统一错误结构翻成一句人话。

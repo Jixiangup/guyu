@@ -2046,6 +2046,7 @@ fn query_of(req: &TaskRequest) -> SearchQuery {
         },
         season: req.season,
         kind: req.kind,
+        categories: req.categories.clone(),
         params: "{}".into(),
     }
 }

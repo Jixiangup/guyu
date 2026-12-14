@@ -122,7 +122,7 @@ async fn patch_config_empty_value_clears_entry() {
         &harness.app,
         patch_request(
             "/api/v1/config",
-            &json!({"values": {"ANIME_TITLES": "凡人修仙传"}}),
+            &json!({"values": {"PANSOU_USER": "guyu-user"}}),
             Some(bearer(TOKEN)),
         ),
     )
@@ -133,7 +133,7 @@ async fn patch_config_empty_value_clears_entry() {
         &harness.app,
         patch_request(
             "/api/v1/config",
-            &json!({"values": {"ANIME_TITLES": ""}}),
+            &json!({"values": {"PANSOU_USER": ""}}),
             Some(bearer(TOKEN)),
         ),
     )
@@ -149,7 +149,7 @@ async fn patch_config_empty_value_clears_entry() {
             .expect("请求应能构造"),
     )
     .await;
-    assert_eq!(reply.json()["stored"]["ANIME_TITLES"], Value::Null);
+    assert_eq!(reply.json()["stored"]["PANSOU_USER"], Value::Null);
 }
 
 #[tokio::test]
@@ -220,7 +220,7 @@ fn config_table_round_trips() {
 
     let values = HashMap::from([
         ("QUARK_COOKIE".to_string(), "cookie-value".to_string()),
-        ("ANIME_TITLES".to_string(), "凡人修仙传,灵笼".to_string()),
+        ("PANSOU_USER".to_string(), "guyu-user".to_string()),
     ]);
     state.config_set(&values).expect("保存配置");
     assert_eq!(state.config_all().expect("读配置"), values);
@@ -235,8 +235,8 @@ fn config_table_round_trips() {
     let stored = state.config_all().expect("读配置");
     assert!(!stored.contains_key("QUARK_COOKIE"));
     assert_eq!(
-        stored.get("ANIME_TITLES").map(String::as_str),
-        Some("凡人修仙传,灵笼")
+        stored.get("PANSOU_USER").map(String::as_str),
+        Some("guyu-user")
     );
 }
 

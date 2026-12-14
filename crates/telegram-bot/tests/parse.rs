@@ -56,9 +56,9 @@ fn trailing_kind_is_parsed() {
     assert_eq!(request.title, "1917");
     assert_eq!(request.kind, Some(MediaKind::Movie));
 
-    let request = parsed("/xz 凡人修仙传 1-5 anime").expect("合法命令");
+    let request = parsed("/xz 凡人修仙传 1-5 series").expect("合法命令");
     assert_eq!(request.title, "凡人修仙传");
-    assert_eq!(request.kind, Some(MediaKind::Anime));
+    assert_eq!(request.kind, Some(MediaKind::Series));
 }
 
 #[test]
@@ -112,8 +112,8 @@ fn trailing_force_marks_replace() {
     assert!(request.force);
     assert_eq!(request.episodes, None);
 
-    let request = parsed("/xz 凡人修仙传 203 anime force").expect("合法命令");
-    assert_eq!(request.kind, Some(MediaKind::Anime));
+    let request = parsed("/xz 凡人修仙传 203 series force").expect("合法命令");
+    assert_eq!(request.kind, Some(MediaKind::Series));
     assert!(request.force);
 }
 

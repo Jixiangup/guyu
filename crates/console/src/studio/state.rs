@@ -12,7 +12,7 @@ use guyu_ui::GuyuTheme;
 
 use super::{
     fixtures,
-    model::{Media, MediaKind, Run, RunEventEntry, RunStatus},
+    model::{LibraryFilter, Media, Run, RunEventEntry, RunStatus},
 };
 
 /// 搜索台快捷键：macOS 用 Command，其余平台用 Control。
@@ -40,6 +40,10 @@ gpui_kit::actions!([
     StudioPrev,
     /// 打开搜索台当前选中项。
     StudioActivate,
+    /// 剧场主视觉上一部。
+    StudioHeroPrev,
+    /// 剧场主视觉下一部。
+    StudioHeroNext,
     /// 在集网格里全选已播。
     StudioSelectAll,
     /// 在集网格里清空选择。
@@ -60,6 +64,8 @@ const CAP_HTTP_FETCH: &str = "http.fetch";
 pub enum Route {
     /// 剧场首页。
     Theater,
+    /// 搜索页：数据源命中的完整结果，按结构类型分组。
+    Search,
     /// 片库。
     Library,
     /// 媒体详情，带当前季。
@@ -77,6 +83,38 @@ pub enum Route {
     Extensions,
     /// 设置：宿主配置、外观与关于。
     Settings,
+}
+
+/// 一条任务事件是否值得记进「事件」流。
+///
+/// 下载/上传时宿主每秒推好几条带字节与速率的事件，那是进度而不是「发生过的事」；
+/// 只有状态、步骤、分集结果或错误变化才算里程碑。进度本身由运行上的进度条表达。
+pub fn is_milestone(previous: Option<&Run>, event: &guyu_api::TaskEvent) -> bool {
+    let Some(run) = previous else {
+        return true;
+    };
+    // 带传输进度的文案每帧都在变（字节数、速率），不能当里程碑。
+    let progress_only = event.transfer.is_some();
+    run.status != super::adapter::map_status(event.status)
+        || event
+            .step_label
+            .as_ref()
+            .is_some_and(|label| label != &run.step_label)
+        || (!progress_only
+            && event
+                .message
+                .as_ref()
+                .is_some_and(|message| message != &run.message))
+        || !event.items.is_empty()
+        || event.error.is_some()
+}
+
+/// 输入框事件是不是「内容真的变了」。
+///
+/// `InputEvent` 还包含 Focus、Blur 与 PressEnter；窗口失去再获得焦点时输入框会
+/// 重新聚焦并发一次 Focus，若把它当成输入变化，就会在用户什么都没做时重查数据源。
+pub fn is_input_change(event: &gpui_kit::base::input::InputEvent) -> bool {
+    matches!(event, gpui_kit::base::input::InputEvent::Change)
 }
 
 /// 当前浮层。同一时间最多一个。
@@ -197,12 +235,28 @@ pub struct StudioApp {
     pub resume_after_reload: bool,
     /// 设置页数据：宿主配置与环境信息。
     pub settings: SettingsView,
-    /// 搜索台的元数据预查状态：查 TMDb 看能匹配到什么，不创建任务。
-    pub preview: PreviewState,
-    /// 预查结果里当前选中的版本下标。
-    pub preview_selected: usize,
-    /// 预查的批次号：输入变化后旧结果直接丢弃。
-    pub preview_generation: u64,
+    /// 搜索台的数据源搜索结果。
+    pub search: SearchState,
+    /// 搜索批次号：输入变化后旧结果直接丢弃。
+    pub search_generation: u64,
+    /// 剧场主视觉当前展示第几部作品。
+    pub hero_index: usize,
+    /// 上一部作品的背景图：轮播时垫在新图下面，做交叉淡入。
+    pub hero_previous_backdrop: Option<String>,
+    /// 鼠标是否停在主视觉上；悬停时暂停自动轮播。
+    pub hero_hovered: bool,
+    /// 是否允许自动轮播。只在真正连接宿主后开启，测试里构造的应用不会启动计时器。
+    pub auto_rotate: bool,
+    /// 上一次切换主视觉的时刻；手动切换会把下一次自动切换往后推。
+    pub hero_switched_at: std::time::Instant,
+    /// 返回栈：记录访问过的页面，供标题栏的前进 / 后退使用。
+    pub history: Vec<Route>,
+    /// 前进栈：后退之后再导航会清空它，和常见导航一致。
+    pub future: Vec<Route>,
+    /// 正在加入媒体库的作品标题；`None` 表示没有在提交。
+    pub search_saving: Option<String>,
+    /// 等授权后要加入媒体库的作品。
+    pub pending_add: Option<guyu_api::MediaFound>,
     /// 最近一次从宿主读到的任务。
     pub host_tasks: Vec<guyu_api::TaskRow>,
     /// 最近一次从宿主读到的媒体；媒体由宿主持有，这里只是显示用的快照。
@@ -250,7 +304,9 @@ pub struct StudioApp {
     /// 集网格当前页。
     pub episode_page: usize,
     /// 片库类型过滤。
-    pub kind_filter: Option<MediaKind>,
+    pub library_filter: LibraryFilter,
+    /// 搜索页的类型过滤。与片库各存一份：两个页面的筛选互不干扰。
+    pub search_filter: LibraryFilter,
     /// 当前指针悬停的媒体；海报卡的抬升动画据此决定目标值。
     pub hovered_media: Option<String>,
     /// 当前指针悬停的运行卡；泳道卡的抬升动画据此决定目标值。
@@ -312,7 +368,7 @@ impl StudioApp {
                 state.set_value(saved.name.clone(), window, cx);
             });
         }
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索剧集、电影…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入剧名或片名…"));
         let range_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 1-5,9"));
         let follow_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 10:00"));
         let profile_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("方案名"));
@@ -376,9 +432,17 @@ impl StudioApp {
             pending_action: None,
             resume_after_reload: false,
             settings: SettingsView::default(),
-            preview: PreviewState::Idle,
-            preview_selected: 0,
-            preview_generation: 0,
+            hero_index: 0,
+            hero_previous_backdrop: None,
+            hero_hovered: false,
+            auto_rotate: false,
+            hero_switched_at: std::time::Instant::now(),
+            history: Vec::new(),
+            future: Vec::new(),
+            search: SearchState::Idle,
+            search_generation: 0,
+            search_saving: None,
+            pending_add: None,
             host_tasks: Vec::new(),
             host_media: Vec::new(),
             events_live: false,
@@ -412,7 +476,8 @@ impl StudioApp {
             selection: BTreeSet::new(),
             last_episode: None,
             episode_page: 0,
-            kind_filter: None,
+            library_filter: LibraryFilter::All,
+            search_filter: LibraryFilter::All,
             hovered_media: None,
             hovered_run: None,
             hovered_episode: None,
@@ -446,6 +511,7 @@ impl StudioApp {
             }
             app.connected = true;
             app.route = match route.as_str() {
+                "search" => Route::Search,
                 "library" => Route::Library,
                 "runs" => Route::Runs,
                 "profiles" => Route::Profiles,
@@ -479,7 +545,10 @@ impl StudioApp {
 
         cx.subscribe(
             &app.range_input,
-            |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+            |app, _, event: &gpui_kit::base::input::InputEvent, cx| {
+                if !is_input_change(event) {
+                    return;
+                }
                 let text = app.range_input.read(cx).value().to_string();
                 match app.set_selection_from_text(&text) {
                     Ok(()) => app.selection_error = None,
@@ -492,11 +561,16 @@ impl StudioApp {
 
         cx.subscribe(
             &app.search_input,
-            |app, _, _: &gpui_kit::base::input::InputEvent, cx| {
+            |app, _, event: &gpui_kit::base::input::InputEvent, cx| {
+                // 输入框的 Focus/Blur 也走这个订阅：切回窗口时重新聚焦会触发一次，
+                // 不加判断就会在没改内容时再发一次数据源请求。
+                if !is_input_change(event) {
+                    return;
+                }
                 app.query = app.search_input.read(cx).value().to_string();
                 app.search_index = 0;
                 // 输入停下后自动查一次数据源，让用户先看到匹配结果再决定点播。
-                app.schedule_preview(cx);
+                app.schedule_search(cx);
                 cx.notify();
             },
         )
@@ -572,6 +646,7 @@ impl StudioApp {
         // 截图与联调入口：让新窗口直接落在指定页面。
         if let Ok(route) = std::env::var("GUYU_STUDIO_ROUTE") {
             app.route = match route.as_str() {
+                "search" => Route::Search,
                 "library" => Route::Library,
                 "runs" => Route::Runs,
                 "profiles" => Route::Profiles,
@@ -588,16 +663,22 @@ impl StudioApp {
         app.connection = Some(session.connection);
         app.apply_snapshot(session.tasks, session.media);
         app.save_preferences(cx);
-        app.start_event_stream(cx);
-        // 开发辅助：搜索词已在登录窗口预填，连上宿主后再发一次预查（这时才有客户端）。
-        if std::env::var_os("GUYU_STUDIO_QUERY").is_some() {
-            app.schedule_preview(cx);
-        }
-        // 扩展列表与能力批准要提前拿到：调用扩展前的授权预检依赖它，
-        // 否则「还没读过」会被当成「未授权」，每次操作都白弹一次授权层。
-        app.reload_extensions(cx);
-        if matches!(app.route, Route::Settings) {
-            app.reload_settings(cx);
+        // 后台订阅与扩展列表属于「窗口开好之后」的事：窗口切换本身不依赖它们，
+        // 而它们会立刻发起网络请求。测试要验证的是窗口顺序，不该被网络线程干扰。
+        if session.bootstrap {
+            // 自动轮播同样只在真正连上宿主后启动：测试构造的应用没有计时器。
+            app.start_hero_rotation(cx);
+            app.start_event_stream(cx);
+            // 开发辅助：搜索词已在登录窗口预填，连上宿主后再搜一次（这时才有客户端）。
+            if std::env::var_os("GUYU_STUDIO_QUERY").is_some() {
+                app.schedule_search(cx);
+            }
+            // 扩展列表与能力批准要提前拿到：调用扩展前的授权预检依赖它，
+            // 否则「还没读过」会被当成「未授权」，每次操作都白弹一次授权层。
+            app.reload_extensions(cx);
+            if matches!(app.route, Route::Settings) {
+                app.reload_settings(cx);
+            }
         }
         app
     }
@@ -688,22 +769,210 @@ impl StudioApp {
         self.following.contains(media_id)
     }
 
+    /// 剧场主视觉的候选作品：与「全部影片」同一顺序，切换结果可预期。
+    pub fn hero_candidates(&self) -> &[Media] {
+        &self.media
+    }
+
+    /// 主视觉当前展示的作品；片库为空时返回 `None`。
+    pub fn hero_media(&self) -> Option<&Media> {
+        let candidates = self.hero_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.get(self.hero_index.min(candidates.len() - 1))
+    }
+
+    /// 主视觉自动轮播的间隔。
+    pub const HERO_ROTATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
+
+    /// 现在该不该自动翻到下一部。
+    ///
+    /// 只在剧场首页、没有浮层、窗口在前台、鼠标不在主视觉上时翻页；任何一条不满足
+    /// 就只是「暂停」，计时器继续走，条件恢复后自动接着轮播。
+    pub fn should_auto_rotate(&self) -> bool {
+        self.auto_rotate
+            && matches!(self.route, Route::Theater)
+            && matches!(self.overlay, Overlay::None)
+            && self.window_active
+            && !self.hero_hovered
+            && self.hero_candidates().len() > 1
+    }
+
+    /// 启动主视觉自动轮播。
+    ///
+    /// 只有真正连上宿主后才调用：演示与测试构造的应用不启动计时器，
+    /// 否则无头测试里的 `run_until_parked` 会一直推进这个循环。
+    ///
+    /// 这里用小步轮询而不是「睡 8 秒」：手动切换会把 `hero_switched_at` 推后，
+    /// 轮询才能在用户刚点过圆点后又等满一整个间隔，而不是提前跳走。
+    pub fn start_hero_rotation(&mut self, cx: &mut Context<Self>) {
+        self.auto_rotate = true;
+        self.hero_switched_at = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let keep_running = this
+                    .update(cx, |app, cx| {
+                        if app.should_auto_rotate()
+                            && app.hero_switched_at.elapsed() >= Self::HERO_ROTATE_INTERVAL
+                        {
+                            app.cycle_hero(1, cx);
+                        }
+                        app.auto_rotate
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 在主视觉里前后切换作品，循环。
+    pub fn cycle_hero(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.hero_candidates().len();
+        if count == 0 {
+            return;
+        }
+        let next = self.hero_index as isize + delta;
+        self.show_hero(next.rem_euclid(count as isize) as usize, cx);
+    }
+
+    /// 跳到指定的主视觉作品。
+    pub fn select_hero(&mut self, index: usize, cx: &mut Context<Self>) {
+        let count = self.hero_candidates().len();
+        if index >= count || index == self.hero_index {
+            return;
+        }
+        self.show_hero(index, cx);
+    }
+
+    /// 切换主视觉并记住上一张背景图。
+    ///
+    /// 只换下标会让背景图像「啪」地跳过去；把上一张留在下面，新图淡入即可，
+    /// 中间不会露出底色。
+    fn show_hero(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index == self.hero_index {
+            return;
+        }
+        self.hero_previous_backdrop = self
+            .hero_media()
+            .and_then(|media| media.backdrop_url.clone());
+        self.hero_index = index;
+        // 手动切换也算一次切换：下一次自动轮播从这一刻重新计时。
+        self.hero_switched_at = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// 导航到另一个页面，并记入返回栈。
+    ///
+    /// 标题栏的「后退 / 前进」围绕这两个栈工作；后退后再导航会丢弃前进栈，
+    /// 与浏览器和大多数桌面应用一致。
+    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        if self.route == route {
+            return;
+        }
+        self.history.push(self.route.clone());
+        self.future.clear();
+        self.route = route;
+        cx.notify();
+    }
+
+    /// 是否有可后退的页面。
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// 是否有可前进的页面。
+    pub fn can_go_forward(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    /// 后退：把当前页面压进前进栈。
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        let Some(previous) = self.history.pop() else {
+            return;
+        };
+        self.future.push(self.route.clone());
+        self.route = previous;
+        cx.notify();
+    }
+
+    /// 前进：把当前页面压回返回栈。
+    pub fn go_forward(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.future.pop() else {
+            return;
+        };
+        self.history.push(self.route.clone());
+        self.route = next;
+        cx.notify();
+    }
+
+    /// 重新读一次任务列表，并用它替换本地运行快照。
+    pub fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(tasks) = client.list_tasks().await else {
+                return;
+            };
+            this.update(cx, |app, cx| {
+                app.refresh_from_rows(&tasks, cx);
+                app.host_tasks = tasks;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 刷新当前页面依赖的数据。
+    ///
+    /// 每个页面读的东西不同：剧场/片库/详情读媒体，运行读任务，搜索重查数据源，
+    /// 扩展与设置各自重读自己的接口。
+    pub fn refresh_current(&mut self, cx: &mut Context<Self>) {
+        match &self.route {
+            Route::Theater | Route::Library | Route::Detail { .. } => self.refresh_media(cx),
+            Route::Runs => self.refresh_tasks(cx),
+            Route::Search => self.schedule_search(cx),
+            Route::Extensions => self.reload_extensions(cx),
+            Route::Settings => self.reload_settings(cx),
+            // 方案页与扩展列表读同一份宿主声明，重读它就够。
+            Route::Profiles => self.reload_extensions(cx),
+        }
+    }
+
     /// 打开媒体详情，并重置选集与分页。
     pub fn open_media(&mut self, media_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_media_id(media_id, cx);
+        self.sync_range_input(window, cx);
+    }
+
+    /// 打开媒体详情但不碰输入框。
+    ///
+    /// 授权弹层里恢复的操作没有窗口，只能先切页面；集号输入框会在下一次同步时更新。
+    pub fn open_media_id(&mut self, media_id: &str, cx: &mut Context<Self>) {
         let season = self
             .media(media_id)
             // 打开详情时默认落在最新一季：多季剧进来就能看到当前集。
             .and_then(|media| media.seasons.last().map(|season| season.number))
             .unwrap_or(1);
-        self.route = Route::Detail {
-            media_id: media_id.to_owned(),
-            season,
-        };
+        self.navigate(
+            Route::Detail {
+                media_id: media_id.to_owned(),
+                season,
+            },
+            cx,
+        );
         self.close_overlay(cx);
         self.episode_page = 0;
         self.last_episode = None;
         self.reset_selection();
-        self.sync_range_input(window, cx);
         cx.notify();
     }
 
@@ -910,6 +1179,7 @@ impl StudioApp {
 
             for (index, chunk) in chunks.into_iter().enumerate() {
                 let request = guyu_api::CreateTaskRequest {
+                    media_id: Some(media_id.clone()),
                     title: title.clone(),
                     kind: Some(kind),
                     episodes: chunk,
@@ -957,7 +1227,7 @@ impl StudioApp {
                         app.refresh_from_rows(&created, cx);
                         // 详情页点播也会让宿主的媒体快照变化（集状态、入库数），顺手刷新。
                         app.refresh_media_soon(cx);
-                        app.route = Route::Runs;
+                        app.navigate(Route::Runs, cx);
                         app.close_overlay(cx);
                         app.toast(
                             &if count > 1 {
@@ -1135,7 +1405,7 @@ impl StudioApp {
     ///
     /// 打开扩展页并刷新数据。
     pub fn open_extensions(&mut self, cx: &mut Context<Self>) {
-        self.route = Route::Extensions;
+        self.navigate(Route::Extensions, cx);
         self.close_overlay(cx);
         self.reload_extensions(cx);
         cx.notify();
@@ -1143,7 +1413,7 @@ impl StudioApp {
 
     /// 打开设置页并读取宿主配置。
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.route = Route::Settings;
+        self.navigate(Route::Settings, cx);
         self.close_overlay(cx);
         self.reload_settings(cx);
         cx.notify();
@@ -1786,10 +2056,8 @@ impl StudioApp {
     /// 方案之外的扩展根本不会被调用——不能拿它们挡用户，例如没进方案的 decider-ai。
     pub fn authorize_scope(&self, action: PendingAction) -> AuthorizeScope {
         match action {
-            PendingAction::PreviewMetadata => AuthorizeScope::Metadata,
-            PendingAction::CreateTask | PendingAction::Demand => {
-                AuthorizeScope::Extensions(self.extensions.pipeline.clone())
-            }
+            PendingAction::SearchMedia | PendingAction::AddMedia => AuthorizeScope::Metadata,
+            PendingAction::Demand => AuthorizeScope::Extensions(self.extensions.pipeline.clone()),
         }
     }
 
@@ -1978,8 +2246,12 @@ impl StudioApp {
 
         self.pending_action = None;
         match action {
-            PendingAction::PreviewMetadata => self.schedule_preview(cx),
-            PendingAction::CreateTask => self.create_by_title_now(cx),
+            PendingAction::SearchMedia => self.schedule_search(cx),
+            PendingAction::AddMedia => {
+                if let Some(found) = self.pending_add.take() {
+                    self.submit_add(found, cx);
+                }
+            }
             PendingAction::Demand => {
                 // 授权弹层的上下文里没有窗口：先提交，输入框在下次同步时清空。
                 self.demand_after_grants(cx);
@@ -2037,110 +2309,74 @@ impl StudioApp {
         .detach();
     }
 
-    /// 「按片名创建」的幂等键。
+    /// 选中搜索结果里的作品时执行的动作。
     ///
-    /// 由片名和选中版本的（媒体类型, 数据源 ID）共同决定：同名不同版本不能共用
-    /// 一个键，否则第二个版本会被宿主按「同键不同请求」拒绝（409）；同一版本重试
-    /// 仍是同一个键，保持幂等。
-    pub fn create_key(&self, title: &str) -> String {
-        let identity = self
-            .selected_preview()
-            .map(|item| {
-                // 季号也要进键：同名同版本的新一季是一个新请求，不能和旧季撞键。
-                let season = item.metadata.season.unwrap_or(0);
-                format!("{:?}:{}:{season}", item.kind, item.metadata.media_id)
-            })
-            .unwrap_or_default();
-        idempotency_key("studio-title", &[title, identity.as_str()])
+    /// 已在库的直接打开详情；没入库的先加入媒体库，再打开详情让用户挑季点播。
+    /// 加入与点播是两步：媒体是主体，任务只是它下面的执行记录。
+    pub fn activate_search_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.active_search_items().get(index).cloned() else {
+            return;
+        };
+        match item {
+            SearchItem::Open { media_id, .. } => self.open_media(&media_id, window, cx),
+            SearchItem::Found { found, .. } => self.add_found_media(found, window, cx),
+        }
     }
 
-    /// 用搜索台里的片名直接创建点播。
+    /// 把数据源里的作品加入媒体库，成功后就地打开详情。
     ///
-    /// 这条路径不依赖已有的媒体条目：宿主还没有媒体实体时，用户也能从空片库发起
-    /// 第一次点播。集号留空表示交给宿主自动补缺。
-    pub fn create_by_title(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ensure_authorized(PendingAction::CreateTask, cx) {
+    /// 授权弹层批准后会回到这里继续：加入是独立动作，不能退回成再搜一次。
+    fn add_found_media(
+        &mut self,
+        found: guyu_api::MediaFound,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_add = Some(found.clone());
+        if !self.ensure_authorized(PendingAction::AddMedia, cx) {
             return;
         }
-        self.create_by_title_now(cx);
+        self.submit_add(found, cx);
     }
 
-    /// 真正提交「用片名创建点播」。
-    ///
-    /// 预查有结果时按界面上选中的版本提交：带上它的媒体类型和 `tmdb_id`，避免
-    /// 创建后又匹配到另一个版本（例如用户选了动画版却建成真人版）。
-    fn create_by_title_now(&mut self, cx: &mut Context<Self>) {
-        let fallback = self.query.trim().to_owned();
-        let selected = self.selected_preview().cloned();
-        let title = selected
-            .as_ref()
-            .map(|item| item.metadata.matched_title.clone())
-            .filter(|title| !title.is_empty())
-            .unwrap_or(fallback);
-        if title.is_empty() {
-            return;
-        }
+    /// 真正提交「加入媒体库」。
+    fn submit_add(&mut self, found: guyu_api::MediaFound, cx: &mut Context<Self>) {
+        self.pending_add = None;
         let Some(client) = self.client.clone() else {
-            self.notice = Some("还没有连接宿主，无法创建点播".to_owned());
+            self.notice = Some("还没有连接宿主，无法加入媒体库".to_owned());
             cx.notify();
             return;
         };
-
-        // 选中版本已经匹配到具体条目时把它的 ID 与类型固定下来。
-        let decision_params = selected.as_ref().and_then(|item| {
-            item.metadata
-                .media_id
-                .parse::<u64>()
-                .ok()
-                .map(|media_id| format!("{{\"tmdb_id\":{media_id}}}"))
-        });
-        let kind = selected.as_ref().map(|item| item.kind);
-        // 预览已经解析出「最新播出的季」时按它提交：多季剧不会又退回第 1 季。
-        let season = selected.as_ref().and_then(|item| item.metadata.season);
-        // 片名可能相同、版本不同（电视剧/动画/电影）：幂等键必须把版本算进去，
-        // 否则第二个版本会撞上同一个键，被宿主当成「同键不同请求」拒绝（409）。
-        let key = self.create_key(&title);
-
-        self.demanding = Some(format!("正在提交《{title}》…"));
+        let title = found.title.clone();
+        let request = guyu_api::AddMediaRequest {
+            source: found.media.source.clone(),
+            kind: found.media.kind,
+            external_id: found.media.external_id.clone(),
+        };
+        self.search_saving = Some(title.clone());
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let request = guyu_api::CreateTaskRequest {
-                title: title.clone(),
-                kind,
-                episodes: Vec::new(),
-                season,
-                decision_strategy: None,
-                share_url: None,
-                decision_params,
-                force: false,
-            };
-            // 片名可能是中文，幂等键只能是可见 ASCII：按内容摘要生成；同一版本重试
-            // 仍是同一个键，不同版本（类型/tmdb id 不同）用不同的键。
-            let result = match client.create_task(&request, Some(&key)).await {
-                Ok(row) => client
-                    .start_task(&row.id)
-                    .await
-                    .map(|started| (row, started)),
-                Err(error) => Err(error),
-            };
-
+            let result = client.add_media(&request).await;
             this.update_in(cx, |app, window, cx| {
-                app.demanding = None;
+                app.search_saving = None;
                 match result {
-                    Ok((_, started)) => {
-                        app.refresh_from_rows(&[started], cx);
-                        // 宿主建任务后才会聚合出媒体（元数据匹配是异步的），
-                        // 剧场/片库只读本地快照，必须重新拉一次，否则「创建点播」后
-                        // 剧场里没有这部片子。
-                        app.refresh_media_soon(cx);
+                    Ok(media) => {
+                        // 宿主刚返回的记录先落进本地快照：直接打开详情，不必等下一次列表刷新。
+                        let media_id = media.id.clone();
+                        app.apply_media_record(media, cx);
                         app.close_overlay(cx);
-                        app.route = Route::Runs;
-                        app.toast(&format!("已提交《{title}》"), window, cx);
+                        app.open_media(&media_id, window, cx);
+                        app.refresh_media(cx);
                     }
                     Err(error) => {
                         app.notice =
-                            Some(format!("创建点播失败：{}", describe_client_error(&error)));
+                            Some(format!("加入媒体库失败：{}", describe_client_error(&error)));
                     }
                 }
                 cx.notify();
@@ -2169,11 +2405,98 @@ impl StudioApp {
             .update(cx, |state, cx| state.focus(window, cx));
     }
 
+    /// 打开独立搜索页。
+    ///
+    /// 与 [`StudioApp::open_search`] 的区别是这里不重置 query：从浮层的「查看全部
+    /// 结果」跳过来时，用户已经输入的关键字必须保留，否则等于把搜索结果清空。
+    pub fn open_search_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Route::Search, cx);
+        self.search_index = 0;
+        // 浮层与页面是同一个搜索的两层入口，同时出现会让人不知道哪层算当前结果。
+        if !matches!(self.overlay, Overlay::None) {
+            self.close_overlay(cx);
+        }
+        self.focus_search_input(window, cx);
+        cx.notify();
+    }
+
+    /// 切换搜索页的类型筛选，并把选中项移回第一行。
+    pub fn set_search_filter(&mut self, filter: LibraryFilter, cx: &mut Context<Self>) {
+        if self.search_filter == filter {
+            return;
+        }
+        self.search_filter = filter;
+        self.search_index = 0;
+        cx.notify();
+    }
+
+    /// 当前键盘操作的结果集合：浮层用完整搜索列表，搜索页用筛选后的连续列表。
+    ///
+    /// 两个入口共用 `search_index` 与 [`SearchItem`]，但页面下标建立在筛选结果上，
+    /// 若仍按未筛选列表取项，上下移动停下的行和按 Enter 打开的行会不一致。
+    fn active_search_items(&self) -> Vec<SearchItem> {
+        if matches!(self.overlay, Overlay::Search) || !matches!(self.route, Route::Search) {
+            self.search_items()
+        } else {
+            self.search_page_items()
+        }
+    }
+
+    /// 搜索页的结果，按结构类型分成剧集与电影两组。
+    ///
+    /// 动画与综艺是题材筛选条件，不是结构类型，因此不单独成组：它们只是让
+    /// 某一组里可见的作品变少。组内顺序沿用 [`StudioApp::search_items`]（先片库
+    /// 命中、后数据源顺序），这样同一部作品在浮层和页面里的相对位置一致。
+    pub fn search_groups(&self) -> Vec<SearchGroup> {
+        let mut series: Vec<SearchItem> = Vec::new();
+        let mut movies: Vec<SearchItem> = Vec::new();
+
+        for item in self.search_items() {
+            let (kind, visible) = match &item {
+                SearchItem::Open { media_id, .. } => match self.media(media_id) {
+                    Some(media) => (media.kind.to_api(), self.search_filter.matches(media)),
+                    // 片库条目来自当前 media 快照；快照里已经没有的条目打不开，
+                    // 与其渲染一行点了没反应的结果，不如不显示。
+                    None => continue,
+                },
+                SearchItem::Found { found, .. } => {
+                    (found.media.kind, self.search_filter.matches_found(found))
+                }
+            };
+            if !visible {
+                continue;
+            }
+            match kind {
+                guyu_api::MediaKind::Series => series.push(item),
+                guyu_api::MediaKind::Movie => movies.push(item),
+            }
+        }
+
+        let mut groups = Vec::new();
+        for (kind, items) in [
+            (guyu_api::MediaKind::Series, series),
+            (guyu_api::MediaKind::Movie, movies),
+        ] {
+            if !items.is_empty() {
+                groups.push(SearchGroup { kind, items });
+            }
+        }
+        groups
+    }
+
+    /// 搜索页的连续列表：跨组按下标移动与激活都用这一份。
+    pub fn search_page_items(&self) -> Vec<SearchItem> {
+        self.search_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .collect()
+    }
+
     /// 搜索框内容变化后的结果过滤。
     pub fn search_items(&self) -> Vec<SearchItem> {
-        let raw = self.query.trim();
-        let query = raw.to_lowercase();
+        let query = self.query.trim().to_lowercase();
 
+        // 片库命中排在最前：用户多半是在找已经有的片子。
         let mut items: Vec<SearchItem> = self
             .media
             .iter()
@@ -2197,80 +2520,36 @@ impl StudioApp {
             })
             .collect();
 
-        // 搜索只对「数据源确认匹配到的版本」提供创建：查不到匹配就不给创建入口，
-        // 也不允许按裸片名直接建任务——避免建出一个元数据对不上的任务。
-        // 已经在剧场里的版本不再另起一行「创建点播」——上面的片库条目就是它，
-        // 补集/重新点播走详情页的「点播」入口。
-        if !raw.is_empty() {
-            for (index, item) in self.preview_matches().iter().enumerate() {
-                if self.version_in_theater(item) {
-                    continue;
-                }
-                items.push(SearchItem::Create {
-                    title: item.metadata.matched_title.clone(),
-                    subtitle: item.subtitle(),
-                    poster_url: item
-                        .metadata
-                        .poster_url
-                        .clone()
-                        .filter(|url| !url.trim().is_empty()),
-                    version: index,
-                    overview: item
-                        .metadata
-                        .overview
-                        .clone()
-                        .filter(|text| !text.trim().is_empty()),
-                });
+        // 数据源结果里已经在库的作品不再另起一行：上面那条片库条目就是它。
+        for found in self.search_results() {
+            if found.media_id.is_some() {
+                continue;
             }
+            items.push(SearchItem::Found {
+                title: found.title.clone(),
+                subtitle: found_subtitle(found),
+                poster_url: found.poster_url.clone(),
+                overview: found.overview.clone(),
+                found: found.clone(),
+            });
         }
         items
     }
 
-    /// 预查命中、且还没进剧场的版本数量。
-    pub fn preview_new_version_count(&self) -> usize {
-        self.preview_matches()
-            .iter()
-            .filter(|item| !self.version_in_theater(item))
-            .count()
-    }
-
-    /// 这个版本是否已经在剧场里。
-    ///
-    /// 同名、同类型、年份对得上（双方都有年份时），并且**季号一致**才算同一部；
-    /// 同一部剧的新一季（例如动画第 7 季）仍然要给创建入口。
-    fn version_in_theater(&self, item: &PreviewMatch) -> bool {
-        self.media.iter().any(|media| {
-            media.title == item.metadata.matched_title
-                && media.kind == MediaKind::from(item.kind)
-                && match (media.year, item.metadata.year) {
-                    (Some(left), Some(right)) => left == right,
-                    _ => true,
-                }
-                && match item.metadata.season {
-                    Some(season) => {
-                        media.seasons.is_empty()
-                            || media.seasons.iter().any(|entry| entry.number == season)
-                    }
-                    None => true,
-                }
-        })
-    }
-
-    /// 预查命中的版本列表；没有结果时为空。
-    pub fn preview_matches(&self) -> &[PreviewMatch] {
-        match &self.preview {
-            PreviewState::Ready(items) => items,
+    /// 数据源的搜索结果；没有结果时为空。
+    pub fn search_results(&self) -> &[guyu_api::MediaFound] {
+        match &self.search {
+            SearchState::Ready(items) => items,
             _ => &[],
         }
     }
 
-    /// 当前选中的预查版本。
-    pub fn selected_preview(&self) -> Option<&PreviewMatch> {
-        let items = self.preview_matches();
-        if items.is_empty() {
-            return None;
-        }
-        items.get(self.preview_selected.min(items.len() - 1))
+    /// 搜索结果里还没加入媒体库的数量。
+    pub fn search_new_count(&self) -> usize {
+        self.search_results()
+            .iter()
+            .filter(|found| found.media_id.is_none())
+            .count()
     }
 
     /// 校验表单里的地址与 Key，返回 `(server, key, name)`。
@@ -2411,6 +2690,7 @@ impl StudioApp {
                             connection: (display_name, server),
                             tasks,
                             media,
+                            bootstrap: true,
                         });
                     }
                     Err(error) => {
@@ -2465,43 +2745,62 @@ impl StudioApp {
                                 if app.event_generation != generation {
                                     return false;
                                 }
-                                let previous = app
-                                    .runs
-                                    .iter()
-                                    .find(|run| run.id == event.task_id)
-                                    .map(|run| run.status);
+                                // 进度事件（带传输字节/速率）是高频状态：它只更新进度条，
+                                // 不该在「事件」列表里堆成一屏「下载第 5 集 · 157.9 MiB」。
+                                // 里程碑才有记录价值：状态、步骤、分集结果、错误变了。
+                                let previous_run =
+                                    app.runs.iter().find(|run| run.id == event.task_id);
+                                let previous = previous_run.map(|run| run.status);
+                                let milestone = previous_run.is_none_or(|run| {
+                                    run.status != super::adapter::map_status(event.status)
+                                        || run.step_label
+                                            != event
+                                                .step_label
+                                                .clone()
+                                                .unwrap_or_else(|| run.step_label.clone())
+                                        || run.message
+                                            != event
+                                                .message
+                                                .clone()
+                                                .unwrap_or_else(|| run.message.clone())
+                                        || !event.items.is_empty()
+                                        || event.error.is_some()
+                                });
                                 let applied =
                                     super::adapter::apply_event_to_runs(&mut app.runs, &event);
                                 if applied {
                                     super::adapter::apply_runs_to_media(&mut app.media, &app.runs);
-                                    let entry =
-                                        app.runs.iter().find(|run| run.id == event.task_id).map(
-                                            |run| {
-                                                let title = app
-                                                    .media
-                                                    .iter()
-                                                    .find(|media| media.id == run.media_id)
-                                                    .map(|media| media.title.clone())
-                                                    .unwrap_or_else(|| "点播任务".to_owned());
-                                                RunEventEntry {
-                                                    run_id: event.task_id.clone(),
-                                                    title,
-                                                    message: event
-                                                        .message
-                                                        .clone()
-                                                        .or_else(|| event.error.clone())
-                                                        .unwrap_or_else(|| {
-                                                            run.status.label().to_owned()
-                                                        }),
-                                                    at: if run.updated_at.is_empty() {
-                                                        "—".to_owned()
-                                                    } else {
-                                                        run.updated_at.clone()
-                                                    },
-                                                    status: run.status,
-                                                }
-                                            },
-                                        );
+                                    let entry = milestone
+                                        .then(|| {
+                                            app.runs.iter().find(|run| run.id == event.task_id).map(
+                                                |run| {
+                                                    let title = app
+                                                        .media
+                                                        .iter()
+                                                        .find(|media| media.id == run.media_id)
+                                                        .map(|media| media.title.clone())
+                                                        .unwrap_or_else(|| "点播任务".to_owned());
+                                                    RunEventEntry {
+                                                        run_id: event.task_id.clone(),
+                                                        title,
+                                                        message: event
+                                                            .message
+                                                            .clone()
+                                                            .or_else(|| event.error.clone())
+                                                            .unwrap_or_else(|| {
+                                                                run.status.label().to_owned()
+                                                            }),
+                                                        at: if run.updated_at.is_empty() {
+                                                            "—".to_owned()
+                                                        } else {
+                                                            run.updated_at.clone()
+                                                        },
+                                                        status: run.status,
+                                                    }
+                                                },
+                                            )
+                                        })
+                                        .flatten();
                                     if let Some(entry) = entry {
                                         app.run_events.insert(0, entry);
                                         app.run_events.truncate(30);
@@ -2752,11 +3051,34 @@ impl StudioApp {
         self.media = super::adapter::media_from_records(&media);
         super::adapter::apply_runs_to_media(&mut self.media, &self.runs);
         self.bootstrap_data = self.media.is_empty() && self.runs.is_empty();
+        // 片库变短时主视觉下标要跟着收回，否则会停在越界位置。
+        self.hero_index = self.hero_index.min(self.media.len().saturating_sub(1));
         self.host_tasks = tasks;
         self.host_media = media;
     }
 
     /// 重新从宿主读取媒体，用于元数据刷新后同步集数。
+    /// 用一条宿主媒体记录更新本地快照：已存在就替换，不存在就按标题插入。
+    ///
+    /// 加入媒体库之后宿主已经返回了完整记录，先用它打开详情，避免多等一次列表请求。
+    pub fn apply_media_record(&mut self, record: guyu_api::MediaRecord, cx: &mut Context<Self>) {
+        let view = super::adapter::media_from_record(&record);
+        let id = view.id.clone();
+        match self.media.iter_mut().find(|entry| entry.id == id) {
+            Some(entry) => *entry = view,
+            None => {
+                self.media.push(view);
+                self.media
+                    .sort_by(|left, right| left.title.cmp(&right.title));
+            }
+        }
+        self.host_media.retain(|entry| entry.id != id);
+        self.host_media.push(record);
+        super::adapter::apply_runs_to_media(&mut self.media, &self.runs);
+        cx.notify();
+    }
+
+    /// 重新读一次片库，并用运行记录补上集状态。
     pub fn refresh_media(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -2803,10 +3125,10 @@ impl StudioApp {
 
     /// 在搜索台里移动选中项。
     pub fn move_search(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if !matches!(self.overlay, Overlay::Search) {
+        if !matches!(self.overlay, Overlay::Search) && !matches!(self.route, Route::Search) {
             return;
         }
-        let count = self.search_items().len();
+        let count = self.active_search_items().len();
         if count == 0 {
             return;
         }
@@ -2815,34 +3137,34 @@ impl StudioApp {
         cx.notify();
     }
 
-    /// 用户看到的是「数据源匹配到了什么」，确认后才会真的点播，避免按错片子。
-    pub fn schedule_preview(&mut self, cx: &mut Context<Self>) {
-        // 调扩展前先确认授权：没授权就拉起授权弹层，批准后自动继续。
-        if !self.ensure_authorized(PendingAction::PreviewMetadata, cx) {
+    /// 输入变化后在数据源里搜一次作品。
+    ///
+    /// 调扩展前先确认授权：没授权就拉起授权弹层，批准后自动继续。
+    pub fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_authorized(PendingAction::SearchMedia, cx) {
             return;
         }
-        self.schedule_preview_now(cx);
+        self.schedule_search_now(cx);
     }
 
-    /// 真正发起元数据预查。
-    fn schedule_preview_now(&mut self, cx: &mut Context<Self>) {
-        let title = self.query.trim().to_owned();
-        let generation = self.preview_generation + 1;
-        self.preview_generation = generation;
+    /// 真正发起搜索。
+    fn schedule_search_now(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.trim().to_owned();
+        let generation = self.search_generation + 1;
+        self.search_generation = generation;
 
-        if title.is_empty() {
-            self.preview = PreviewState::Idle;
+        if query.is_empty() {
+            self.search = SearchState::Idle;
             cx.notify();
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.preview = PreviewState::Idle;
+            self.search = SearchState::Idle;
             cx.notify();
             return;
         };
 
-        self.preview = PreviewState::Loading;
-        self.preview_selected = 0;
+        self.search = SearchState::Loading;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -2851,57 +3173,15 @@ impl StudioApp {
                 .timer(std::time::Duration::from_millis(350))
                 .await;
 
-            // 同名片子在数据源里可能同时有电视剧、动画和电影版本：按三种类型各查
-            // 一次，列表里让用户挑。单次 6 秒超时，避免一次慢查询把整条预查拖死。
-            let mut matches = Vec::new();
-            let mut no_extension = false;
-            let mut failure: Option<String> = None;
-            for kind in [
-                guyu_api::MediaKind::Tv,
-                guyu_api::MediaKind::Anime,
-                guyu_api::MediaKind::Movie,
-            ] {
-                let request = guyu_api::MetadataPreviewRequest {
-                    title: title.clone(),
-                    kind: Some(kind),
-                    season: None,
-                };
-                match client
-                    .preview_metadata_with_timeout(&request, std::time::Duration::from_secs(6))
-                    .await
-                {
-                    Ok(metadata) => match metadata.status {
-                        guyu_api::MetadataStatus::Matched => {
-                            matches.push(PreviewMatch { kind, metadata });
-                        }
-                        guyu_api::MetadataStatus::NoExtension => no_extension = true,
-                        _ => {}
-                    },
-                    Err(guyu_client::ClientError::Transport(_))
-                    | Err(guyu_client::ClientError::StreamTimeout) => {
-                        failure = Some(
-                            "元数据查询超时：宿主可能没配置元数据扩展或数据源不可达".to_owned(),
-                        );
-                    }
-                    Err(error) => failure = Some(describe_client_error(&error)),
-                }
-            }
-
+            let result = client.search_media(&query).await;
             this.update(cx, |app, cx| {
-                if app.preview_generation != generation {
+                if app.search_generation != generation {
                     return;
                 }
-                app.preview = if !matches.is_empty() {
-                    PreviewState::Ready(matches)
-                } else if no_extension {
-                    PreviewState::NoExtension
-                } else if let Some(message) = failure {
-                    PreviewState::Failed(message)
-                } else {
-                    // 三种类型都没匹配到：这是「没有结果」，不是失败。
-                    PreviewState::Ready(Vec::new())
+                app.search = match result {
+                    Ok(page) => SearchState::Ready(page.items),
+                    Err(error) => SearchState::Failed(describe_client_error(&error)),
                 };
-                app.preview_selected = 0;
                 cx.notify();
             })
             .ok();
@@ -2909,36 +3189,15 @@ impl StudioApp {
         .detach();
     }
 
-    /// 打开搜索台当前选中项。
     /// 激活搜索台的某一项；鼠标点击与键盘 Enter 走同一条路径。
-    pub fn activate_search_item(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !matches!(self.overlay, Overlay::Search) {
-            return;
-        }
-        self.search_index = index;
-        self.activate_search(window, cx);
-    }
-
-    /// 打开搜索台当前选中项。
+    ///
+    /// 搜索页与浮层共用这个入口：页面上的行按筛选后的连续下标提交，浮层按完整
+    /// 列表下标提交，区别由 [`StudioApp::active_search_items`] 决定。
     pub fn activate_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.overlay, Overlay::Search) {
+        if !matches!(self.overlay, Overlay::Search) && !matches!(self.route, Route::Search) {
             return;
         }
-        let item = self.search_items().get(self.search_index).cloned();
-        match item {
-            Some(SearchItem::Open { media_id, .. }) => self.open_media(&media_id, window, cx),
-            Some(SearchItem::Create { version, .. }) => {
-                // 列表里每一行就是一个版本：选中它再按「创建」会按这一版提交。
-                self.preview_selected = version;
-                self.create_by_title(window, cx);
-            }
-            None => {}
-        }
+        self.activate_search_item(self.search_index, window, cx);
     }
 
     /// 当前是否停在运行页，供测试断言动作结果。
@@ -3151,6 +3410,10 @@ pub struct SessionPayload {
     pub tasks: Vec<guyu_api::TaskRow>,
     /// 连接时读到的媒体。
     pub media: Vec<guyu_api::MediaRecord>,
+    /// 是否在打开主窗口后立刻拉起事件流与扩展列表。
+    ///
+    /// 这些调用会立即发起网络请求；只验证窗口切换的场景把它关掉。
+    pub bootstrap: bool,
 }
 
 /// 扩展配置的编辑状态。
@@ -3184,7 +3447,39 @@ impl ExtensionConfigEditor {
     }
 }
 
-/// 搜索台里的一条结果。键盘与鼠标走同一个入口，不再额外放一个「创建」按钮。
+/// 搜索页的一组结果：同一结构类型（剧集或电影）的作品。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchGroup {
+    /// 结构类型，决定组标题。
+    pub kind: guyu_api::MediaKind,
+    /// 组内作品，顺序与搜索列表一致。
+    pub items: Vec<SearchItem>,
+}
+
+impl SearchGroup {
+    /// 组标题：剧集 / 电影。
+    pub fn label(&self) -> &'static str {
+        media_kind_label(self.kind)
+    }
+
+    /// 组内结果数量。
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// 稳定的组标识，用于元素 ID 与无障碍列表名。
+    pub fn id(&self) -> &'static str {
+        match self.kind {
+            guyu_api::MediaKind::Series => "series",
+            guyu_api::MediaKind::Movie => "movie",
+        }
+    }
+}
+
+/// 搜索台里的一条结果。键盘与鼠标走同一个入口。
+///
+/// 片库已有作品与数据源新作品是两种对象，因此分两类而不是混成一行文字：
+/// 一类打开详情，一类先加入媒体库再打开详情。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchItem {
     /// 打开片库里已有的媒体。
@@ -3197,23 +3492,23 @@ pub enum SearchItem {
         subtitle: String,
         /// 海报地址；没有元数据或数据源没给图时为空。
         poster_url: Option<String>,
-        /// 是否已经有集入库；用来在列表里标「已入库」还是「在剧场」。
+        /// 是否已经有集入库；用来在读屏名称里标「已入库」还是「在剧场」。
         in_library: bool,
         /// 简介；列表里截断成一行。
         overview: Option<String>,
     },
-    /// 用当前输入创建点播。
-    Create {
-        /// 提交给宿主的片名。
+    /// 数据源里还没加入媒体库的作品。
+    Found {
+        /// 标题，作为可访问名的主干。
         title: String,
-        /// 副标题：版本、数据源、年份与更新进度，或「未匹配」。
+        /// 副标题：类型、分类、年份。
         subtitle: String,
-        /// 预查匹配到的海报地址；没匹配到时为空。
+        /// 海报地址。
         poster_url: Option<String>,
-        /// 对应预查结果里的第几个版本。
-        version: usize,
         /// 简介；列表里截断成一行。
         overview: Option<String>,
+        /// 数据源里的作品本体，加入媒体库时原样提交。
+        found: guyu_api::MediaFound,
     },
 }
 
@@ -3224,10 +3519,10 @@ impl SearchItem {
             Self::Open {
                 title, in_library, ..
             } => format!("打开 {title}（{}）", Self::open_badge(*in_library)),
-            // 同名版本会有多行「创建点播」，把版本信息写进名字，读屏才能区分。
-            Self::Create {
+            // 同名片子可能有好几部：把类型与年份写进名字，读屏才能区分。
+            Self::Found {
                 title, subtitle, ..
-            } => format!("创建点播 {title}（{subtitle}）"),
+            } => format!("加入媒体库 {title}（{subtitle}）"),
         }
     }
 
@@ -3239,23 +3534,28 @@ impl SearchItem {
     /// 副标题，作为可访问描述。
     pub fn subtitle(&self) -> &str {
         match self {
-            Self::Open { subtitle, .. } | Self::Create { subtitle, .. } => subtitle,
+            Self::Open { subtitle, .. } | Self::Found { subtitle, .. } => subtitle,
+        }
+    }
+
+    /// 作品标题，两种结果共用同一个读取入口。
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Open { title, .. } | Self::Found { title, .. } => title,
         }
     }
 
     /// 简介；没有时为空。列表里截断成一行显示。
     pub fn overview(&self) -> Option<&str> {
         match self {
-            Self::Open { overview, .. } | Self::Create { overview, .. } => overview.as_deref(),
+            Self::Open { overview, .. } | Self::Found { overview, .. } => overview.as_deref(),
         }
     }
 
     /// 海报地址；列表里有图时按图显示，否则退回首字占位。
     pub fn poster_url(&self) -> Option<&str> {
         match self {
-            Self::Open { poster_url, .. } | Self::Create { poster_url, .. } => {
-                poster_url.as_deref()
-            }
+            Self::Open { poster_url, .. } | Self::Found { poster_url, .. } => poster_url.as_deref(),
         }
     }
 
@@ -3263,8 +3563,12 @@ impl SearchItem {
     pub fn element_id(&self) -> String {
         match self {
             Self::Open { media_id, .. } => format!("search-open-{media_id}"),
-            // 每个版本单独一行：ID 带下标，键盘/点击才能分别定位。
-            Self::Create { version, .. } => format!("search-create-{version}"),
+            Self::Found { found, .. } => format!(
+                "search-found-{}-{}-{}",
+                found.media.source,
+                found.media.kind.as_str(),
+                found.media.external_id
+            ),
         }
     }
 }
@@ -3350,10 +3654,10 @@ pub enum AuthorizeScope {
 /// 等用户授权之后要继续执行的操作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingAction {
-    /// 元数据预查。
-    PreviewMetadata,
-    /// 用片名创建点播。
-    CreateTask,
+    /// 在数据源里搜索作品。
+    SearchMedia,
+    /// 把选中的数据源作品加入媒体库。
+    AddMedia,
     /// 剧集详情页点播。
     Demand,
 }
@@ -3433,63 +3737,46 @@ pub struct SettingsView {
     pub error: Option<String>,
 }
 
-/// 搜索台的元数据预查状态。
+/// 搜索台的数据源搜索状态。
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum PreviewState {
+pub enum SearchState {
     /// 没有输入或还没查。
     #[default]
     Idle,
     /// 正在查数据源。
     Loading,
     /// 查到了结果；空列表表示数据源没有匹配。
-    Ready(Vec<PreviewMatch>),
-    /// 宿主没有安装元数据扩展。
-    NoExtension,
+    Ready(Vec<guyu_api::MediaFound>),
     /// 查询本身失败。
     Failed(String),
 }
 
-/// 预查命中的一条：数据源元数据 + 这次查询用的媒体类型。
-///
-/// 同名片子在数据源里可能有电视剧、动画、电影几个版本，各自单独一条，界面上让
-/// 用户挑一条再创建。
-#[derive(Clone, Debug, PartialEq)]
-pub struct PreviewMatch {
-    /// 这次查询用的媒体类型。
-    pub kind: guyu_api::MediaKind,
-    /// 数据源返回的元数据。
-    pub metadata: guyu_api::TaskMetadata,
-}
-
-/// 媒体类型的中文名，用于预查列表的版本标签。
+/// 媒体类型的中文名，用于结果副标题。
 pub fn media_kind_label(kind: guyu_api::MediaKind) -> &'static str {
     match kind {
-        guyu_api::MediaKind::Tv => "电视剧",
-        guyu_api::MediaKind::Anime => "动画",
+        guyu_api::MediaKind::Series => "剧集",
         guyu_api::MediaKind::Movie => "电影",
-        guyu_api::MediaKind::Variety => "综艺",
     }
 }
 
-impl PreviewMatch {
-    /// 版本副标题：类型 · 数据源 · 年份 · 更新进度。
-    pub fn subtitle(&self) -> String {
-        let metadata = &self.metadata;
-        let mut text = media_kind_label(self.kind).to_owned();
-        if !metadata.source.is_empty() {
-            text.push_str(&format!(" · {}", metadata.source));
-        }
-        if let Some(year) = metadata.year {
-            text.push_str(&format!(" · {year}"));
-        }
-        if let Some(season) = metadata.season {
-            text.push_str(&format!(" · 第 {season} 季"));
-        }
-        if let Some(latest) = metadata.latest_aired {
-            text.push_str(&format!(" · 更新至第 {latest} 集"));
-        }
-        text
+/// 作品分类的中文名，用于结果副标题。
+pub fn category_label(category: guyu_api::Category) -> &'static str {
+    match category {
+        guyu_api::Category::Animation => "动画",
+        guyu_api::Category::Variety => "综艺",
     }
+}
+
+/// 数据源结果的副标题：类型 · 分类 · 年份。
+fn found_subtitle(found: &guyu_api::MediaFound) -> String {
+    let mut text = media_kind_label(found.media.kind).to_owned();
+    for category in &found.categories {
+        text.push_str(&format!(" · {}", category_label(*category)));
+    }
+    if let Some(year) = found.year {
+        text.push_str(&format!(" · {year}"));
+    }
+    text
 }
 
 /// 快捷选择预设。

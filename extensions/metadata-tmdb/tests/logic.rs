@@ -1,8 +1,9 @@
 //! metadata-tmdb 的纯逻辑测试：季解析、选剧、已播出集号、凭据类型。
 
 use guyu_metadata_tmdb::{
-    Credential, aired_episodes, credential, has_season, last_episode_to_air, normalize, pick_show,
-    pick_shows, resolve_title_season, resolved_season, split_season_suffix,
+    Credential, aired_episodes, credential, credits_from, date_days, has_season,
+    last_episode_to_air, normalize, pick_show, pick_shows, resolve_title_season, resolved_season,
+    split_season_suffix,
 };
 use serde_json::json;
 
@@ -33,15 +34,12 @@ fn pick_shows_ranks_same_name_versions_and_checks_seasons() {
         {"id": 87007, "name": "武动乾坤", "original_name": "武动乾坤", "genre_ids": [16]},
         {"id": 1, "name": "无关", "original_name": "Other", "genre_ids": [18]}
     ]);
-    let tv = pick_shows(&results, "武动乾坤", false);
-    let anime = pick_shows(&results, "武动乾坤", true);
-    assert_eq!(tv.first().map(|(id, _)| *id), Some(73078), "tv 优先真人版");
+    let versions = pick_shows(&results, "武动乾坤");
     assert_eq!(
-        anime.first().map(|(id, _)| *id),
-        Some(87007),
-        "anime 优先动画版"
+        versions.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![73078, 87007],
+        "同名两版都保留，按 TMDb 热度顺序返回，交给调用方核对季或让用户挑"
     );
-    assert_eq!(tv.len(), 2, "同名两版都保留，季核对可以往下找");
 
     let drama = json!({"seasons": [{"season_number": 1, "episode_count": 44}]});
     let donghua = json!({"seasons": [
@@ -67,15 +65,11 @@ fn shows() -> serde_json::Value {
 }
 
 #[test]
-fn pick_show_prefers_exact_name_then_matching_genre() {
+fn pick_show_prefers_exact_name_and_keeps_tmdb_order() {
     assert_eq!(
-        pick_show(&shows(), "凡人修仙传", true),
-        Some((106449, "凡人修仙传".to_string()))
-    );
-    assert_eq!(
-        pick_show(&shows(), "凡人修仙传", false).map(|(id, _)| id),
+        pick_show(&shows(), "凡人修仙传").map(|(id, _)| id),
         Some(1),
-        "非动画偏好应选第一条，因为它的原名也精确等于剧名且不是动画"
+        "原名精确匹配的两条同档，保持 TMDb 给的顺序"
     );
 }
 
@@ -84,7 +78,7 @@ fn pick_show_ignores_punctuation_and_case() {
     let results =
         json!([{"id": 7, "name": "A Record, of Mortals", "original_name": "", "genre_ids": []}]);
     assert_eq!(
-        pick_show(&results, "a record of mortals", false).map(|(id, _)| id),
+        pick_show(&results, "a record of mortals").map(|(id, _)| id),
         Some(7)
     );
 }
@@ -93,9 +87,9 @@ fn pick_show_ignores_punctuation_and_case() {
 fn pick_show_refuses_unrelated_results() {
     let results =
         json!([{"id": 3, "name": "完全无关的剧", "original_name": "Other", "genre_ids": []}]);
-    assert_eq!(pick_show(&results, "凡人修仙传", true), None);
-    assert_eq!(pick_show(&results, "   ", true), None);
-    assert_eq!(pick_show(&json!(null), "凡人修仙传", true), None);
+    assert_eq!(pick_show(&results, "凡人修仙传"), None);
+    assert_eq!(pick_show(&results, "   "), None);
+    assert_eq!(pick_show(&json!(null), "凡人修仙传"), None);
 }
 
 #[test]
@@ -187,11 +181,11 @@ fn season(numbers: &[u32]) -> serde_json::Value {
 #[test]
 fn aired_episodes_cuts_at_the_latest_aired_one_in_that_season() {
     assert_eq!(
-        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((2, 3)), 2),
+        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((2, 3)), 2, 0),
         vec![1, 2, 3]
     );
     assert_eq!(
-        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((1, 3)), 1),
+        aired_episodes(&season(&[1, 2, 3, 4, 5]), Some((1, 3)), 1, 0),
         vec![1, 2, 3]
     );
 }
@@ -199,29 +193,29 @@ fn aired_episodes_cuts_at_the_latest_aired_one_in_that_season() {
 #[test]
 fn aired_episodes_keeps_all_when_latest_is_in_a_later_season() {
     assert_eq!(
-        aired_episodes(&season(&[3, 1, 2, 2]), Some((2, 5)), 1),
+        aired_episodes(&season(&[3, 1, 2, 2]), Some((2, 5)), 1, 0),
         vec![1, 2, 3]
     );
     assert_eq!(
-        aired_episodes(&season(&[1, 2, 3]), Some((3, 1)), 2),
+        aired_episodes(&season(&[1, 2, 3]), Some((3, 1)), 2, 0),
         vec![1, 2, 3]
     );
 }
 
 #[test]
 fn aired_episodes_is_empty_for_a_season_that_has_not_started() {
-    assert!(aired_episodes(&season(&[1, 2, 3, 4]), Some((7, 4)), 8).is_empty());
+    assert!(aired_episodes(&season(&[1, 2, 3, 4]), Some((7, 4)), 8, 0).is_empty());
     assert_eq!(
-        aired_episodes(&season(&[1, 2, 3, 4]), Some((7, 4)), 7),
+        aired_episodes(&season(&[1, 2, 3, 4]), Some((7, 4)), 7, 0),
         vec![1, 2, 3, 4]
     );
 }
 
 #[test]
 fn aired_episodes_is_empty_before_the_show_starts_or_without_episodes() {
-    assert!(aired_episodes(&season(&[1, 2]), None, 1).is_empty());
-    assert!(aired_episodes(&json!({}), Some((1, 1)), 1).is_empty());
-    assert!(aired_episodes(&season(&[]), Some((1, 1)), 1).is_empty());
+    assert!(aired_episodes(&season(&[1, 2]), None, 1, 0).is_empty());
+    assert!(aired_episodes(&json!({}), Some((1, 1)), 1, 0).is_empty());
+    assert!(aired_episodes(&season(&[]), Some((1, 1)), 1, 0).is_empty());
 }
 
 #[test]
@@ -238,4 +232,107 @@ fn credential_distinguishes_v4_tokens_from_api_keys() {
 #[test]
 fn normalize_keeps_only_letters_and_digits() {
     assert_eq!(normalize("凡人 修仙-传 S01!"), "凡人修仙传s01");
+}
+
+/// 演职员来自 credits 接口：导演取 crew 里的 Director，编剧合并成一行，演员按番位。
+#[test]
+fn credits_read_director_writers_and_cast_in_order() {
+    let value = json!({
+        "cast": [
+            {"name": "杨洋", "character": "林动"},
+            {"name": "张天爱", "character": "应欢欢"},
+            {"name": "吴尊", "character": "林琅天"}
+        ],
+        "crew": [
+            {"name": "张黎", "job": "Director", "department": "Directing"},
+            {"name": "白一骢", "job": "Writer", "department": "Writing"},
+            {"name": "沈嵘", "job": "Screenplay", "department": "Writing"},
+            {"name": "白一骢", "job": "Screenplay", "department": "Writing"},
+            {"name": "某人", "job": "Producer", "department": "Production"}
+        ]
+    });
+
+    let (director, writers, cast) = credits_from(&value, "https://image.tmdb.org/t/p/w342");
+    assert_eq!(director.as_deref(), Some("张黎"));
+    assert_eq!(
+        writers.as_deref(),
+        Some("白一骢 · 沈嵘"),
+        "编剧去重后按出现顺序合并"
+    );
+    assert_eq!(cast.len(), 3);
+    assert_eq!(cast[0].name, "杨洋");
+    assert_eq!(cast[0].role, "林动");
+}
+
+/// TMDb 的英文占位角色要翻成界面能读懂的写法，头像换成小尺寸。
+#[test]
+fn credits_translate_placeholder_roles_and_resize_avatars() {
+    let value = json!({
+        "cast": [
+            {
+                "name": "柯暮卿",
+                "character": "(voice)",
+                "profile_path": "/abc.jpg"
+            },
+            {
+                "name": "某某",
+                "character": "(archive footage)"
+            }
+        ],
+        "crew": []
+    });
+
+    let (_, _, cast) = credits_from(&value, "https://image.tmdb.org/t/p/w342");
+    assert_eq!(cast[0].role, "配音", "不能把 (voice) 原样丢给用户");
+    assert_eq!(cast[1].role, "资料影像");
+    assert_eq!(
+        cast[0].avatar_url.as_deref(),
+        Some("https://image.tmdb.org/t/p/w185/abc.jpg")
+    );
+    assert!(cast[1].avatar_url.is_none(), "没有 profile_path 时不留头像");
+}
+
+#[test]
+fn credits_are_optional() {
+    let (director, writers, cast) = credits_from(&json!({}), "https://image.tmdb.org/t/p/w342");
+    assert!(director.is_none());
+    assert!(writers.is_none());
+    assert!(cast.is_empty());
+}
+
+/// 刚播出的那一集：季列表里已经有播出日期，但 last_episode_to_air 还没更新。
+#[test]
+fn aired_episodes_trusts_the_air_date_over_a_stale_latest_episode() {
+    let season = json!({"episodes": [
+        {"episode_number": 18, "air_date": "2026-12-06"},
+        {"episode_number": 19, "air_date": "2026-12-12"},
+        {"episode_number": 20, "air_date": "2026-12-13"},
+        {"episode_number": 21, "air_date": null},
+        {"episode_number": 22, "air_date": null}
+    ]});
+    let today = date_days("2026-12-14").expect("日期应可解析");
+
+    assert_eq!(
+        aired_episodes(&season, Some((4, 19)), 4, today),
+        vec![18, 19, 20],
+        "第 20 集播出日期已到，不能因为 last_episode_to_air 滞后就漏掉"
+    );
+    assert_eq!(
+        aired_episodes(
+            &season,
+            Some((4, 19)),
+            4,
+            date_days("2026-12-12").expect("日期")
+        ),
+        vec![18, 19],
+        "播出日期还没到的一集不算已播"
+    );
+}
+
+#[test]
+fn date_days_matches_known_dates() {
+    assert_eq!(date_days("1970-01-01"), Some(0));
+    assert_eq!(date_days("2026-12-14"), date_days("2026-12-14"));
+    assert!(date_days("2026-13-01").is_none());
+    assert!(date_days("not-a-date").is_none());
 }

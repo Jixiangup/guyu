@@ -1,6 +1,6 @@
 //! metadata-tmdb：用 TMDb 补全任务的展示元数据，并查出剧集已播出到第几集。
 //!
-//! 剧集和动画查 `/3/search/tv`，电影查 `/3/search/movie`；`params` 里给了
+//! 剧集查 `/3/search/tv`，电影查 `/3/search/movie`；`params` 里给了
 //! `{"tmdb_id": N}` 就直接按 ID 取详情，不再搜索。剧集还会取目标季的集列表用于自动补全；
 //! 电影的集数字段为空。
 //!
@@ -12,8 +12,11 @@
 
 use guyu_extension_api as guyu;
 
-use guyu::abi::types::{LookupStatus, MediaInfo, MediaKind, StepOutput};
-use guyu::abi::{http, kv, log};
+use guyu::abi::types::{
+    CastMember, Category, LookupStatus, MediaInfo, MediaKind, MediaQuery, MediaRef, SeasonInfo,
+    StepOutput,
+};
+use guyu::abi::{clock, http, kv, log};
 use guyu::{CallContext, StepInput, StepResult};
 use serde_json::Value;
 use url::Url;
@@ -25,6 +28,8 @@ pub const DEFAULT_BASE: &str = "https://api.themoviedb.org";
 /// 默认海报地址前缀；`TMDB_IMAGE_BASE` 可改成镜像。
 pub const DEFAULT_IMAGE_BASE: &str = "https://image.tmdb.org/t/p/w342";
 const ANIMATION_GENRE_ID: i64 = 16;
+/// TMDb 的真人秀与脱口秀类型；两者都归到综艺。
+const VARIETY_GENRE_IDS: [i64; 2] = [10764, 10767];
 
 /// TMDb 有两种凭据：v3 的 32 位 api_key（放查询参数），v4 的读取令牌（JWT，放请求头）。
 pub enum Credential {
@@ -234,18 +239,18 @@ pub fn resolved_season(details: &Value, requested: Option<u32>) -> u32 {
     })
 }
 
-/// 从搜索结果里挑出所有名称相关的剧，按相似度排序。
+/// 从搜索结果里挑出所有名称相关的剧，按名称相似度排序。
 ///
 /// 规则：名称（或原名）规范化后与剧名完全相等的优先，其次是包含剧名的；
-/// 同一档里，`anime` 优先动画类（类型 16），`tv` 优先非动画；再同档保持 TMDb 给的热度顺序。
-/// 同名剧可能有真人版和动画版，指定季时按这个顺序逐个核对季是否存在。
-pub fn pick_shows(results: &Value, title: &str, anime: bool) -> Vec<(u64, String)> {
+/// 同档保持 TMDb 给的热度顺序。同名剧可能有真人版和动画版，由调用方核对季
+/// 或交给用户挑，这里不按题材预判。
+pub fn pick_shows(results: &Value, title: &str) -> Vec<(u64, String)> {
     let wanted = normalize(title);
     if wanted.is_empty() {
         return Vec::new();
     }
 
-    let mut ranked: Vec<((u8, u8, usize), u64, String)> = Vec::new();
+    let mut ranked: Vec<((u8, usize), u64, String)> = Vec::new();
     for (index, show) in results.as_array().into_iter().flatten().enumerate() {
         let Some(id) = show.get("id").and_then(Value::as_u64) else {
             continue;
@@ -264,21 +269,16 @@ pub fn pick_shows(results: &Value, title: &str, anime: bool) -> Vec<(u64, String
         } else {
             continue;
         };
-        let is_animation = show
-            .get("genre_ids")
-            .and_then(Value::as_array)
-            .is_some_and(|ids| ids.iter().any(|g| g.as_i64() == Some(ANIMATION_GENRE_ID)));
-        let genre_rank = u8::from(is_animation != anime);
 
-        ranked.push(((name_rank, genre_rank, index), id, name.to_string()));
+        ranked.push(((name_rank, index), id, name.to_string()));
     }
     ranked.sort_by_key(|(rank, _, _)| *rank);
     ranked.into_iter().map(|(_, id, name)| (id, name)).collect()
 }
 
 /// 从搜索结果里选出最像的一部剧，返回 `(id, 名称)`。
-pub fn pick_show(results: &Value, title: &str, anime: bool) -> Option<(u64, String)> {
-    pick_shows(results, title, anime).into_iter().next()
+pub fn pick_show(results: &Value, title: &str) -> Option<(u64, String)> {
+    pick_shows(results, title).into_iter().next()
 }
 
 /// 剧集详情里是否真的有这一季（特别篇是第 0 季，不算）。
@@ -333,6 +333,22 @@ pub fn pick_movie(results: &Value, title: &str) -> Option<(u64, String)> {
     best.map(|(_, id, name)| (id, name))
 }
 
+/// 从详情的 `backdrop_path` 拼出背景大图地址。
+///
+/// 背景图铺在页面顶部，比海报大一号；没有时返回 `None`，界面退回纯色。
+pub fn backdrop_url(image_base: &str, details: &Value) -> Option<String> {
+    let path = details.get("backdrop_path").and_then(Value::as_str)?;
+    if path.is_empty() {
+        return None;
+    }
+    let root = image_base
+        .split("/t/p/")
+        .next()
+        .unwrap_or(image_base)
+        .trim_end_matches('/');
+    Some(format!("{root}/t/p/w1280{path}"))
+}
+
 /// 从详情的 `poster_path` 拼出可展示的海报地址。
 pub fn poster_url(image_base: &str, details: &Value) -> Option<String> {
     let path = details.get("poster_path").and_then(Value::as_str)?;
@@ -374,7 +390,35 @@ pub fn last_episode_to_air(details: &Value) -> Option<(u32, u32)> {
 /// 最新播出的一集在本季时，只算不超过它的集；在更晚的季时说明这一季早已播完，
 /// 列出的集都算已播出；在更早的季时说明这一季还没开播，返回空。
 /// 没有最新播出信息也同样说明还没开播。
-pub fn aired_episodes(season: &Value, last: Option<(u32, u32)>, target_season: u32) -> Vec<u32> {
+/// `YYYY-MM-DD` → 自 1970-01-01 起的天数；格式不对返回 `None`。
+pub fn date_days(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant 的 days_from_civil：不引入时间库，结果稳定且可测。
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}
+
+/// 今天（宿主时钟，UTC 日界线）对应的天数。
+fn today_days() -> i64 {
+    i64::try_from(clock::now_ms() / 86_400_000).unwrap_or(0)
+}
+
+pub fn aired_episodes(
+    season: &Value,
+    last: Option<(u32, u32)>,
+    target_season: u32,
+    today_days: i64,
+) -> Vec<u32> {
     let Some((last_season, last_episode)) = last else {
         return Vec::new();
     };
@@ -389,7 +433,30 @@ pub fn aired_episodes(season: &Value, last: Option<(u32, u32)>, target_season: u
         .filter_map(|episode| episode.get("episode_number")?.as_u64())
         .filter_map(|number| u32::try_from(number).ok())
         .filter(|number| *number > 0)
-        .filter(|number| last_season != target_season || *number <= last_episode)
+        .filter(|number| {
+            // 三种情况任一成立就算已播：
+            // 1. 目标季比最新播出的季更早——整季早就播完了；
+            // 2. 集列表里给了播出日期且不晚于今天；
+            // 3. 剧集级的 `last_episode_to_air` 说它已经播了。
+            // 只看第 3 条会漏掉刚播的一集：TMDb 的 last_episode_to_air 会滞后一两天，
+            // 而季列表里的 air_date 已经是当天。
+            if last_season > target_season {
+                return true;
+            }
+            let aired_by_date = season
+                .get("episodes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|episode| {
+                    episode.get("episode_number").and_then(Value::as_u64)
+                        == Some(u64::from(*number))
+                })
+                .and_then(|episode| text(episode, "air_date"))
+                .and_then(|date| date_days(&date))
+                .is_some_and(|days| days <= today_days);
+            aired_by_date || (last_season == target_season && *number <= last_episode)
+        })
         .collect();
     episodes.sort_unstable();
     episodes.dedup();
@@ -467,6 +534,103 @@ fn parse_override(params: &str) -> Option<u64> {
         .and_then(|value| value.get("tmdb_id")?.as_u64())
 }
 
+/// 主要演员最多保留几位：详情页一屏能看完，数据也不至于太大。
+const CAST_LIMIT: usize = 12;
+/// 头像尺寸；列表里只有 64px，不必拉更大的图。
+const PROFILE_SIZE: &str = "w185";
+/// 这些职务算「编剧」，合并成一行展示。
+const WRITER_JOBS: [&str; 5] = ["Screenplay", "Writer", "Story", "Teleplay", "Novel"];
+
+/// 从 credits 接口的结果里取导演、编剧与主要演员。
+///
+/// TMDb 的剧集与电影各有自己的 credits 端点，字段形状相同：`cast` 带 `character`，
+/// `crew` 带 `job`。取不到时返回空，不让演职员信息影响整次查询。
+/// TMDb 的 `character` 里会用英文占位写法，界面是中式的就直接说清。
+///
+/// `(voice)` 表示「配音」，原样显示只会让人猜；`(archive footage)` 这类同理。
+pub fn localized_role(character: &str) -> String {
+    let role = character.trim();
+    let normalized = role
+        .replace("(voice)", "配音")
+        .replace("(voice over)", "配音")
+        .replace("(archive footage)", "资料影像");
+    normalized
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim()
+        .to_string()
+}
+
+/// 头像地址：`image_base` 指向海报尺寸，这里换成头像尺寸再拼路径。
+fn profile_url(image_base: &str, member: &Value) -> Option<String> {
+    let path = member.get("profile_path").and_then(Value::as_str)?;
+    if path.is_empty() {
+        return None;
+    }
+    let root = image_base
+        .split("/t/p/")
+        .next()
+        .unwrap_or(image_base)
+        .trim_end_matches('/');
+    Some(format!("{root}/t/p/{PROFILE_SIZE}{path}"))
+}
+
+pub fn credits_from(
+    value: &Value,
+    image_base: &str,
+) -> (Option<String>, Option<String>, Vec<CastMember>) {
+    let director = value
+        .get("crew")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|member| member.get("job").and_then(Value::as_str) == Some("Director"))
+        .and_then(|member| text(member, "name"));
+
+    let mut writers: Vec<String> = Vec::new();
+    for member in value
+        .get("crew")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let job = member
+            .get("job")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !WRITER_JOBS.contains(&job) {
+            continue;
+        }
+        if let Some(name) = text(member, "name")
+            && !writers.contains(&name)
+        {
+            writers.push(name);
+        }
+    }
+
+    let cast = value
+        .get("cast")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|member| {
+            let name = text(member, "name")?;
+            Some(CastMember {
+                role: text(member, "character")
+                    .map(|character| localized_role(&character))
+                    .unwrap_or_default(),
+                name,
+                avatar_url: profile_url(image_base, member),
+            })
+        })
+        .take(CAST_LIMIT)
+        .collect();
+
+    let writers = (!writers.is_empty()).then(|| writers.join(" · "));
+    (director, writers, cast)
+}
+
 fn no_match(kind: MediaKind, title: &str) -> MediaInfo {
     log::info(&format!(
         "metadata-tmdb：{title} 没有匹配的{}",
@@ -475,23 +639,121 @@ fn no_match(kind: MediaKind, title: &str) -> MediaInfo {
     MediaInfo {
         status: LookupStatus::NoMatch,
         source: SOURCE.to_string(),
-        media_id: String::new(),
+        external_id: String::new(),
+        kind,
         title: title.to_string(),
+        original_title: None,
         year: None,
         overview: None,
         poster_url: None,
+        backdrop_url: None,
+        seasons: Vec::new(),
         season: 0,
         latest_aired: None,
         aired: Vec::new(),
+        categories: Vec::new(),
+        director: None,
+        writers: None,
+        cast: Vec::new(),
     }
 }
 
 fn kind_label(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Movie => "电影",
-        MediaKind::Variety => "综艺",
-        MediaKind::Tv | MediaKind::Anime => "剧集",
+        MediaKind::Series => "剧集",
     }
+}
+
+/// 从 TMDb 详情里的 `genres` 派生作品分类。
+///
+/// 电影和剧集共用同一条规则：动画看类型 16，综艺看真人秀/脱口秀。
+fn categories(details: &Value) -> Vec<Category> {
+    // 详情给 `genres: [{id}]`，搜索结果给 `genre_ids: [16]`，两处都要认。
+    let mut ids: Vec<i64> = details
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|genre| genre.get("id").and_then(Value::as_i64))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.extend(
+        details
+            .get("genre_ids")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64),
+    );
+
+    let mut categories = Vec::new();
+    if ids.contains(&ANIMATION_GENRE_ID) {
+        categories.push(Category::Animation);
+    }
+    if ids.iter().any(|id| VARIETY_GENRE_IDS.contains(id)) {
+        categories.push(Category::Variety);
+    }
+    categories
+}
+
+/// 从剧集详情里读出全部分季（特别篇第 0 季不算）。
+///
+/// `latest` 是最新已播出的季：比它早的季都已播完，已播集就是全部集；
+/// 最新一季和大结局还没到的季只认 `aired` 里给出的集号。
+pub fn seasons_from(details: &Value, latest: u32) -> Vec<SeasonInfo> {
+    details
+        .get("seasons")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|season| {
+                    let number = season.get("season_number").and_then(Value::as_u64)?;
+                    let episode_count = season.get("episode_count").and_then(Value::as_u64)?;
+                    if number == 0 || episode_count == 0 {
+                        return None;
+                    }
+                    let number = u32::try_from(number).ok()?;
+                    let episode_count = u32::try_from(episode_count).ok()?;
+                    let aired = if number < latest {
+                        (1..=episode_count).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Some(SeasonInfo {
+                        number,
+                        episode_count,
+                        air_date: text(season, "air_date"),
+                        aired,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 把这一季刚查到的已播集号写回季列表；列表里没有这一季时补一条。
+fn with_aired(mut seasons: Vec<SeasonInfo>, number: u32, aired: &[u32]) -> Vec<SeasonInfo> {
+    if number == 0 {
+        return seasons;
+    }
+    match seasons.iter_mut().find(|season| season.number == number) {
+        Some(season) => season.aired = aired.to_vec(),
+        None => {
+            let episode_count = aired.last().copied().unwrap_or(0);
+            seasons.push(SeasonInfo {
+                number,
+                episode_count,
+                air_date: None,
+                aired: aired.to_vec(),
+            });
+            seasons.sort_by_key(|season| season.number);
+        }
+    }
+    seasons
 }
 
 /// 一次查询共用的 TMDb 接口参数。
@@ -566,7 +828,7 @@ fn lookup_show(
                 ],
             )?;
             let results = found.get("results").cloned().unwrap_or(Value::Null);
-            let candidates = pick_shows(&results, &search_title, matches!(kind, MediaKind::Anime));
+            let candidates = pick_shows(&results, &search_title);
             if candidates.is_empty() {
                 return Ok(no_match(kind, title));
             }
@@ -631,7 +893,7 @@ fn lookup_show(
         Err(error) if error.starts_with("TMDb 上找不到") => Value::Null,
         Err(error) => return Err(error),
     };
-    let aired = aired_episodes(&season_details, last, season);
+    let aired = aired_episodes(&season_details, last, season, today_days());
     let latest_aired = aired.last().copied();
     if let Some(latest) = latest_aired {
         log::info(&format!(
@@ -639,17 +901,26 @@ fn lookup_show(
             aired.len()
         ));
     }
+    let (director, writers, cast) = fetch_credits(endpoint, MediaKind::Series, id);
     Ok(MediaInfo {
         status: LookupStatus::Matched,
         source: SOURCE.to_string(),
-        media_id: id.to_string(),
+        external_id: id.to_string(),
+        kind: MediaKind::Series,
         title: matched_title,
+        original_title: text(&details, "original_name"),
         year: release_year(&details, "first_air_date"),
         overview: text(&details, "overview"),
         poster_url: poster_url(endpoint.image_base, &details),
+        backdrop_url: backdrop_url(endpoint.image_base, &details),
+        seasons: with_aired(seasons_from(&details, season), season, &aired),
         season,
         latest_aired,
         aired,
+        categories: categories(&details),
+        director,
+        writers,
+        cast,
     })
 }
 
@@ -685,17 +956,293 @@ fn lookup_movie(
     let matched_title = text(&details, "title")
         .or_else(|| text(&details, "original_title"))
         .unwrap_or_else(|| title.to_string());
+    let (director, writers, cast) = fetch_credits(endpoint, MediaKind::Movie, id);
     Ok(MediaInfo {
         status: LookupStatus::Matched,
         source: SOURCE.to_string(),
-        media_id: id.to_string(),
+        external_id: id.to_string(),
+        kind: MediaKind::Movie,
         title: matched_title,
+        original_title: text(&details, "original_title"),
         year: release_year(&details, "release_date"),
         overview: text(&details, "overview"),
         poster_url: poster_url(endpoint.image_base, &details),
+        backdrop_url: backdrop_url(endpoint.image_base, &details),
+        seasons: Vec::new(),
         season: 0,
         latest_aired: None,
         aired: Vec::new(),
+        categories: categories(&details),
+        director,
+        writers,
+        cast,
+    })
+}
+
+/// 读取导演、编剧与主要演员；取不到时返回空，不影响作品本身的查询。
+fn fetch_credits(
+    endpoint: &Endpoint<'_>,
+    kind: MediaKind,
+    id: u64,
+) -> (Option<String>, Option<String>, Vec<CastMember>) {
+    let path = match kind {
+        MediaKind::Movie => format!("/3/movie/{id}/credits"),
+        MediaKind::Series => format!("/3/tv/{id}/credits"),
+    };
+    match get_json(
+        endpoint.base,
+        endpoint.credential,
+        &path,
+        &[("language", endpoint.language)],
+    ) {
+        Ok(value) => credits_from(&value, endpoint.image_base),
+        Err(error) => {
+            log::info(&format!("metadata-tmdb：读取演职员失败，忽略：{error}"));
+            (None, None, Vec::new())
+        }
+    }
+}
+
+/// 组装一次调用共用的接口参数。
+fn endpoint_from_config() -> Result<EndpointOwned, String> {
+    let cfg = config();
+    let key = env_value(&cfg, "TMDB_API_KEY")
+        .ok_or_else(|| "未配置 TMDB_API_KEY（TMDb 的 API Key 或 v4 读取令牌）".to_string())?;
+    Ok(EndpointOwned {
+        base: env_value(&cfg, "TMDB_BASE_URL").unwrap_or_else(|| DEFAULT_BASE.to_string()),
+        image_base: env_value(&cfg, "TMDB_IMAGE_BASE")
+            .unwrap_or_else(|| DEFAULT_IMAGE_BASE.to_string()),
+        language: env_value(&cfg, "TMDB_LANGUAGE").unwrap_or_else(|| "zh-CN".to_string()),
+        credential: credential(&key),
+    })
+}
+
+struct EndpointOwned {
+    base: String,
+    image_base: String,
+    language: String,
+    credential: Credential,
+}
+
+impl EndpointOwned {
+    fn borrow(&self) -> Endpoint<'_> {
+        Endpoint {
+            base: &self.base,
+            image_base: &self.image_base,
+            credential: &self.credential,
+            language: &self.language,
+        }
+    }
+}
+
+/// 把一条搜索结果转成作品摘要。
+///
+/// 搜索接口不返回分季，因此 `seasons` 为空；展开详情时才补。
+fn found_from(item: &Value, kind: MediaKind, image_base: &str) -> Option<MediaInfo> {
+    let id = item.get("id").and_then(Value::as_u64)?;
+    let (title_field, original_field, date_field) = match kind {
+        MediaKind::Movie => ("title", "original_title", "release_date"),
+        MediaKind::Series => ("name", "original_name", "first_air_date"),
+    };
+    let title = text(item, title_field)
+        .or_else(|| text(item, original_field))
+        .filter(|text| !text.is_empty())?;
+
+    Some(MediaInfo {
+        status: LookupStatus::Matched,
+        source: SOURCE.to_string(),
+        external_id: id.to_string(),
+        kind,
+        title,
+        original_title: text(item, original_field),
+        year: release_year(item, date_field),
+        overview: text(item, "overview"),
+        poster_url: poster_url(image_base, item),
+        backdrop_url: backdrop_url(image_base, item),
+        seasons: Vec::new(),
+        season: 0,
+        latest_aired: None,
+        aired: Vec::new(),
+        categories: categories(item),
+        // 搜索结果不额外拉 credits：一页几十条，逐条请求太贵，详情时才补。
+        director: None,
+        writers: None,
+        cast: Vec::new(),
+    })
+}
+
+/// 在 TMDb 里按片名搜索作品。
+///
+/// 没指定 `kind` 时剧集与电影都搜，按两种结果的 TMDb 顺序交替合并，
+/// 让用户一页里同时看到同名真人剧和电影。
+fn discover(query: MediaQuery) -> Result<guyu::abi::types::MediaPage, String> {
+    let text = query.text.trim();
+    if text.is_empty() {
+        return Ok(guyu::abi::types::MediaPage {
+            items: Vec::new(),
+            has_more: false,
+        });
+    }
+
+    let endpoint = endpoint_from_config()?;
+    let endpoint = endpoint.borrow();
+    let page_number = query.page.max(1);
+    let page = page_number.to_string();
+    let mut kinds: Vec<MediaKind> = Vec::new();
+    match query.kind {
+        Some(kind) => kinds.push(kind),
+        None => kinds.extend([MediaKind::Series, MediaKind::Movie]),
+    }
+
+    let mut series = Vec::new();
+    let mut movies = Vec::new();
+    let mut has_more = false;
+    for kind in kinds {
+        let path = match kind {
+            MediaKind::Movie => "/3/search/movie",
+            MediaKind::Series => "/3/search/tv",
+        };
+        let found = get_json(
+            endpoint.base,
+            endpoint.credential,
+            path,
+            &[
+                ("query", text),
+                ("language", endpoint.language),
+                ("page", page.as_str()),
+            ],
+        )?;
+        let total_pages = found
+            .get("total_pages")
+            .and_then(Value::as_u64)
+            .map(|pages| u32::try_from(pages).unwrap_or(u32::MAX))
+            .unwrap_or(1);
+        has_more |= page_number < total_pages;
+        let results = found.get("results").cloned().unwrap_or(Value::Null);
+        let converted: Vec<MediaInfo> = results
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| found_from(item, kind, endpoint.image_base))
+            .collect();
+        match kind {
+            MediaKind::Movie => movies = converted,
+            MediaKind::Series => series = converted,
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut series = series.into_iter();
+    let mut movies = movies.into_iter();
+    loop {
+        let mut pushed = false;
+        if let Some(item) = series.next() {
+            items.push(item);
+            pushed = true;
+        }
+        if let Some(item) = movies.next() {
+            items.push(item);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    log::info(&format!(
+        "metadata-tmdb：搜索「{text}」命中 {} 部作品",
+        items.len()
+    ));
+    Ok(guyu::abi::types::MediaPage { items, has_more })
+}
+
+/// 读取某一部作品的数据源详情，含全部分季。
+fn detail(reference: MediaRef) -> Result<MediaInfo, String> {
+    if reference.source != SOURCE {
+        return Err(format!(
+            "metadata-tmdb 无法读取 {} 源的作品 {}",
+            reference.source, reference.external_id
+        ));
+    }
+    let id: u64 = reference
+        .external_id
+        .parse()
+        .map_err(|_| format!("不是 TMDb 的媒体 ID：{}", reference.external_id))?;
+    let endpoint = endpoint_from_config()?;
+    let endpoint = endpoint.borrow();
+    let path = match reference.kind {
+        MediaKind::Movie => format!("/3/movie/{id}"),
+        MediaKind::Series => format!("/3/tv/{id}"),
+    };
+    let details = get_json(
+        endpoint.base,
+        endpoint.credential,
+        &path,
+        &[("language", endpoint.language)],
+    )?;
+
+    let (title, original_title, date_field) = match reference.kind {
+        MediaKind::Movie => (
+            text(&details, "title"),
+            text(&details, "original_title"),
+            "release_date",
+        ),
+        MediaKind::Series => (
+            text(&details, "name"),
+            text(&details, "original_name"),
+            "first_air_date",
+        ),
+    };
+    let title = title
+        .or_else(|| original_title.clone())
+        .unwrap_or_else(|| reference.external_id.clone());
+    let (seasons, season, latest_aired, aired) = match reference.kind {
+        MediaKind::Movie => (Vec::new(), 0, None, Vec::new()),
+        MediaKind::Series => {
+            let season = resolved_season(&details, None);
+            let last = last_episode_to_air(&details);
+            // 季刚建或接口抽风时没有集列表，按「还没有已播出的集」处理，
+            // 不要因为一个 404 让整个详情失败。
+            let season_details = match get_json(
+                endpoint.base,
+                endpoint.credential,
+                &format!("/3/tv/{id}/season/{season}"),
+                &[("language", endpoint.language)],
+            ) {
+                Ok(value) => value,
+                Err(error) if error.starts_with("TMDb 上找不到") => Value::Null,
+                Err(error) => return Err(error),
+            };
+            let aired = aired_episodes(&season_details, last, season, today_days());
+            let latest_aired = aired.last().copied();
+            (
+                with_aired(seasons_from(&details, season), season, &aired),
+                season,
+                latest_aired,
+                aired,
+            )
+        }
+    };
+
+    let (director, writers, cast) = fetch_credits(&endpoint, reference.kind, id);
+    Ok(MediaInfo {
+        status: LookupStatus::Matched,
+        source: SOURCE.to_string(),
+        external_id: id.to_string(),
+        kind: reference.kind,
+        title,
+        original_title,
+        year: release_year(&details, date_field),
+        overview: text(&details, "overview"),
+        poster_url: poster_url(endpoint.image_base, &details),
+        backdrop_url: backdrop_url(endpoint.image_base, &details),
+        seasons,
+        season,
+        latest_aired,
+        aired,
+        categories: categories(&details),
+        director,
+        writers,
+        cast,
     })
 }
 
@@ -705,12 +1252,24 @@ impl guyu::Extension for Component {
     }
 
     fn run(&mut self, input: StepInput, _ctx: CallContext) -> Result<StepResult, String> {
-        let StepInput::Query(query) = input else {
-            return Ok(StepResult::Failed("metadata-tmdb 只接受 query".into()));
-        };
-        match lookup(query.title, query.season, query.kind, query.params) {
-            Ok(info) => Ok(StepResult::Done(StepOutput::Media(info))),
-            Err(message) => Ok(StepResult::Failed(message)),
+        match input {
+            StepInput::Query(query) => {
+                match lookup(query.title, query.season, query.kind, query.params) {
+                    Ok(info) => Ok(StepResult::Done(StepOutput::Media(info))),
+                    Err(message) => Ok(StepResult::Failed(message)),
+                }
+            }
+            StepInput::Discover(query) => match discover(query) {
+                Ok(page) => Ok(StepResult::Done(StepOutput::MediaList(page))),
+                Err(message) => Ok(StepResult::Failed(message)),
+            },
+            StepInput::Media(reference) => match detail(reference) {
+                Ok(info) => Ok(StepResult::Done(StepOutput::Media(info))),
+                Err(message) => Ok(StepResult::Failed(message)),
+            },
+            _ => Ok(StepResult::Failed(
+                "metadata-tmdb 只接受 query、discover 与 media".into(),
+            )),
         }
     }
 }

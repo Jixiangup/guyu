@@ -9,7 +9,6 @@
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
-use guyu_core::MediaKind;
 
 /// 一次补全任务最多处理的缺集数的默认值。
 pub const DEFAULT_COMPLETE_LIMIT: usize = 10;
@@ -30,7 +29,6 @@ pub const SETTABLE_KEYS: &[&str] = &[
     "GUYU_WEBHOOK_URL",
     "GUYU_WEBHOOK_SECRET",
     "GUYU_COMPLETE_LIMIT",
-    "ANIME_TITLES",
     "PANSOU_BASE_URL",
     "PANSOU_USER",
     "PANSOU_PASSWORD",
@@ -241,21 +239,6 @@ impl Config {
                 bail!("配置了 GUYU_WEBHOOK_URL 但缺少 GUYU_WEBHOOK_SECRET：webhook 必须签名")
             }
             (None, Some(_)) => bail!("配置了 GUYU_WEBHOOK_SECRET 但缺少 GUYU_WEBHOOK_URL"),
-        }
-    }
-
-    /// 建任务时省略 `kind` 的默认判定：片名在 `ANIME_TITLES` 里就是动画，其余按剧集处理。
-    ///
-    /// `ANIME_TITLES` 是逗号分隔的片名列表，按整串精确匹配，不做模糊或大小写归一。
-    pub fn media_kind_for(&self, title: &str) -> MediaKind {
-        let is_anime = self
-            .envs
-            .get("ANIME_TITLES")
-            .is_some_and(|list| list.split(',').any(|entry| entry.trim() == title));
-        if is_anime {
-            MediaKind::Anime
-        } else {
-            MediaKind::Tv
         }
     }
 }

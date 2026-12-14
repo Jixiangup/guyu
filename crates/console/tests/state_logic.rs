@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 
 use console::studio::state::{
-    DEMAND_BATCH, Overlay, Route, demand_targets, describe_client_error, parse_clock,
-    parse_episode_range, split_batches,
+    DEMAND_BATCH, Overlay, Route, demand_targets, describe_client_error, is_input_change,
+    parse_clock, parse_episode_range, split_batches,
 };
+use gpui_kit::base::input::InputEvent;
 #[test]
 fn range_parsing_expands_and_sorts() {
     assert_eq!(parse_episode_range("3,1-2", 12), Ok(vec![1, 2, 3]));
@@ -105,4 +106,16 @@ fn range_parsing_rejects_reversed_and_out_of_bounds() {
     assert!(parse_episode_range("0", 12).is_err());
     assert!(parse_episode_range("13", 12).is_err());
     assert!(parse_episode_range("abc", 12).is_err());
+}
+
+/// 只有内容真的变了才重新搜索：切窗口回来触发的 Focus 不能当成输入变化。
+#[test]
+fn only_a_value_change_triggers_a_new_search() {
+    assert!(is_input_change(&InputEvent::Change));
+    assert!(!is_input_change(&InputEvent::Focus), "重新聚焦不算改内容");
+    assert!(!is_input_change(&InputEvent::Blur));
+    assert!(!is_input_change(&InputEvent::PressEnter {
+        secondary: false,
+        shift: false,
+    }));
 }

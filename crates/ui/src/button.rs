@@ -245,6 +245,7 @@ impl RenderOnce for Button {
             (background, foreground, border)
         };
 
+        let has_label = self.label.is_some();
         let label = self
             .label
             .unwrap_or_else(|| gpui_kit::div().into_any_element());
@@ -260,9 +261,19 @@ impl RenderOnce for Button {
                     .child(crate::Spinner::new("button-spinner").size(crate::SpinnerSize::Small));
             }
             if let Some(icon) = self.icon.clone() {
-                row = row.child(crate::Icon::new(icon).size(text_size + 3.));
+                // 图标跟随按钮的文字颜色：禁用会压暗、危险会变红。
+                row = row.child(
+                    crate::Icon::new(icon)
+                        .size(text_size + 3.)
+                        .color(foreground),
+                );
             }
-            row.child(label).into_any_element()
+            // 纯图标按钮不能塞一个空 label：`gap(6)` 会只加在右侧，
+            // 悬停底色看起来就是「右宽左窄」。
+            if has_label {
+                row = row.child(label);
+            }
+            row.into_any_element()
         } else {
             label
         };

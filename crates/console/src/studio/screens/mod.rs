@@ -6,5 +6,6 @@ pub mod library;
 pub mod overlays;
 pub mod profiles;
 pub mod runs;
+pub mod search;
 pub mod settings;
 pub mod theater;

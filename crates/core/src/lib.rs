@@ -70,7 +70,8 @@ pub use organizer::{
 };
 pub use season::split_season_suffix;
 pub use types::{
-    Candidate, CloudFile, Decision, DecisionContext, DownloadedFile, LookupStatus, MediaInfo,
-    MediaKind, PublishedFile, RunStatus, ScheduleStatus, SearchQuery, StatusParseError,
-    Subscription, TaskEvent, TaskRequest, TransferResult,
+    Candidate, CastMember, Category, CloudFile, Decision, DecisionContext, DownloadedFile,
+    LookupStatus, MediaInfo, MediaKind, MediaPage, MediaQuery, MediaRef, PublishedFile, RunStatus,
+    ScheduleStatus, SearchQuery, SeasonInfo, StatusParseError, Subscription, TaskEvent,
+    TaskRequest, TransferResult,
 };

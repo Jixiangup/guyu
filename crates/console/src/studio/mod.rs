@@ -60,12 +60,44 @@ impl Render for StudioApp {
             .h_full()
             .track_focus(&self.focus_handle)
             .key_context("Studio")
-            .on_key_down(cx.listener(|this, _: &gpui_kit::KeyDownEvent, _, cx| {
-                // 退场快照期间不再接受键盘操作，避免焦点落回正在消失的控件。
-                if this.closing_overlay.is_some() || this.closing_notice.is_some() {
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // 退场快照期间不再接受键盘操作，避免焦点落回正在消失的控件。
+                    if this.closing_overlay.is_some() || this.closing_notice.is_some() {
+                        cx.stop_propagation();
+                        return;
+                    }
+
+                    // 搜索页的输入框自带 Input 键上下文，Enter、↑、↓、Esc 会先被它
+                    // 绑走；页面级键盘路径必须在按键变成动作之前接住，否则输入框
+                    // 聚焦时（页面打开后的默认状态）方向键与 Enter 都没有反应。
+                    if !matches!(this.overlay, state::Overlay::None)
+                        || !matches!(this.route, state::Route::Search)
+                        || event.keystroke.modifiers.modified()
+                    {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "enter" => {
+                            cx.stop_propagation();
+                            this.activate_search(window, cx);
+                        }
+                        "up" => {
+                            cx.stop_propagation();
+                            this.move_search(-1, cx);
+                        }
+                        "down" => {
+                            cx.stop_propagation();
+                            this.move_search(1, cx);
+                        }
+                        "escape" => {
+                            cx.stop_propagation();
+                            this.dismiss(window, cx);
+                        }
+                        _ => {}
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &state::StudioSearch, window, cx| {
                 this.handle_search(window, cx);
             }))
@@ -77,6 +109,16 @@ impl Render for StudioApp {
             }))
             .on_action(cx.listener(|this, _: &state::StudioPrev, _, cx| {
                 this.move_search(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioHeroPrev, _, cx| {
+                if matches!(this.route, state::Route::Theater) {
+                    this.cycle_hero(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &state::StudioHeroNext, _, cx| {
+                if matches!(this.route, state::Route::Theater) {
+                    this.cycle_hero(1, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &state::StudioActivate, window, cx| {
                 this.activate_search(window, cx);
@@ -103,6 +145,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(vec![
         KeyBinding::new(state::SEARCH_SHORTCUT, state::StudioSearch, None),
         KeyBinding::new("escape", state::StudioDismiss, None),
+        KeyBinding::new("left", state::StudioHeroPrev, None),
+        KeyBinding::new("right", state::StudioHeroNext, None),
         KeyBinding::new("up", state::StudioPrev, None),
         KeyBinding::new("down", state::StudioNext, None),
         KeyBinding::new("enter", state::StudioActivate, None),
@@ -131,9 +175,9 @@ fn window_options(
             // 桌面端隐藏系统标题栏，导航与窗口控件都由 studio 自己画，
             // 避免「系统标题栏 + 应用顶栏」两层堆叠。
             appears_transparent: platform.is_desktop(),
-            // 红绿灯的容器高度 = 按钮高 + 2 × y，因此 y = (52 − 12) / 2 = 20
-            // 让系统把三个圆点垂直居中在我们这条 52px 标题栏里。
-            traffic_light_position: (platform == Platform::Macos).then(|| point(px(20.), px(20.))),
+            // 红绿灯的容器高度 = 按钮高 + 2 × y；y = 19 让圆点中心落在 26，
+            // 与 52px 标题栏里文字、按钮的视觉中心对齐（y = 20 时圆点会低 1px）。
+            traffic_light_position: (platform == Platform::Macos).then(|| point(px(20.), px(19.))),
         }),
         ..Default::default()
     }

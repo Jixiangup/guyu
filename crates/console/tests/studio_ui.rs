@@ -8,10 +8,10 @@
 use std::time::Duration;
 
 use console::studio::{
+    model::LibraryFilter,
     platform::{Platform, WindowControls},
     state::{
-        Overlay, PendingAction, Preset, PreviewMatch, PreviewState, Route, SearchItem,
-        SessionPayload, StudioApp,
+        Overlay, PendingAction, Preset, Route, SearchItem, SearchState, SessionPayload, StudioApp,
     },
 };
 use gpui_kit::{
@@ -62,8 +62,9 @@ fn enter_detail(app: &Entity<StudioApp>, cx: &mut TestAppContext) {
     });
 }
 
+/// 顶栏搜索按钮进入独立搜索页（⌘K 才开快速浮层），关闭命令把页面还给剧场。
 #[gpui_kit::test]
-async fn search_button_opens_overlay_and_escape_closes_it(cx: &mut TestAppContext) {
+async fn search_button_opens_the_page_and_escape_returns_to_theater(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -75,31 +76,34 @@ async fn search_button_opens_overlay_and_escape_closes_it(cx: &mut TestAppContex
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("chrome-search", cx);
+        window.click("mode-search", cx);
         window.render_frame(cx);
     })
     .unwrap();
 
     cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.route, Route::Search, "点击搜索应进入搜索页");
         assert!(
-            matches!(app.read(cx).overlay, Overlay::Search),
-            "点击搜索应打开搜索台"
+            matches!(app.overlay, Overlay::None),
+            "进入页面时不应再叠一层浮层"
         );
     });
 
     // 无头窗口不会把 action 派发到视图的 on_action（见 docs/design/README.md），
-    // 这里验证命令背后的状态转移；键盘绑定与 on_action 接线由启动路径覆盖。
+    // 键盘 Escape 的接线由启动路径覆盖；这里验证命令背后的状态转移。
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.dismiss_layer();
+            assert!(app.dismiss_layer(), "搜索页应能被关闭命令接住");
             cx.notify();
         });
     });
 
     cx.update(|cx| {
-        assert!(
-            matches!(app.read(cx).overlay, Overlay::None),
-            "关闭命令应收起搜索台"
+        assert_eq!(
+            app.read(cx).route,
+            Route::Theater,
+            "关闭命令应把搜索页还给剧场"
         );
     });
 }
@@ -470,6 +474,8 @@ async fn login_window_stays_open_until_the_main_window_is_ready(cx: &mut TestApp
         connection: ("测试宿主".to_owned(), "http://127.0.0.1:1".to_owned()),
         tasks: Vec::new(),
         media: Vec::new(),
+        // 这条用例只验证窗口顺序，不拉起后台订阅，避免网络线程打断确定性调度。
+        bootstrap: false,
     };
 
     cx.update_window(login, |_, window, cx| {
@@ -518,26 +524,26 @@ async fn notice_bar_shows_and_dismisses(cx: &mut TestAppContext) {
     });
 }
 
-/// 没有输入或没有连接时，搜索台不发起元数据预查。
+/// 没有输入或没有连接时，搜索台不向数据源查作品。
 #[gpui_kit::test]
-async fn preview_stays_idle_without_input_or_client(cx: &mut TestAppContext) {
+async fn search_stays_idle_without_input_or_client(cx: &mut TestAppContext) {
     let (_handle, app) = open_studio(cx).await;
 
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.query.clear();
-            app.schedule_preview(cx);
+            app.schedule_search(cx);
             assert!(
-                matches!(app.preview, console::studio::state::PreviewState::Idle),
-                "空输入不应发起预查"
+                matches!(app.search, SearchState::Idle),
+                "空输入不应发起搜索"
             );
 
             // 有输入但没有 client：同样不查，避免连不上宿主时反复报错。
             app.query = "凡人修仙传".to_owned();
-            app.schedule_preview(cx);
+            app.schedule_search(cx);
             assert!(
-                matches!(app.preview, console::studio::state::PreviewState::Idle),
-                "未连接时不应发起预查"
+                matches!(app.search, SearchState::Idle),
+                "未连接时不应发起搜索"
             );
         });
     });
@@ -556,7 +562,7 @@ async fn title_bar_opens_extensions_and_settings(cx: &mut TestAppContext) {
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("chrome-extensions", cx);
+        window.click("mode-extensions", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -637,9 +643,10 @@ async fn icon_buttons_have_a_visible_size(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         for id in [
-            "chrome-search",
+            "chrome-back",
+            "chrome-forward",
+            "chrome-refresh",
             "chrome-theme",
-            "chrome-extensions",
             "chrome-settings",
         ] {
             let snapshot = window.try_find(id);
@@ -763,9 +770,9 @@ async fn extension_without_config_reports_instead_of_opening(cx: &mut TestAppCon
     });
 }
 
-/// 未授权时，元数据预查不应发请求，而应拉起授权弹层并挂起操作。
+/// 未授权时，数据源搜索不应发请求，而应拉起授权弹层并挂起操作。
 #[gpui_kit::test]
-async fn preview_asks_for_grants_before_calling_the_extension(cx: &mut TestAppContext) {
+async fn search_asks_for_grants_before_calling_the_extension(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -779,7 +786,7 @@ async fn preview_asks_for_grants_before_calling_the_extension(cx: &mut TestAppCo
     });
 
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.schedule_preview(cx));
+        app.update(cx, |app, cx| app.schedule_search(cx));
         window.render_frame(cx);
     })
     .unwrap();
@@ -788,15 +795,15 @@ async fn preview_asks_for_grants_before_calling_the_extension(cx: &mut TestAppCo
         let app = app.read(cx);
         assert_eq!(
             app.pending_action,
-            Some(console::studio::state::PendingAction::PreviewMetadata),
-            "应挂起预查等授权"
+            Some(PendingAction::SearchMedia),
+            "应挂起搜索等授权"
         );
         assert!(
             matches!(app.overlay, Overlay::ExtensionGrants(ref name) if name == "metadata-tmdb"),
             "应拉起授权弹层"
         );
         assert!(
-            matches!(app.preview, console::studio::state::PreviewState::Idle),
+            matches!(app.search, SearchState::Idle),
             "未授权时不应进入查询中状态"
         );
     });
@@ -804,7 +811,7 @@ async fn preview_asks_for_grants_before_calling_the_extension(cx: &mut TestAppCo
 
 /// 已授权时直接查询，不弹授权层。
 #[gpui_kit::test]
-async fn preview_skips_the_dialog_when_already_authorized(cx: &mut TestAppContext) {
+async fn search_skips_the_dialog_when_already_authorized(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -827,7 +834,7 @@ async fn preview_skips_the_dialog_when_already_authorized(cx: &mut TestAppContex
     });
 
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.schedule_preview(cx));
+        app.update(cx, |app, cx| app.schedule_search(cx));
         window.render_frame(cx);
     })
     .unwrap();
@@ -856,7 +863,7 @@ async fn declining_grants_drops_the_pending_action(cx: &mut TestAppContext) {
     });
 
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.schedule_preview(cx));
+        app.update(cx, |app, cx| app.schedule_search(cx));
         window.render_frame(cx);
         app.update(cx, |app, cx| app.decline_grants(cx));
         window.render_frame(cx);
@@ -871,9 +878,9 @@ async fn declining_grants_drops_the_pending_action(cx: &mut TestAppContext) {
     });
 }
 
-/// 预查只调用元数据扩展，不能因为搜索扩展没授权就把用户拦下来。
+/// 数据源搜索只调用元数据扩展，不能因为资源搜索扩展没授权就把用户拦下来。
 #[gpui_kit::test]
-async fn preview_does_not_require_search_extension_grants(cx: &mut TestAppContext) {
+async fn search_does_not_require_search_extension_grants(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -886,7 +893,7 @@ async fn preview_does_not_require_search_extension_grants(cx: &mut TestAppContex
     });
 
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.schedule_preview(cx));
+        app.update(cx, |app, cx| app.schedule_search(cx));
         window.render_frame(cx);
     })
     .unwrap();
@@ -895,21 +902,21 @@ async fn preview_does_not_require_search_extension_grants(cx: &mut TestAppContex
         let app = app.read(cx);
         assert!(
             app.pending_action.is_none(),
-            "搜索扩展不参与预查，不应被挂起等授权"
+            "资源搜索扩展不参与作品搜索，不应被挂起等授权"
         );
         assert!(
             !matches!(app.overlay, Overlay::ExtensionGrants(_)),
-            "预查不应为搜索扩展弹授权层"
+            "作品搜索不应为资源搜索扩展弹授权层"
         );
     });
 }
 
-/// 建任务只预检默认方案里的扩展。
+/// 点播只预检默认方案里的扩展。
 ///
 /// 目录里装了 `decider-ai` 但默认方案用的是 `decider-user-choice`：没被调用的扩展
 /// 不该挡用户，否则搜一部片子就要先配 AI 地址。
 #[gpui_kit::test]
-async fn create_task_ignores_extensions_outside_the_default_profile(cx: &mut TestAppContext) {
+async fn demand_ignores_extensions_outside_the_default_profile(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -935,9 +942,9 @@ async fn create_task_ignores_extensions_outside_the_default_profile(cx: &mut Tes
     cx.update(|cx| {
         let app = app.read(cx);
         assert_eq!(
-            app.authorize_scope(console::studio::state::PendingAction::CreateTask),
+            app.authorize_scope(PendingAction::Demand),
             console::studio::state::AuthorizeScope::Extensions(vec!["metadata-tmdb".to_owned()]),
-            "建任务只预检默认方案的步骤"
+            "点播只预检默认方案的步骤"
         );
         assert!(
             !app.is_extension_authorized("decider-ai"),
@@ -946,7 +953,7 @@ async fn create_task_ignores_extensions_outside_the_default_profile(cx: &mut Tes
     });
 
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.create_by_title(window, cx));
+        app.update(cx, |app, cx| app.demand(window, cx));
         window.render_frame(cx);
     })
     .unwrap();
@@ -955,7 +962,7 @@ async fn create_task_ignores_extensions_outside_the_default_profile(cx: &mut Tes
         let app = app.read(cx);
         assert!(
             app.pending_action.is_none(),
-            "方案外的 decider-ai 不应挂起建任务"
+            "方案外的 decider-ai 不应挂起点播"
         );
         assert!(
             !matches!(app.overlay, Overlay::ExtensionGrants(_)),
@@ -966,7 +973,7 @@ async fn create_task_ignores_extensions_outside_the_default_profile(cx: &mut Tes
 
 /// 默认方案里的扩展没授权时要拦下来，并指明是哪一个。
 #[gpui_kit::test]
-async fn create_task_asks_for_the_default_profile_grants(cx: &mut TestAppContext) {
+async fn demand_asks_for_the_default_profile_grants(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -980,7 +987,7 @@ async fn create_task_asks_for_the_default_profile_grants(cx: &mut TestAppContext
     });
 
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.create_by_title(window, cx));
+        app.update(cx, |app, cx| app.demand(window, cx));
         window.render_frame(cx);
     })
     .unwrap();
@@ -989,8 +996,8 @@ async fn create_task_asks_for_the_default_profile_grants(cx: &mut TestAppContext
         let app = app.read(cx);
         assert_eq!(
             app.pending_action,
-            Some(console::studio::state::PendingAction::CreateTask),
-            "方案里的扩展没授权，应挂起建任务"
+            Some(PendingAction::Demand),
+            "方案里的扩展没授权，应挂起点播"
         );
         assert!(
             matches!(app.overlay, Overlay::ExtensionGrants(ref name) if name == "search-pansou"),
@@ -1240,32 +1247,26 @@ async fn changed_extension_host_requires_a_new_grant(cx: &mut TestAppContext) {
     });
 }
 
-/// 搜索台不再有独立的「创建」按钮：预查命中的版本是列表里的一项，
-/// 键盘选中 + Enter 与鼠标点击走同一条路径。
+/// 搜索台把数据源命中的作品做成可选行：键盘选中 + Enter 与鼠标点击走同一条路径。
 #[gpui_kit::test]
-async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
+async fn search_list_offers_the_found_work_as_a_row(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
-    cx.update(|cx| {
+    cx.update_window(handle, |_, window, cx| {
         app.update(cx, |app, cx| {
             app.connected = true;
-            app.query = "世界你好".to_owned();
-            app.preview = PreviewState::Ready(vec![PreviewMatch {
-                kind: guyu_api::MediaKind::Tv,
-                metadata: named_version("世界你好", 2025, "tv.jpg"),
-            }]);
-            app.search_index = 0;
-            cx.notify();
+            app.open_search(window, cx);
         });
-    });
-
-    cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| app.open_search(window, cx));
         app.update(cx, |app, cx| {
             app.query = "世界你好".to_owned();
-            app.preview = PreviewState::Ready(vec![PreviewMatch {
-                kind: guyu_api::MediaKind::Tv,
-                metadata: named_version("世界你好", 2025, "tv.jpg"),
-            }]);
+            app.search = SearchState::Ready(vec![found(
+                "204541",
+                guyu_api::MediaKind::Series,
+                "世界你好",
+                2025,
+                Vec::new(),
+                Some("tv.jpg"),
+            )]);
+            app.search_index = 0;
             cx.notify();
         });
         window.render_frame(cx);
@@ -1275,50 +1276,60 @@ async fn search_list_makes_creation_a_selectable_item(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let app = app.read(cx);
         let items = app.search_items();
-        assert_eq!(items.len(), 1, "片库没有匹配时只剩命中版本的创建项");
+        assert_eq!(items.len(), 1, "片库没有匹配时只剩数据源命中的作品");
         assert!(
-            matches!(items[0], console::studio::state::SearchItem::Create { .. }),
-            "唯一一条应是创建点播"
+            matches!(items[0], SearchItem::Found { .. }),
+            "唯一一条应是数据源作品"
         );
+        assert_eq!(
+            items[0].accessible_label(),
+            "加入媒体库 世界你好（剧集 · 2025）",
+            "读屏名字要带动作、作品名与分类年份"
+        );
+        assert_eq!(items[0].subtitle(), "剧集 · 2025", "副标题带结构类型与年份");
     });
 
     cx.update_window(handle, |_, window, cx| {
-        // 鼠标点击创建行（版本下标 0）。
-        window.click("search-create-0", cx);
+        // 鼠标点击这一行：与 Enter 走同一个入口。
+        window.click("search-found-tmdb-series-204541", cx);
         window.render_frame(cx);
     })
     .unwrap();
 
     cx.update(|cx| {
         let app = app.read(cx);
-        // 无头窗口没有 client，创建被拦下并给出提示，而不是静默无反应。
+        // 无头窗口没有 client，加入被拦下并给出提示，而不是静默无反应。
         assert!(
-            app.notice.is_some() || app.demanding.is_some(),
-            "点击「创建」必须产生可观察结果"
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("无法加入媒体库")),
+            "点击数据源行必须产生可观察结果：{:?}",
+            app.notice
         );
+        assert!(app.search_saving.is_none(), "失败后不应停在保存中");
     });
 }
 
-/// 搜不到匹配时不给创建入口，也不按裸片名建任务。
+/// 数据源没有结果时不给出任何作品行，也就没有可加入的对象。
 #[gpui_kit::test]
-async fn unmatched_titles_are_not_creatable(cx: &mut TestAppContext) {
+async fn unmatched_titles_are_not_offered(cx: &mut TestAppContext) {
     let (_handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, _| {
             app.query = "查无此片".to_owned();
-            for preview in [
-                PreviewState::Loading,
-                PreviewState::Ready(Vec::new()),
-                PreviewState::NoExtension,
-                PreviewState::Failed("超时".to_owned()),
+            for search in [
+                SearchState::Idle,
+                SearchState::Loading,
+                SearchState::Ready(Vec::new()),
+                SearchState::Failed("超时".to_owned()),
             ] {
-                app.preview = preview;
+                app.search = search;
                 let items = app.search_items();
                 assert!(
                     !items
                         .iter()
-                        .any(|item| matches!(item, SearchItem::Create { .. })),
-                    "没有匹配时不能出现创建项：{items:?}"
+                        .any(|item| matches!(item, SearchItem::Found { .. })),
+                    "没有命中时不能出现作品行：{items:?}"
                 );
             }
         });
@@ -1362,7 +1373,7 @@ async fn search_items_expose_role_and_name(cx: &mut TestAppContext) {
             );
             let label = snapshot.label().unwrap_or_default();
             assert!(
-                label.starts_with("打开 ") || label.starts_with("创建点播 "),
+                label.starts_with("打开 ") || label.starts_with("加入媒体库 "),
                 "{id} 的名字要写清动作，实际：{label}"
             );
             // BaseButton 没有 aria_selected，选中态走可访问名，因此这里断言名字。
@@ -1377,7 +1388,7 @@ async fn search_items_expose_role_and_name(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// 搜索列表要带上 TMDb 海报：片库条目用自己的海报，创建项用预查结果的海报。
+/// 搜索列表要带上数据源海报：片库条目用自己的海报，作品行用数据源结果的海报。
 #[gpui_kit::test]
 async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
     let (_handle, app) = open_studio(cx).await;
@@ -1390,29 +1401,31 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
             }
 
             app.query = "三体".to_owned();
-            app.preview = PreviewState::Ready(vec![PreviewMatch {
-                kind: guyu_api::MediaKind::Tv,
-                metadata: matched_metadata(Some(
-                    "https://image.tmdb.org/t/p/w342/q2sNliRi4j0ncXKUO1x0MldR20A.jpg",
-                )),
-            }]);
+            app.search = SearchState::Ready(vec![found(
+                "204541",
+                guyu_api::MediaKind::Series,
+                "三体",
+                2023,
+                vec![guyu_api::Category::Animation],
+                Some("q2sNliRi4j0ncXKUO1x0MldR20A.jpg"),
+            )]);
             let items = app.search_items();
-            let create = items
+            let hit = items
                 .iter()
-                .find(|item| matches!(item, SearchItem::Create { .. }))
-                .expect("输入片名必须给出创建项");
+                .find(|item| matches!(item, SearchItem::Found { .. }))
+                .expect("输入片名必须给出数据源作品行");
             assert_eq!(
-                create.poster_url(),
+                hit.poster_url(),
                 Some("https://image.tmdb.org/t/p/w342/q2sNliRi4j0ncXKUO1x0MldR20A.jpg"),
-                "创建项要用预查结果里的海报"
+                "作品行要用数据源给的海报"
             );
             assert_eq!(
-                create.subtitle(),
-                "电视剧 · tmdb · 2023 · 第 3 季 · 更新至第 30 集",
-                "副标题要带版本、数据源、年份和更新进度"
+                hit.subtitle(),
+                "剧集 · 动画 · 2023",
+                "副标题要带结构类型、分类和年份"
             );
             assert_eq!(
-                create.overview(),
+                hit.overview(),
                 Some("2007 年，地球基础科学出现异常扰动。"),
                 "简介要带进搜索行（界面里截断成一行）"
             );
@@ -1420,30 +1433,38 @@ async fn search_items_carry_the_tmdb_poster(cx: &mut TestAppContext) {
     });
 }
 
-/// 同名片子的电视剧/动画版本都要作为列表项出现，创建按选中的那一版提交。
+/// 同名作品的不同分类（剧集 / 动画）各自成行，激活按选中那一行提交。
 #[gpui_kit::test]
-async fn preview_lists_every_version_and_creates_the_selected_one(cx: &mut TestAppContext) {
+async fn search_lists_every_found_work_and_activates_the_selected_one(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update_window(handle, |_, window, cx| {
-        app.update(cx, |app, cx| {
+        app.update(cx, |app, _cx| {
             app.connected = true;
             app.overlay = Overlay::Search;
             app.query = "武动乾坤".to_owned();
-            app.preview = PreviewState::Ready(vec![
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Tv,
-                    metadata: version("100", 2018, 40, "tv.jpg"),
-                },
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Anime,
-                    metadata: version("200", 2020, 12, "anime.jpg"),
-                },
+            app.search = SearchState::Ready(vec![
+                found(
+                    "100",
+                    guyu_api::MediaKind::Series,
+                    "武动乾坤",
+                    2018,
+                    Vec::new(),
+                    Some("tv.jpg"),
+                ),
+                found(
+                    "200",
+                    guyu_api::MediaKind::Series,
+                    "武动乾坤",
+                    2020,
+                    vec![guyu_api::Category::Animation],
+                    Some("anime.jpg"),
+                ),
             ]);
         });
 
         let items = app.read(cx).search_items();
-        assert_eq!(items.len(), 2, "两个版本各占一行，不能合成一条");
-        assert!(items[0].subtitle().contains("电视剧"));
+        assert_eq!(items.len(), 2, "两个作品各占一行，不能合成一条");
+        assert!(items[0].subtitle().contains("剧集"));
         assert!(items[1].subtitle().contains("动画"));
         assert_eq!(
             items[1].poster_url(),
@@ -1451,7 +1472,7 @@ async fn preview_lists_every_version_and_creates_the_selected_one(cx: &mut TestA
             "每一行用自己的海报"
         );
 
-        // 选中动画那一行再创建：请求按动画版本提交（没有客户端，落到提示上）。
+        // 选中动画那一行再加入：请求按动画作品提交（没有客户端，落到提示上）。
         app.update(cx, |app, cx| {
             app.search_index = 1;
             app.activate_search(window, cx);
@@ -1461,19 +1482,20 @@ async fn preview_lists_every_version_and_creates_the_selected_one(cx: &mut TestA
 
     cx.update(|cx| {
         let app = app.read(cx);
-        assert_eq!(app.preview_selected, 1, "激活第二行要选中动画版本");
+        assert_eq!(app.search_index, 1, "激活第二行要选中动画作品");
         assert!(
             app.notice
                 .as_deref()
                 .is_some_and(|notice| notice.contains("还没有连接宿主")),
-            "没有客户端时应提示，而不是静默"
+            "没有客户端时应提示，而不是静默：{:?}",
+            app.notice
         );
     });
 }
 
-/// 版本行的元素 ID 带下标，键盘/点击才能分别定位。
+/// 作品行的元素 ID 由数据源身份组成，键盘/点击才能分别定位。
 #[gpui_kit::test]
-async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
+async fn search_rows_have_distinct_element_ids(cx: &mut TestAppContext) {
     let (handle, app) = open_studio(cx).await;
     cx.update_window(handle, |_, window, cx| {
         app.update(cx, |app, cx| {
@@ -1482,15 +1504,23 @@ async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
         });
         app.update(cx, |app, cx| {
             app.query = "武动乾坤".to_owned();
-            app.preview = PreviewState::Ready(vec![
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Tv,
-                    metadata: version("100", 2018, 40, "tv.jpg"),
-                },
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Anime,
-                    metadata: version("200", 2020, 12, "anime.jpg"),
-                },
+            app.search = SearchState::Ready(vec![
+                found(
+                    "100",
+                    guyu_api::MediaKind::Series,
+                    "武动乾坤",
+                    2018,
+                    Vec::new(),
+                    Some("tv.jpg"),
+                ),
+                found(
+                    "200",
+                    guyu_api::MediaKind::Series,
+                    "武动乾坤",
+                    2020,
+                    vec![guyu_api::Category::Animation],
+                    Some("anime.jpg"),
+                ),
             ]);
             cx.notify();
         });
@@ -1498,11 +1528,13 @@ async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    cx.update_window(handle, |_, window, cx| {
-        for (index, kind) in ["电视剧", "动画"].iter().enumerate() {
-            let id = format!("search-create-{index}");
+    cx.update_window(handle, |_, window, _cx| {
+        for (id, kind) in [
+            ("search-found-tmdb-series-100", "剧集"),
+            ("search-found-tmdb-series-200", "动画"),
+        ] {
             let snapshot = window
-                .try_find(id.clone())
+                .try_find(id.to_owned())
                 .unwrap_or_else(|| panic!("{id} 应可观察"));
             assert_eq!(
                 snapshot.role(),
@@ -1511,7 +1543,7 @@ async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
             );
             assert!(
                 snapshot.label().unwrap_or_default().contains(kind),
-                "{id} 的可访问名要带版本：{:?}",
+                "{id} 的可访问名要带分类：{:?}",
                 snapshot.label()
             );
         }
@@ -1519,81 +1551,129 @@ async fn preview_versions_have_distinct_element_ids(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// 已在剧场的版本不再重复列「创建点播」，只保留片库条目；其它版本照常列出。
+/// 数据源结果里已经在库的作品不再另起一行，只保留片库条目；没入库的照常列出。
 #[gpui_kit::test]
-async fn versions_already_in_the_theater_are_not_duplicated(cx: &mut TestAppContext) {
-    let (_handle, app) = open_studio(cx).await;
+async fn works_already_in_the_library_are_not_duplicated(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
     cx.update(|cx| {
         app.update(cx, |app, _| {
             // 演示数据里有「雾隐之城」（剧集，2024，第 1 季）。
             app.query = "雾隐之城".to_owned();
-            let mut tv = named_version("雾隐之城", 2024, "tv.jpg");
-            tv.season = Some(1);
-            let mut anime = named_version("雾隐之城", 2024, "anime.jpg");
-            anime.season = Some(1);
-            app.preview = PreviewState::Ready(vec![
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Tv,
-                    metadata: tv,
-                },
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Anime,
-                    metadata: anime,
-                },
-            ]);
+            let mut in_library = found(
+                "100",
+                guyu_api::MediaKind::Series,
+                "雾隐之城",
+                2024,
+                Vec::new(),
+                Some("tv.jpg"),
+            );
+            in_library.media_id = Some("m1".to_owned());
+            let mut animation = found(
+                "200",
+                guyu_api::MediaKind::Series,
+                "雾隐之城",
+                2024,
+                vec![guyu_api::Category::Animation],
+                Some("anime.jpg"),
+            );
+            animation.media_id = None;
+            app.search = SearchState::Ready(vec![in_library, animation]);
 
             let items = app.search_items();
             let open = items
                 .iter()
                 .find(|item| matches!(item, SearchItem::Open { .. }))
                 .expect("片库条目应出现");
-            assert!(
-                open.accessible_label().contains("在剧场")
-                    || open.accessible_label().contains("已入库"),
-                "片库条目要标明状态：{}",
-                open.accessible_label()
+            assert_eq!(
+                open.accessible_label(),
+                "打开 雾隐之城（已入库）",
+                "片库条目要标明入库状态"
+            );
+            assert_eq!(
+                open.subtitle(),
+                "City of the Mist · 2024 · 剧集 · 第 1、2 季",
+                "片库条目要带原名、年份、结构类型与季"
             );
 
-            let creates: Vec<&SearchItem> = items
+            let founds: Vec<&SearchItem> = items
                 .iter()
-                .filter(|item| matches!(item, SearchItem::Create { .. }))
+                .filter(|item| matches!(item, SearchItem::Found { .. }))
                 .collect();
-            assert_eq!(
-                creates.len(),
-                1,
-                "电视剧版已在剧场，不再重复创建；动画版要留下"
-            );
+            assert_eq!(founds.len(), 1, "剧集版已在库，不再重复一行；动画版要留下");
             assert!(
-                creates[0].subtitle().contains("动画"),
+                founds[0].subtitle().contains("动画"),
                 "留下的是动画版：{}",
-                creates[0].subtitle()
+                founds[0].subtitle()
             );
             assert!(
-                creates[0].accessible_label().contains("动画"),
-                "读屏名字要带版本：{}",
-                creates[0].accessible_label()
+                founds[0].accessible_label().contains("动画"),
+                "读屏名字要带分类：{}",
+                founds[0].accessible_label()
             );
-            assert_eq!(app.preview_new_version_count(), 1, "只剩动画版还没进剧场");
+            assert_eq!(app.search_new_count(), 1, "只剩动画版还没进库");
         });
     });
+
+    // 渲染后再核对一次：分类要在真实可访问名里，而不只是状态层的字符串。
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app.update(cx, |app, cx| {
+            // 未连接时界面停在登录页，搜索台不会渲染进窗口。
+            app.connected = true;
+            app.open_search(window, cx);
+        });
+        app.update(cx, |app, cx| {
+            app.query = "雾隐之城".to_owned();
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, _cx| {
+        let open = window.try_find("search-open-m1").expect("片库行应可观察");
+        assert!(
+            open.label().unwrap_or_default().contains("已入库"),
+            "读屏名字要带入库状态：{:?}",
+            open.label()
+        );
+
+        let found = window
+            .try_find("search-found-tmdb-series-200")
+            .expect("动画版作品行应可观察");
+        assert!(
+            found.label().unwrap_or_default().contains("动画"),
+            "读屏名字要带分类：{:?}",
+            found.label()
+        );
+    })
+    .unwrap();
 }
 
-/// 一条指定标题与年份的预查命中，供「已在剧场」测试复用。
-fn named_version(title: &str, year: u32, poster: &str) -> guyu_api::TaskMetadata {
-    let mut metadata = matched_metadata(Some(&format!("https://image.tmdb.org/t/p/w342/{poster}")));
-    metadata.matched_title = title.to_owned();
-    metadata.year = Some(year);
-    metadata
-}
-
-/// 一条预查命中的元数据；海报用固定文件名，便于断言。
-fn version(media_id: &str, year: u32, latest: u32, poster: &str) -> guyu_api::TaskMetadata {
-    let mut metadata = matched_metadata(Some(&format!("https://image.tmdb.org/t/p/w342/{poster}")));
-    metadata.media_id = media_id.to_owned();
-    metadata.matched_title = "武动乾坤".to_owned();
-    metadata.year = Some(year);
-    metadata.latest_aired = Some(latest);
-    metadata
+/// 一条数据源命中；`external_id` 与类型决定作品身份。
+fn found(
+    external_id: &str,
+    kind: guyu_api::MediaKind,
+    title: &str,
+    year: u32,
+    categories: Vec<guyu_api::Category>,
+    poster: Option<&str>,
+) -> guyu_api::MediaFound {
+    guyu_api::MediaFound {
+        media: guyu_api::MediaRef {
+            source: "tmdb".to_owned(),
+            kind,
+            external_id: external_id.to_owned(),
+        },
+        title: title.to_owned(),
+        original_title: None,
+        year: Some(year),
+        overview: Some("2007 年，地球基础科学出现异常扰动。".to_owned()),
+        poster_url: poster.map(|name| format!("https://image.tmdb.org/t/p/w342/{name}")),
+        backdrop_url: None,
+        categories,
+        media_id: None,
+    }
 }
 
 /// 授权弹层的「去配置」：打开配置、保留挂起操作；关掉配置则放弃挂起。
@@ -1615,7 +1695,7 @@ async fn blocked_grant_offers_configuration_and_keeps_the_pending_action(cx: &mu
 
     cx.update(|cx| {
         app.update(cx, |app, _| {
-            app.pending_action = Some(PendingAction::CreateTask);
+            app.pending_action = Some(PendingAction::Demand);
             assert!(
                 app.grant_editor
                     .as_ref()
@@ -1641,7 +1721,7 @@ async fn blocked_grant_offers_configuration_and_keeps_the_pending_action(cx: &mu
         );
         assert_eq!(
             app.pending_action,
-            Some(PendingAction::CreateTask),
+            Some(PendingAction::Demand),
             "配置保存后要能回到授权并继续原操作"
         );
     });
@@ -1655,23 +1735,6 @@ async fn blocked_grant_offers_configuration_and_keeps_the_pending_action(cx: &mu
             "直接关掉配置应放弃挂起的操作"
         );
     });
-}
-
-/// 一份匹配成功的元数据，供海报相关测试复用。
-fn matched_metadata(poster_url: Option<&str>) -> guyu_api::TaskMetadata {
-    guyu_api::TaskMetadata {
-        status: guyu_api::MetadataStatus::Matched,
-        source: "tmdb".to_owned(),
-        media_id: "204541".to_owned(),
-        matched_title: "三体".to_owned(),
-        year: Some(2023),
-        overview: Some("2007 年，地球基础科学出现异常扰动。".to_owned()),
-        poster_url: poster_url.map(str::to_owned),
-        season: Some(3),
-        latest_aired: Some(30),
-        aired: (1..=30).collect(),
-        error: None,
-    }
 }
 
 /// 扩展动作要变成真按钮：夸克的开始/完成授权入口不能丢。
@@ -1691,7 +1754,7 @@ async fn extension_actions_render_as_buttons(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
 
-    cx.update_window(handle, |_, window, cx| {
+    cx.update_window(handle, |_, window, _cx| {
         for action in ["auth-start", "auth-finish", "auth-status"] {
             let id = format!("ext-action-transfer-quark-{action}");
             let snapshot = window
@@ -1863,60 +1926,6 @@ async fn task_outcomes_notify_only_when_unfocused_and_urgent(cx: &mut TestAppCon
         1,
         "窗口在前台不发系统通知"
     );
-}
-
-/// 同名不同版本（电视剧/动画）要得到不同的幂等键，否则第二个会被宿主 409 拒绝。
-#[gpui_kit::test]
-async fn create_keys_differ_between_versions(cx: &mut TestAppContext) {
-    let (_handle, app) = open_studio(cx).await;
-    cx.update(|cx| {
-        app.update(cx, |app, _| {
-            let mut tv = named_version("武动乾坤", 2018, "tv.jpg");
-            tv.media_id = "100".to_owned();
-            let mut anime = named_version("武动乾坤", 2019, "anime.jpg");
-            anime.media_id = "200".to_owned();
-            app.preview = PreviewState::Ready(vec![
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Tv,
-                    metadata: tv,
-                },
-                PreviewMatch {
-                    kind: guyu_api::MediaKind::Anime,
-                    metadata: anime,
-                },
-            ]);
-
-            app.preview_selected = 0;
-            let tv_key = app.create_key("武动乾坤");
-            app.preview_selected = 1;
-            let anime_key = app.create_key("武动乾坤");
-
-            assert_ne!(tv_key, anime_key, "同名不同版本的幂等键不能相同");
-
-            // 同一部的不同季也是不同请求：季号要算进幂等键，否则第二季会撞上
-            // 第一季的键，被宿主按「同键不同请求」拒绝（409）。
-            if let PreviewState::Ready(items) = &mut app.preview {
-                items[1].metadata.season = Some(8);
-            }
-            let next_season_key = app.create_key("武动乾坤");
-            assert_ne!(
-                anime_key, next_season_key,
-                "同一版本的不同季必须得到不同的幂等键"
-            );
-            if let PreviewState::Ready(items) = &mut app.preview {
-                items[1].metadata.season = Some(3);
-            }
-            assert!(
-                anime_key.bytes().all(|byte| byte.is_ascii_graphic()),
-                "幂等键只能是可见 ASCII：{anime_key}"
-            );
-            assert_eq!(
-                anime_key,
-                app.create_key("武动乾坤"),
-                "同一版本重试要复用同一个键"
-            );
-        });
-    });
 }
 
 /// 海报墙的每一项都要是可聚焦的按钮，而不是只在指针下才有反应的 div。
@@ -2188,19 +2197,11 @@ async fn plan_steps_can_be_reordered_and_removed(cx: &mut TestAppContext) {
         let save = window
             .try_find(gpui_kit::ElementId::Name("profile-save".into()))
             .expect("保存按钮应可观察");
-        assert_eq!(
-            save.label().as_deref(),
-            Some("保存方案"),
-            "保存按钮要有可访问名字"
-        );
+        assert_eq!(save.label(), Some("保存方案"), "保存按钮要有可访问名字");
         let up = window
             .try_find(gpui_kit::ElementId::Name("profile-up-1".into()))
             .expect("下移按钮应可观察");
-        assert_eq!(
-            up.label().as_deref(),
-            Some("上移第 2 步"),
-            "步骤按钮要带上位置"
-        );
+        assert_eq!(up.label(), Some("上移第 2 步"), "步骤按钮要带上位置");
         window.click("profile-down-0", cx);
         window.render_frame(cx);
     })
@@ -2545,4 +2546,667 @@ fn profile_steps_become_the_precheck_extension_list() {
         ],
         "按步骤顺序展开并去重"
     );
+}
+
+/// 打开搜索页并放好一组数据源结果，供页面级用例复用。
+fn enter_search_page(
+    app: &Entity<StudioApp>,
+    query: &str,
+    results: Vec<guyu_api::MediaFound>,
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Search;
+            app.query = query.to_owned();
+            app.search = SearchState::Ready(results);
+            app.search_index = 0;
+            app.search_filter = LibraryFilter::All;
+            cx.notify();
+        });
+    });
+}
+
+/// 搜索页按结构类型分组：剧集一组、电影一组，组内保持搜索列表顺序。
+#[gpui_kit::test]
+async fn search_page_groups_results_by_structural_kind(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    enter_search_page(
+        &app,
+        "武动乾坤",
+        vec![
+            found(
+                "100",
+                guyu_api::MediaKind::Series,
+                "武动乾坤",
+                2018,
+                Vec::new(),
+                Some("tv.jpg"),
+            ),
+            found(
+                "300",
+                guyu_api::MediaKind::Movie,
+                "武动乾坤 电影",
+                2020,
+                Vec::new(),
+                Some("movie.jpg"),
+            ),
+            found(
+                "200",
+                guyu_api::MediaKind::Series,
+                "武动乾坤 动画",
+                2021,
+                vec![guyu_api::Category::Animation],
+                Some("anime.jpg"),
+            ),
+        ],
+        cx,
+    );
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let groups = app.search_groups();
+        let summary: Vec<(&str, usize)> = groups
+            .iter()
+            .map(|group| (group.label(), group.count()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("剧集", 2), ("电影", 1)],
+            "动画是题材筛选条件，不能单独成组"
+        );
+
+        let ids: Vec<String> = groups
+            .iter()
+            .flat_map(|group| group.items.iter().map(|item| item.element_id()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "search-found-tmdb-series-100".to_owned(),
+                "search-found-tmdb-series-200".to_owned(),
+                "search-found-tmdb-movie-300".to_owned(),
+            ],
+            "组内顺序要沿用搜索列表顺序"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        let series = window
+            .try_find("search-group-series")
+            .expect("剧集分组应可观察");
+        assert_eq!(series.role(), Some(gpui_kit::Role::List));
+        assert_eq!(series.label(), Some("剧集结果"), "分组要能用可访问名表达");
+
+        let movie = window
+            .try_find("search-group-movie")
+            .expect("电影分组应可观察");
+        assert_eq!(movie.label(), Some("电影结果"));
+
+        let row = window
+            .try_find("search-found-tmdb-series-100")
+            .expect("结果行应可观察");
+        assert_eq!(row.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(
+            row.label(),
+            Some("加入媒体库 武动乾坤（剧集 · 2018），已选中"),
+            "作品行的可访问名要写动作、对象与当前选中态"
+        );
+    })
+    .unwrap();
+}
+
+/// 搜索页的类型筛选只改变可见结果，不改变分组结构：动画筛选下剧集组与电影组都可能出现。
+#[gpui_kit::test]
+async fn search_page_filter_switches_visible_groups(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    enter_search_page(
+        &app,
+        "武动乾坤",
+        vec![
+            found(
+                "100",
+                guyu_api::MediaKind::Series,
+                "武动乾坤",
+                2018,
+                Vec::new(),
+                Some("tv.jpg"),
+            ),
+            found(
+                "200",
+                guyu_api::MediaKind::Series,
+                "武动乾坤 动画",
+                2021,
+                vec![guyu_api::Category::Animation],
+                Some("anime.jpg"),
+            ),
+            found(
+                "300",
+                guyu_api::MediaKind::Movie,
+                "武动乾坤 动画电影",
+                2022,
+                vec![guyu_api::Category::Animation],
+                Some("anime-movie.jpg"),
+            ),
+            found(
+                "400",
+                guyu_api::MediaKind::Movie,
+                "武动乾坤 电影",
+                2020,
+                Vec::new(),
+                Some("movie.jpg"),
+            ),
+        ],
+        cx,
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // 类型筛选只按结构分：动画是题材标签，不再和剧集/电影并列成同级按钮。
+        assert!(
+            window.try_find("search-filter-animation").is_none(),
+            "动画不是结构类型，不应出现在类型筛选里"
+        );
+        window.click("search-filter-series", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.search_filter,
+            LibraryFilter::Series,
+            "点击筛选按钮应切换受控状态"
+        );
+        let ids: Vec<String> = app
+            .search_groups()
+            .iter()
+            .flat_map(|group| group.items.iter().map(|item| item.element_id()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "search-found-tmdb-series-100".to_owned(),
+                "search-found-tmdb-series-200".to_owned(),
+            ],
+            "剧集筛选下只留剧集组，动画题材的剧集仍在组内"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let selected = window
+            .try_find("search-filter-series")
+            .expect("剧集筛选按钮应可观察");
+        assert_eq!(selected.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(
+            selected.label(),
+            Some("剧集，已选中"),
+            "选中态不能只靠颜色，要写进可访问名"
+        );
+
+        let all = window
+            .try_find("search-filter-all")
+            .expect("全部筛选按钮应可观察");
+        assert_eq!(all.label(), Some("全部"), "未选中的按钮不应带选中语义");
+
+        window.click("search-filter-movie", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        let summary: Vec<(&str, usize)> = app
+            .search_groups()
+            .iter()
+            .map(|group| (group.label(), group.count()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("电影", 2)],
+            "切到电影后只剩电影组，剧集组不再出现"
+        );
+        assert_eq!(app.search_index, 0, "切换筛选后选中项应回到第一行");
+    });
+}
+
+/// 点击片库已有的结果行直接打开详情。
+#[gpui_kit::test]
+async fn search_page_row_opens_media_already_in_library(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    // 演示数据里有「雾隐之城」（剧集，m1），空的数据源结果也能命中片库。
+    enter_search_page(&app, "雾隐之城", Vec::new(), cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("search-open-m1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).route,
+            Route::Detail {
+                media_id: "m1".to_owned(),
+                season: 2,
+            },
+            "点击已在库的作品应直接打开详情（演示数据最新一季是第 2 季）"
+        );
+    });
+}
+
+/// 点击未加入的结果行触发加入媒体库；没有客户端时给出提示而不是静默。
+#[gpui_kit::test]
+async fn search_page_row_adds_the_found_work(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    enter_search_page(
+        &app,
+        "世界你好",
+        vec![found(
+            "204541",
+            guyu_api::MediaKind::Series,
+            "世界你好",
+            2025,
+            Vec::new(),
+            Some("tv.jpg"),
+        )],
+        cx,
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("search-found-tmdb-series-204541", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("无法加入媒体库")),
+            "点击未加入的作品应走加入流程并给出可观察结果：{:?}",
+            app.notice
+        );
+        assert!(app.search_saving.is_none(), "失败后不应停在保存中");
+    });
+}
+
+/// 方向键跨组连续移动，Enter 激活当前选中项；焦点还在搜索框里时也要生效。
+#[gpui_kit::test]
+async fn search_page_keyboard_moves_across_groups_and_activates(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            // 走真实打开路径：焦点会落在搜索框，键盘命令必须仍然可用。
+            app.open_search_page(window, cx);
+            app.query = "武动乾坤".to_owned();
+            app.search = SearchState::Ready(vec![
+                found(
+                    "100",
+                    guyu_api::MediaKind::Series,
+                    "武动乾坤",
+                    2018,
+                    Vec::new(),
+                    Some("tv.jpg"),
+                ),
+                found(
+                    "300",
+                    guyu_api::MediaKind::Movie,
+                    "武动乾坤 电影",
+                    2020,
+                    Vec::new(),
+                    Some("movie.jpg"),
+                ),
+            ]);
+            app.search_index = 0;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).search_index,
+            1,
+            "从剧集组最后一行继续按下应进入电影组第一行"
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("无法加入媒体库")),
+            "Enter 应激活电影组那一项并走加入流程：{:?}",
+            app.notice
+        );
+    });
+}
+
+/// ⌘K 与顶栏搜索按钮分别进入快速浮层和搜索页；页面里按 Esc 回剧场。
+#[gpui_kit::test]
+async fn search_shortcut_opens_overlay_while_header_button_opens_the_page(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Theater;
+            cx.notify();
+        });
+    });
+
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        app.update(cx, |app, cx| app.focus_handle.focus(window, cx));
+        window.render_frame(cx);
+        window.press(shortcut, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert!(matches!(app.overlay, Overlay::Search), "⌘K 仍应打开浮层");
+        assert_eq!(app.route, Route::Theater, "快捷键不应切换页面");
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| app.close_overlay(cx));
+    });
+    cx.executor().advance_clock(Duration::from_millis(220));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("mode-search", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        let app = app.read(cx);
+        assert_eq!(app.route, Route::Search, "顶栏按钮应进入搜索页");
+        assert!(
+            matches!(app.overlay, Overlay::None),
+            "页面与浮层不应同时出现"
+        );
+
+        let focus = app
+            .search_input
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .clone();
+        assert!(
+            focus.is_focused(window),
+            "进入搜索页后焦点应落在搜索框上，用户可以直接打字"
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| app.focus_handle.focus(window, cx));
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).route,
+            Route::Theater,
+            "搜索页按 Esc 应回到剧场"
+        );
+    });
+}
+
+/// 浮层底部的「查看全部结果」跳到页面，并保留已经输入的关键字。
+#[gpui_kit::test]
+async fn overlay_show_all_results_opens_the_page_and_keeps_the_query(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.open_search(window, cx);
+            app.query = "世界你好".to_owned();
+            app.search = SearchState::Ready(vec![found(
+                "204541",
+                guyu_api::MediaKind::Series,
+                "世界你好",
+                2025,
+                Vec::new(),
+                Some("tv.jpg"),
+            )]);
+            app.search_index = 0;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("search-show-all", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.route, Route::Search, "按钮应进入搜索页");
+        assert!(
+            matches!(app.overlay, Overlay::None),
+            "跳转后浮层应收起，避免两层搜索同时可见"
+        );
+        assert_eq!(app.query, "世界你好", "跳转必须保留当前关键字");
+        assert_eq!(
+            app.search_page_items().len(),
+            1,
+            "页面要接着展示浮层里的结果"
+        );
+    });
+}
+
+/// 主视觉轮播只做手动切换：前后要循环，越界下标不生效。
+#[gpui_kit::test]
+async fn hero_carousel_wraps_and_ignores_out_of_range(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let count = app.hero_candidates().len();
+            assert!(count > 1, "演示数据应有多部作品");
+            assert_eq!(app.hero_index, 0);
+
+            app.cycle_hero(-1, cx);
+            assert_eq!(app.hero_index, count - 1, "上一部从第一张回绕到最后一张");
+
+            app.cycle_hero(1, cx);
+            assert_eq!(app.hero_index, 0, "下一部从最后一张回绕到第一张");
+
+            app.select_hero(count - 1, cx);
+            assert_eq!(app.hero_index, count - 1);
+            app.select_hero(count + 5, cx);
+            assert_eq!(app.hero_index, count - 1, "越界下标不生效");
+
+            // 自动轮播走的也是同一条路径：停在最后一部时，下一拍必须回到第一部。
+            app.auto_rotate = true;
+            assert!(app.should_auto_rotate() || !app.window_active);
+            app.cycle_hero(1, cx);
+            assert_eq!(app.hero_index, 0, "自动轮播到末尾要绕回第一部");
+        });
+    });
+}
+
+/// 传输进度是高频状态：只更新进度条，不进事件流；步骤/状态变化才算里程碑。
+#[gpui_kit::test]
+async fn transfer_progress_is_not_an_event(cx: &mut TestAppContext) {
+    let (_handle, _app) = open_studio(cx).await;
+    let mut run = console::studio::fixtures::runs()
+        .into_iter()
+        .next()
+        .expect("演示运行");
+    run.status = console::studio::model::RunStatus::Running;
+    run.step_label = "下载".to_owned();
+    run.message = "下载中".to_owned();
+
+    let transfer = guyu_api::TransferInfo {
+        direction: guyu_api::TransferDirection::Download,
+        file_id: "5".to_owned(),
+        file_name: "第 5 集.mp4".to_owned(),
+        episode: Some(5),
+        bytes: 512 * 1024 * 1024,
+        total: Some(1024 * 1024 * 1024),
+        rate: Some(17.4 * 1024.0 * 1024.0),
+        phase: guyu_api::TransferPhase::Sending,
+    };
+    let mut tick = guyu_api::TaskEvent::new(&run.id, guyu_api::RunStatus::Running, 40, 1);
+    tick.transfer = Some(transfer.clone());
+    tick.message = Some("下载第 5 集 · 512.0 MiB / 1.0 GiB · 17.4 MiB/s".to_owned());
+
+    assert!(
+        !console::studio::state::is_milestone(Some(&run), &tick),
+        "只有字节变化的进度事件不该记进事件流"
+    );
+
+    // 同一个文件传完了，文案变了但仍是进度：依旧不算里程碑。
+    let mut done_tick = tick.clone();
+    done_tick.message = Some("下载第 5 集 · 1.0 GiB / 1.0 GiB".to_owned());
+    assert!(!console::studio::state::is_milestone(
+        Some(&run),
+        &done_tick
+    ));
+
+    // 进入下一步才是里程碑。
+    let mut step = tick.clone();
+    step.transfer = None;
+    step.step_label = Some("发布".to_owned());
+    assert!(console::studio::state::is_milestone(Some(&run), &step));
+}
+
+/// 轮播切换要记住上一张背景图：新图淡入时垫在下面，中间不会露出底色。
+#[gpui_kit::test]
+async fn hero_switch_remembers_previous_backdrop(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // 给候选作品都配上背景图，模拟真实数据。
+            for (index, media) in app.media.iter_mut().enumerate() {
+                media.backdrop_url = Some(format!("https://image.example/b{index}.jpg"));
+            }
+            assert!(app.hero_candidates().len() > 1);
+            let first = app
+                .hero_media()
+                .and_then(|media| media.backdrop_url.clone());
+            assert_eq!(app.hero_previous_backdrop, None, "首屏没有上一张");
+
+            app.cycle_hero(1, cx);
+            assert_eq!(
+                app.hero_previous_backdrop, first,
+                "切换后上一张要留着做交叉淡入"
+            );
+            assert_eq!(app.hero_index, 1, "下标前进一部");
+
+            app.select_hero(0, cx);
+            assert_eq!(app.hero_index, 0, "点圆点能跳回第一部");
+        });
+    });
+}
+
+/// 手动切换会重置自动轮播的计时，避免刚点完就又被自动切走。
+#[gpui_kit::test]
+async fn manual_switch_resets_the_auto_rotate_clock(cx: &mut TestAppContext) {
+    let (_handle, app) = open_studio(cx).await;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.auto_rotate = true;
+            // 人为把上次切换时间推早，模拟「已经等了很久」。
+            let interval = console::studio::state::StudioApp::HERO_ROTATE_INTERVAL;
+            app.hero_switched_at =
+                std::time::Instant::now() - interval - std::time::Duration::from_secs(10);
+            assert!(app.hero_switched_at.elapsed() > interval);
+
+            app.cycle_hero(1, cx);
+            assert!(
+                app.hero_switched_at.elapsed() < interval,
+                "手动切换后要重新计时"
+            );
+        });
+    });
+}
+
+/// 只有图标、没有文字的按钮，悬停底色必须左右对称。
+///
+/// 之前 `Button` 里塞了一个空 label：flex 的 `gap(6)` 只加在右侧，悬停块看起来
+/// 「左窄右宽」。这里直接量按钮宽度，把「图标 + 两侧等宽内边距」钉住。
+#[gpui_kit::test]
+async fn icon_only_button_width_matches_its_padding(cx: &mut TestAppContext) {
+    use gpui_kit::{ParentElement as _, Styled as _};
+
+    struct Harness;
+    impl gpui_kit::Render for Harness {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            // 用 flex 行包一层：按钮自己不会撑满窗口，才会按内容取宽。
+            gpui_kit::div().flex().items_center().child(
+                guyu_ui::Button::new("icon-only")
+                    .variant(guyu_ui::ButtonVariant::Ghost)
+                    .size(guyu_ui::ButtonSize::XSmall)
+                    .icon("refresh-cw")
+                    .px(gpui_kit::px(5.)),
+            )
+        }
+    }
+
+    let (handle, _harness) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        Default::default(),
+                        gpui_kit::size(gpui_kit::px(400.), gpui_kit::px(200.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Harness),
+            )
+        })
+        .await
+        .expect("测试窗口应能创建");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.try_find("icon-only").expect("按钮应可观察").bounds();
+        // XSmall 图标 14.5 + 两侧各 5px + 两侧各 1px 边框 = 26.5。
+        // 旧实现会多出 6px（空 label 触发的 flex gap），落在 32 以上。
+        let width = f32::from(bounds.size.width);
+        assert!(
+            (25.0..=28.0).contains(&width),
+            "纯图标按钮的宽度应等于图标加两侧内边距，实际 {width}"
+        );
+    })
+    .unwrap();
 }

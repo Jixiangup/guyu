@@ -28,6 +28,7 @@ pub fn render(
 
     let body = match &app.route {
         Route::Theater => screens::theater::render(app, window, cx).into_any_element(),
+        Route::Search => screens::search::render(app, window, cx).into_any_element(),
         Route::Library => screens::library::render(app, window, cx).into_any_element(),
         Route::Detail { .. } => screens::detail::render(app, window, cx).into_any_element(),
         Route::Runs => screens::runs::render(app, window, cx).into_any_element(),
@@ -35,6 +36,15 @@ pub fn render(
         Route::Extensions => screens::extensions::render(app, cx).into_any_element(),
         Route::Settings => screens::settings::render(app, cx).into_any_element(),
     };
+
+    // 页面切换用一次 140ms 的淡入 + 轻微上移：说明「换页了」，又不至于让大图页面闪。
+    // 动画 id 跟随页面，同一个页面重绘不会重播；换到别的页面才重新开始。
+    let page = div().size_full().child(body).with_animation(
+        format!("page-{}", route_key(&app.route)),
+        Animation::new(std::time::Duration::from_millis(140))
+            .with_easing(gpui_kit::base::animation::ease_out_cubic),
+        |page, progress| page.opacity(progress).mt(px(6. * (1. - progress))),
+    );
 
     div()
         .relative()
@@ -55,7 +65,7 @@ pub fn render(
                 .track_scroll(&app.studio_scroll)
                 .overflow_y_scroll()
                 // 宽屏时内容居中并限宽，避免版面被拉散。
-                .child(div().w_full().max_w(px(1440.)).mx_auto().child(body)),
+                .child(div().w_full().max_w(px(1440.)).mx_auto().child(page)),
         )
         .children(overlay_layer(app, window, cx))
 }
@@ -160,9 +170,33 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .text_size(px(15.))
-                        .child("谷雨"),
+                        .gap(px(2.))
+                        // 三个导航按钮代替品牌文字：窗口里最缺的是「怎么回去」，
+                        // 品牌在关于页和欢迎页已经出现过。
+                        .child(nav_button(
+                            "chrome-back",
+                            "arrow-left",
+                            "后退",
+                            app.can_go_back(),
+                            cx,
+                            cx.listener(|this, _, _, cx| this.go_back(cx)),
+                        ))
+                        .child(nav_button(
+                            "chrome-forward",
+                            "arrow-right",
+                            "前进",
+                            app.can_go_forward(),
+                            cx,
+                            cx.listener(|this, _, _, cx| this.go_forward(cx)),
+                        ))
+                        .child(nav_button(
+                            "chrome-refresh",
+                            "refresh-cw",
+                            "刷新当前页面",
+                            true,
+                            cx,
+                            cx.listener(|this, _, _, cx| this.refresh_current(cx)),
+                        )),
                 )
                 .child(mode_switch(app, cx))
                 .child(drag_region(cx))
@@ -173,20 +207,10 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
                             .size(ButtonSize::XSmall)
                             .label(format!("{attention} 件事需要处理"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.route = Route::Runs;
-                                cx.notify();
+                                this.navigate(Route::Runs, cx);
                             })),
                     )
                 })
-                .child(icon_button(
-                    "chrome-search",
-                    "search",
-                    "搜索（⌘K）",
-                    false,
-                    cx.listener(|this, _, window, cx| {
-                        this.open_search(window, cx);
-                    }),
-                ))
                 .child(icon_button(
                     "chrome-theme",
                     if theme.is_dark() { "sun" } else { "moon" },
@@ -198,15 +222,6 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
                     false,
                     cx.listener(|this, _, _, cx| {
                         this.toggle_theme(cx);
-                    }),
-                ))
-                .child(icon_button(
-                    "chrome-extensions",
-                    "blocks",
-                    "扩展",
-                    matches!(app.route, Route::Extensions),
-                    cx.listener(|this, _, _, cx| {
-                        this.open_extensions(cx);
                     }),
                 ))
                 .child(icon_button(
@@ -227,6 +242,54 @@ fn chrome(app: &StudioApp, platform: Platform, cx: &mut Context<StudioApp>) -> i
             matches!(controls, super::platform::WindowControls::RoundRight),
             |bar| bar.child(round_window_buttons(cx)),
         )
+}
+
+/// 页面标识：决定切换动画在什么时候重新开始。
+fn route_key(route: &Route) -> String {
+    match route {
+        Route::Theater => "theater".to_owned(),
+        Route::Search => "search".to_owned(),
+        Route::Library => "library".to_owned(),
+        Route::Runs => "runs".to_owned(),
+        Route::Profiles => "profiles".to_owned(),
+        Route::Extensions => "extensions".to_owned(),
+        Route::Settings => "settings".to_owned(),
+        Route::Detail { media_id, .. } => format!("detail-{media_id}"),
+    }
+}
+
+/// 标题栏的导航按钮：可后退 / 前进 / 刷新。
+///
+/// 不可用时用禁用态而不是隐藏：按钮位置固定，用户能预期它在哪，也能看出「到头了」。
+fn nav_button(
+    id: &'static str,
+    icon: &'static str,
+    tooltip: &'static str,
+    enabled: bool,
+    cx: &mut Context<StudioApp>,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    let colors = cx.guyu_theme().tokens.colors;
+    // 参考编辑器状态栏的做法：悬停底色贴着图标，不铺成一个大方块。
+    // 24px 高 + 6px 横padding 让高亮块比图标略宽一点，视觉上是「图标被点亮」。
+    let button = Button::new(id)
+        .variant(ButtonVariant::Ghost)
+        .size(ButtonSize::XSmall)
+        .icon(icon)
+        .tooltip(tooltip)
+        .border_0()
+        .px(px(5.))
+        .rounded(px(6.))
+        .disabled(!enabled)
+        .on_click(on_click);
+
+    // 禁用态要一眼看出不能点：颜色压到接近背景灰，且不再有悬停反馈。
+    // 只靠 `disabled()` 的默认压暗在深色主题里几乎看不出来。
+    if enabled {
+        button
+    } else {
+        button.text_color(colors.muted_foreground.alpha(0.3))
+    }
 }
 
 /// 标题栏的图标按钮：只画图标，悬停显示说明。
@@ -393,7 +456,15 @@ fn round_button(
 fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let theme = cx.guyu_theme();
     let colors = theme.tokens.colors;
-    let current = matches!(&app.route, Route::Runs | Route::Profiles);
+
+    // 主理念上的四个去处并排放在一个容器里：剧场与运行是工作区，搜索是发现，
+    // 扩展是管理。放在同一行比散落成一排图标更好找，也让右侧只剩状态与设置。
+    let destinations: [(&'static str, &'static str, Route); 4] = [
+        ("mode-theater", "剧场", Route::Theater),
+        ("mode-runs", "运行", Route::Runs),
+        ("mode-search", "搜索", Route::Search),
+        ("mode-extensions", "扩展", Route::Extensions),
+    ];
 
     div()
         .flex()
@@ -402,27 +473,10 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
         .p(px(3.))
         .rounded_full()
         .bg(colors.secondary)
-        .child(
-            Button::new("mode-theater")
-                .variant(if current {
-                    ButtonVariant::Ghost
-                } else {
-                    ButtonVariant::Default
-                })
-                .size(ButtonSize::XSmall)
-                .selected(!current)
-                .label("剧场")
-                .accessibility_label("剧场")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.route = Route::Theater;
-                    this.close_overlay(cx);
-                    // 剧场只读本地媒体快照：切回来时重新读一次，别让新建的点播缺席。
-                    this.refresh_media(cx);
-                    cx.notify();
-                })),
-        )
-        .child(
-            Button::new("mode-runs")
+        .children(destinations.into_iter().map(|(id, label, route)| {
+            let current = app.route == route;
+            let target = route.clone();
+            Button::new(id)
                 .variant(if current {
                     ButtonVariant::Default
                 } else {
@@ -430,14 +484,29 @@ fn mode_switch(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement
                 })
                 .size(ButtonSize::XSmall)
                 .selected(current)
-                .label("运行")
-                .accessibility_label("运行")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.route = Route::Runs;
+                // 选中态靠底色与文字对比表达，再加边框只会让胶囊里套一层框。
+                .border_0()
+                .label(label)
+                .accessibility_label(if current {
+                    format!("{label}，当前页面")
+                } else {
+                    label.to_owned()
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.close_overlay(cx);
+                    match target.clone() {
+                        Route::Theater => {
+                            this.navigate(Route::Theater, cx);
+                            // 剧场只读本地媒体快照：切回来时重新读一次，别让新建的点播缺席。
+                            this.refresh_media(cx);
+                        }
+                        Route::Search => this.open_search_page(window, cx),
+                        Route::Extensions => this.open_extensions(cx),
+                        other => this.navigate(other, cx),
+                    }
                     cx.notify();
-                })),
-        )
+                }))
+        }))
 }
 
 fn overlay_layer(

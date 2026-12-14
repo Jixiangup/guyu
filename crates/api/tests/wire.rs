@@ -1,23 +1,28 @@
 use guyu_api::{
-    BatchItemResult, BatchResult, BatchSummary, BatchUpdateFields, BatchUpdateItem, ConfigService,
-    ConfigTestRequest, ConfigTestResponse, ErrorCode, ErrorEnvelope, ExtensionConfigStatus,
-    MediaKind, Page, RunStatus, TaskEvent, TaskRow, Webhook, WebhookCreate,
+    BatchItemResult, BatchResult, BatchSummary, BatchUpdateFields, BatchUpdateItem, Category,
+    ConfigService, ConfigTestRequest, ConfigTestResponse, ErrorCode, ErrorEnvelope,
+    ExtensionConfigStatus, MediaKind, Page, RunStatus, TaskEvent, TaskRow, Webhook, WebhookCreate,
 };
 use serde_json::{Value, json};
 
 #[test]
 fn media_kind_roundtrips_every_variant() {
-    for (kind, wire) in [
-        (MediaKind::Tv, "tv"),
-        (MediaKind::Movie, "movie"),
-        (MediaKind::Anime, "anime"),
-        (MediaKind::Variety, "variety"),
-    ] {
+    for (kind, wire) in [(MediaKind::Series, "series"), (MediaKind::Movie, "movie")] {
         assert_eq!(kind.as_str(), wire);
         assert_eq!(MediaKind::parse(wire), Some(kind), "{wire}");
         assert_eq!(serde_json::to_value(kind).expect("序列化"), json!(wire));
     }
-    assert_eq!(MediaKind::parse("zongyi"), None);
+    assert_eq!(MediaKind::parse("anime"), None, "题材不是结构类型");
+
+    for (category, wire) in [
+        (Category::Animation, "animation"),
+        (Category::Variety, "variety"),
+    ] {
+        assert_eq!(category.as_str(), wire);
+        assert_eq!(Category::parse(wire), Some(category), "{wire}");
+        assert_eq!(serde_json::to_value(category).expect("序列化"), json!(wire));
+    }
+    assert_eq!(Category::parse("tv"), None);
 }
 
 #[test]
@@ -25,7 +30,7 @@ fn task_rows_preserve_http_omission_rules_and_update_from_events() -> serde_json
     let body = json!({
         "id": "42",
         "title": "雨季",
-        "kind": "anime",
+        "kind": "series",
         "status": "running",
         "progress": 40,
         "created_at": 1000,
@@ -188,7 +193,7 @@ fn transfer_info_and_attempts_round_trip_with_omission_rules() -> serde_json::Re
     let task = json!({
         "id": "42",
         "title": "仙逆",
-        "kind": "tv",
+        "kind": "series",
         "status": "running",
         "progress": 40,
         "created_at": 1,
@@ -241,7 +246,7 @@ fn task_rows_and_requests_have_no_single_episode_field() -> serde_json::Result<(
         "id": "42",
         "title": "仙逆",
         "episodes": [163, 164],
-        "kind": "tv",
+        "kind": "series",
         "status": "queued",
         "progress": 0,
         "created_at": 1,

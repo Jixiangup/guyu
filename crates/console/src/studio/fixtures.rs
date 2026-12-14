@@ -4,8 +4,8 @@
 //! 界面代码不需要改动。
 
 use super::model::{
-    Airing, AiringStatus, Candidate, Credits, Media, MediaKind, Person, Run, RunItem, RunItemState,
-    RunStatus, Season,
+    Airing, AiringStatus, Candidate, Category, Credits, Media, MediaKind, Person, Run, RunItem,
+    RunItemState, RunStatus, Season,
 };
 
 fn episodes(from: u32, to: u32) -> Vec<u32> {
@@ -16,6 +16,7 @@ fn person(name: &str, role: &str) -> Person {
     Person {
         name: name.to_owned(),
         role: role.to_owned(),
+        avatar_url: None,
     }
 }
 
@@ -24,12 +25,14 @@ pub fn media() -> Vec<Media> {
     vec![
         Media {
             id: "m1".to_owned(),
-            kind: MediaKind::Tv,
+            kind: MediaKind::Series,
             title: "雾隐之城".to_owned(),
             original_title: Some("City of the Mist".to_owned()),
             year: Some(2024),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: Vec::new(),
             overview: Some(
                 "一场持续四十年的浓雾笼罩着港口城市。失踪的灯塔守夜人、不肯离港的货轮，以及一位只在雾天出现的少女，把三代人的秘密串在一起。\n\n故事的起点是 1984 年的那场海难。守夜人林叙在最后一班渡轮上留下了一本没有署名的航海日志，四十年后，他的孙女在整理遗物时发现，日志里记录的潮汐与今日的雾天完全吻合。\n\n随着调查深入，她遇到了一位自称见过「雾中少女」的老船工，也发现整座城市的排水系统在四十年前被悄悄改道——那些被藏起来的隧道，通向一个不该存在的码头。".to_owned(),
             ),
@@ -85,6 +88,8 @@ pub fn media() -> Vec<Media> {
             year: Some(2023),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: Vec::new(),
             overview: Some(
                 "一名轨道维修工在报废卫星里发现了一段不属于任何人的录音，随后整座空间站开始重复同一天。".to_owned(),
             ),
@@ -112,6 +117,8 @@ pub fn media() -> Vec<Media> {
             year: Some(2021),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: Vec::new(),
             // 故意留空：验证简介缺失时的降级文案
             overview: None,
             seasons: Vec::new(),
@@ -130,12 +137,14 @@ pub fn media() -> Vec<Media> {
         },
         Media {
             id: "m4".to_owned(),
-            kind: MediaKind::Anime,
+            kind: MediaKind::Series,
             title: "机械花园".to_owned(),
             original_title: Some("Garden of Machines".to_owned()),
             year: Some(2025),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: vec![Category::Animation],
             overview: Some(
                 "在最后一座会呼吸的城市里，修理工和一台拒绝报废的园艺机器人一起寻找种子库。".to_owned(),
             ),
@@ -166,12 +175,14 @@ pub fn media() -> Vec<Media> {
         },
         Media {
             id: "m5".to_owned(),
-            kind: MediaKind::Variety,
+            kind: MediaKind::Series,
             title: "周末厨房".to_owned(),
             original_title: Some("Weekend Kitchen".to_owned()),
             year: Some(2025),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: vec![Category::Variety],
             overview: Some("六位从不下厨的嘉宾，用一个周末的时间为彼此做一顿饭。".to_owned()),
             seasons: vec![Season {
                 number: 1,
@@ -199,12 +210,14 @@ pub fn media() -> Vec<Media> {
         },
         Media {
             id: "m6".to_owned(),
-            kind: MediaKind::Tv,
+            kind: MediaKind::Series,
             title: "长风渡口".to_owned(),
             original_title: Some("The Long Wind Ferry".to_owned()),
             year: Some(2020),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: Vec::new(),
             overview: Some("渡口、铁路与两代摆渡人，一条江上的七十年。".to_owned()),
             seasons: vec![Season {
                 number: 1,
@@ -237,12 +250,14 @@ pub fn media() -> Vec<Media> {
         },
         Media {
             id: "m7".to_owned(),
-            kind: MediaKind::Tv,
+            kind: MediaKind::Series,
             title: "北纬三十度".to_owned(),
             original_title: Some("Latitude 30".to_owned()),
             year: Some(2022),
             source: "TMDb".to_owned(),
             poster_url: None,
+            backdrop_url: None,
+            categories: Vec::new(),
             overview: Some("沿着北纬三十度线的一次公路纪录：气候、城市与留下来的人。".to_owned()),
             seasons: vec![Season {
                 number: 1,
@@ -275,6 +290,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             id: "r6".to_owned(),
             media_id: "m6".to_owned(),
+            title: "长风渡口".to_owned(),
             season: 1,
             episodes: vec![201, 202],
             status: RunStatus::Running,
@@ -297,10 +313,12 @@ pub fn runs() -> Vec<Run> {
             ],
             candidates: Vec::new(),
             auto: true,
+            transfer: None,
         },
         Run {
             id: "r4".to_owned(),
             media_id: "m5".to_owned(),
+            title: "周末厨房".to_owned(),
             season: 1,
             episodes: episodes(1, 10),
             status: RunStatus::Running,
@@ -323,10 +341,12 @@ pub fn runs() -> Vec<Run> {
             ],
             candidates: Vec::new(),
             auto: false,
+            transfer: None,
         },
         Run {
             id: "r2".to_owned(),
             media_id: "m4".to_owned(),
+            title: "机械花园".to_owned(),
             season: 1,
             episodes: episodes(1, 8),
             status: RunStatus::Parked,
@@ -360,10 +380,12 @@ pub fn runs() -> Vec<Run> {
                 },
             ],
             auto: false,
+            transfer: None,
         },
         Run {
             id: "r1".to_owned(),
             media_id: "m1".to_owned(),
+            title: "雾隐之城".to_owned(),
             season: 1,
             episodes: vec![6, 10],
             status: RunStatus::Failed,
@@ -386,10 +408,12 @@ pub fn runs() -> Vec<Run> {
             ],
             candidates: Vec::new(),
             auto: false,
+            transfer: None,
         },
         Run {
             id: "r3".to_owned(),
             media_id: "m1".to_owned(),
+            title: "雾隐之城".to_owned(),
             season: 1,
             episodes: episodes(1, 9),
             status: RunStatus::Done,
@@ -412,10 +436,12 @@ pub fn runs() -> Vec<Run> {
                 .collect(),
             candidates: Vec::new(),
             auto: false,
+            transfer: None,
         },
         Run {
             id: "r5".to_owned(),
             media_id: "m2".to_owned(),
+            title: "短短的夏天".to_owned(),
             season: 1,
             episodes: vec![1],
             status: RunStatus::Done,
@@ -431,6 +457,7 @@ pub fn runs() -> Vec<Run> {
             }],
             candidates: Vec::new(),
             auto: false,
+            transfer: None,
         },
     ]
 }

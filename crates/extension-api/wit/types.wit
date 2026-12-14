@@ -3,9 +3,13 @@ package guyu:abi;
 interface types {
   /// 媒体类型
   enum media-kind {
-    tv,
+    series,
     movie,
-    anime,
+  }
+
+  /// 作品分类，由元数据源的类型标签派生，不参与结构判断。
+  enum category {
+    animation,
     variety,
   }
 
@@ -15,6 +19,8 @@ interface types {
     episode: option<u32>,
     season: option<u32>,
     kind: media-kind,
+    /// 作品分类；影响搜索与中转目录的归类。
+    categories: list<category>,
     /// 附加参数 JSON（质量偏好等）
     params: string,
   }
@@ -40,6 +46,8 @@ interface types {
     /// 目标季；缺省表示第 1 季，集号是这一季内的集号。
     season: option<u32>,
     kind: media-kind,
+    /// 作品分类；影响网盘中转目录的归类，不参与结构判断。
+    categories: list<category>,
     /// 指定决策策略扩展名；缺省用默认 decider
     decision-strategy: option<string>,
     /// 直接提供的分享链接，跳过搜索
@@ -103,22 +111,74 @@ interface types {
     no-match,
   }
 
-  /// 媒体元数据（metadata 扩展 → 宿主）。电影没有集数，`latest-aired` 为空、`aired` 为空。
+  /// 数据源里的一部作品。宿主按它建立并追踪媒体，不直接使用外部 ID 作主键。
+  record media-ref {
+    /// 数据源名称，例如 `tmdb`。
+    source: string,
+    /// 作品结构类型。
+    kind: media-kind,
+    /// 数据源里这部作品自己的 ID。
+    external-id: string,
+  }
+
+  /// 在数据源里按片名搜索作品。
+  record media-query {
+    /// 用户输入的片名。
+    text: string,
+    /// 只搜这一种结构类型；缺省时剧集和电影都搜。
+    kind: option<media-kind>,
+    /// 从 1 开始的页码。
+    page: u32,
+    /// 附加参数 JSON。
+    params: string,
+  }
+
+  /// 演职员条目。
+  record cast-member {
+    /// 姓名。
+    name: string,
+    /// 饰演的角色或职务。
+    role: string,
+    /// 头像地址；数据源没给时为空。
+    avatar-url: option<string>,
+  }
+
+  /// 一季的集数信息。
+  record season-info {
+    /// 季号，从 1 开始。
+    number: u32,
+    /// 总集数。
+    episode-count: u32,
+    /// 首播日期，形如 `2019-01-27`；数据源没给时为空。
+    air-date: option<string>,
+    /// 已播出的集号（升序）。整季都已播完时就是 1 到 `episode-count`。
+    aired: list<u32>,
+  }
+
+  /// 媒体元数据（metadata 扩展 → 宿主）。电影没有季与集，`seasons`、`aired` 为空。
   record media-info {
     /// 查询结果性质。
     status: lookup-status,
     /// 数据源名称，例如 `tmdb`。
     source: string,
-    /// 数据源里的稳定媒体 ID。
-    media-id: string,
+    /// 数据源里这部作品自己的 ID。
+    external-id: string,
+    /// 作品结构类型。
+    kind: media-kind,
     /// 数据源里匹配到的标题。
     title: string,
+    /// 原名。
+    original-title: option<string>,
     /// 发行年份。
     year: option<u32>,
     /// 简介。
     overview: option<string>,
     /// 海报地址。
     poster-url: option<string>,
+    /// 背景大图地址；数据源没给时为空。
+    backdrop-url: option<string>,
+    /// 作品的全部分季；搜索结果的摘要可以为空。
+    seasons: list<season-info>,
     /// 这批剧集所属的季号；电影为 0。
     ///
     /// 请求里没指定季时由扩展决定（取最新已播出的季），宿主按它标记任务与媒体，
@@ -128,11 +188,27 @@ interface types {
     latest-aired: option<u32>,
     /// 已播出的全部集号（升序）。
     aired: list<u32>,
+    /// 作品分类；数据源没有对应标签时为空。
+    categories: list<category>,
+    /// 导演；数据源没给时为空。
+    director: option<string>,
+    /// 编剧；数据源没给时为空。
+    writers: option<string>,
+    /// 主要演员，按数据源的番位顺序。
+    cast: list<cast-member>,
   }
 
   record candidate-batch {
     query: search-query,
     items: list<candidate>,
+  }
+
+  /// 一页搜索结果。
+  record media-page {
+    /// 本页作品，按数据源的相关性顺序。
+    items: list<media-info>,
+    /// 数据源是否还有下一页。
+    has-more: bool,
   }
 
   record chosen {
@@ -156,6 +232,10 @@ interface types {
 
   variant step-input {
     query(search-query),
+    /// 按片名搜索作品。
+    discover(media-query),
+    /// 读取某一部作品的详情（含全部分季）。
+    media(media-ref),
     candidates(candidate-batch),
     choice(chosen),
     remote-files(list<cloud-file>),
@@ -171,6 +251,8 @@ interface types {
     local-files(list<downloaded-file>),
     library-files(list<published-file>),
     media(media-info),
+    /// 搜索结果，按数据源给出的相关性顺序。
+    media-list(media-page),
     indexed(bool),
   }
 

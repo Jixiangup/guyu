@@ -30,8 +30,9 @@ fn create_and_start_task_against_a_live_host() {
     runtime.block_on(async move {
         let client = guyu_client::Client::new(&server, &key).expect("客户端应能构造");
         let request = guyu_api::CreateTaskRequest {
+            media_id: None,
             title: "联调点播".to_owned(),
-            kind: Some(guyu_api::MediaKind::Tv),
+            kind: Some(guyu_api::MediaKind::Series),
             episodes: vec![1, 2, 3],
             season: Some(1),
             decision_strategy: None,

@@ -25,7 +25,8 @@ use guyu_api::{
 use guyu_core::{
     ABI, AuthorizeError, Candidate, CapabilityRequest, CloudFile, ConfigValueType, Decision,
     DecisionContext, DownloadedFile, ExtensionDeclaration, ExtensionKind, ExtensionManifest, Grant,
-    HostFact, MediaInfo, MediaKind, Profile, PublishedFile, SearchQuery, authorize,
+    HostFact, MediaInfo, MediaKind, MediaPage, MediaRef, Profile, PublishedFile, SearchQuery,
+    authorize,
     kernel::{
         CAP_FS_STAGE_DOWNLOAD, CAP_FS_STAGE_READ, CAP_FS_STAGE_UPLOAD, CAP_FS_STAGE_WRITE,
         CAP_HTTP_FETCH, CAP_KV_SELF,
@@ -1429,6 +1430,13 @@ impl LoadedExtension {
             episode: (episodes.len() == 1).then(|| episodes[0]),
             season: context.task.season,
             kind: context.task.kind.into(),
+            categories: context
+                .task
+                .categories
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
             params: context.params.clone(),
         };
         let input = wit::StepInput::Candidates(wit::CandidateBatch {
@@ -1492,9 +1500,43 @@ impl LoadedExtension {
             episode: None,
             season,
             kind: kind.into(),
+            categories: Vec::new(),
             params: params.to_string(),
         });
         match self.call_run(input, params, &[], None, None)? {
+            wit::StepResult::Done(wit::StepOutput::Media(info)) => Ok(info.into()),
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("metadata 扩展返回了无法识别的结果"),
+        }
+    }
+
+    /// 在数据源里按片名搜索作品。
+    ///
+    /// `kind` 为空时由扩展决定要不要同时搜剧集与电影。
+    pub fn call_discover(
+        &self,
+        text: &str,
+        kind: Option<MediaKind>,
+        page: u32,
+        params: &str,
+    ) -> Result<MediaPage> {
+        let input = wit::StepInput::Discover(wit::MediaQuery {
+            text: text.to_string(),
+            kind: kind.map(Into::into),
+            page,
+            params: params.to_string(),
+        });
+        match self.call_run(input, params, &[], None, None)? {
+            wit::StepResult::Done(wit::StepOutput::MediaList(page)) => Ok(page.into()),
+            wit::StepResult::Failed(message) => bail!("{message}"),
+            _ => bail!("metadata 扩展返回了无法识别的结果"),
+        }
+    }
+
+    /// 按数据源条目读取作品详情，含全部分季。
+    pub fn call_media_detail(&self, reference: &MediaRef) -> Result<MediaInfo> {
+        let input = wit::StepInput::Media(reference.clone().into());
+        match self.call_run(input, "{}", &[], None, None)? {
             wit::StepResult::Done(wit::StepOutput::Media(info)) => Ok(info.into()),
             wit::StepResult::Failed(message) => bail!("{message}"),
             _ => bail!("metadata 扩展返回了无法识别的结果"),

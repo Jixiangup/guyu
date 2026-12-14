@@ -15,27 +15,21 @@
 
 use std::collections::BTreeSet;
 
-/// 媒体类型。取值集合由宿主与元数据源共同定义，属于封闭集合。
+/// 媒体类型。只描述结构：有没有季和集。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
-    /// 剧集。
-    Tv,
+    /// 剧集：有季与集。
+    Series,
     /// 电影。
     Movie,
-    /// 动画。
-    Anime,
-    /// 综艺。
-    Variety,
 }
 
 impl MediaKind {
     /// 界面上使用的中文名。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Tv => "剧集",
+            Self::Series => "剧集",
             Self::Movie => "电影",
-            Self::Anime => "动画",
-            Self::Variety => "综艺",
         }
     }
 
@@ -47,10 +41,94 @@ impl MediaKind {
     /// 转成宿主契约里的媒体类型，用于创建任务。
     pub fn to_api(self) -> guyu_api::MediaKind {
         match self {
-            Self::Tv => guyu_api::MediaKind::Tv,
+            Self::Series => guyu_api::MediaKind::Series,
             Self::Movie => guyu_api::MediaKind::Movie,
-            Self::Anime => guyu_api::MediaKind::Anime,
-            Self::Variety => guyu_api::MediaKind::Variety,
+        }
+    }
+}
+
+/// 作品分类：题材标签，由元数据源的类型标签派生。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    /// 动画。
+    Animation,
+    /// 综艺。
+    Variety,
+}
+
+impl Category {
+    /// 界面上使用的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Animation => "动画",
+            Self::Variety => "综艺",
+        }
+    }
+
+    /// 从宿主契约里的分类转换。
+    pub fn from_api(category: guyu_api::Category) -> Self {
+        match category {
+            guyu_api::Category::Animation => Self::Animation,
+            guyu_api::Category::Variety => Self::Variety,
+        }
+    }
+}
+
+/// 类型过滤项。
+///
+/// 只按结构分：剧集与电影。动画、综艺是题材，不是结构类型——把它们并排成
+/// 同一级按钮，会让「剧集」与「动画」看起来互斥，而动画本身多半就是剧集。
+/// 题材只作为标签展示，需要时再单独做一组带标题的筛选。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryFilter {
+    /// 全部。
+    All,
+    /// 剧集。
+    Series,
+    /// 电影。
+    Movie,
+}
+
+impl LibraryFilter {
+    /// 片库与搜索页顶部按顺序展示的全部过滤项。
+    pub const ALL: [Self; 3] = [Self::All, Self::Series, Self::Movie];
+
+    /// 界面上使用的中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Series => "剧集",
+            Self::Movie => "电影",
+        }
+    }
+
+    /// 稳定的元素 ID 与无障碍标识。
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Series => "series",
+            Self::Movie => "movie",
+        }
+    }
+
+    /// 这部媒体是否属于当前过滤项。
+    pub fn matches(self, media: &Media) -> bool {
+        match self {
+            Self::All => true,
+            Self::Series => media.kind == MediaKind::Series,
+            Self::Movie => media.kind == MediaKind::Movie,
+        }
+    }
+
+    /// 一条数据源结果是否属于当前过滤项。
+    ///
+    /// 数据源结果还没进本地媒体快照，只能按它自带的类型判断；判断口径与
+    /// [`Self::matches`] 保持一致，否则同一部作品在两个页面的筛选结果会不同。
+    pub fn matches_found(self, found: &guyu_api::MediaFound) -> bool {
+        match self {
+            Self::All => true,
+            Self::Series => found.media.kind == guyu_api::MediaKind::Series,
+            Self::Movie => found.media.kind == guyu_api::MediaKind::Movie,
         }
     }
 }
@@ -103,6 +181,8 @@ pub struct Person {
     pub name: String,
     /// 饰演的角色或职务。
     pub role: String,
+    /// 头像地址；数据源没给时为空。
+    pub avatar_url: Option<String>,
 }
 
 /// 演职员。
@@ -237,6 +317,10 @@ pub struct Media {
     pub overview: Option<String>,
     /// 海报地址；没有元数据或数据源没给图时为空。
     pub poster_url: Option<String>,
+    /// 背景大图地址；数据源没给时为空。
+    pub backdrop_url: Option<String>,
+    /// 作品分类，由元数据源的类型标签派生。
+    pub categories: Vec<Category>,
     /// 季列表；电影为空。
     pub seasons: Vec<Season>,
     /// 是否已在媒体库出现。
@@ -374,8 +458,10 @@ pub struct Candidate {
 pub struct Run {
     /// 运行 ID。
     pub id: String,
-    /// 所属媒体 ID。
+    /// 所属媒体 ID；按片名临时建的任务为空。
     pub media_id: String,
+    /// 任务标题；媒体还没进片库时用它兜底展示。
+    pub title: String,
     /// 季号。
     pub season: u32,
     /// 目标集号。
@@ -396,8 +482,69 @@ pub struct Run {
     pub items: Vec<RunItem>,
     /// 是否需要用户选择资源。
     pub candidates: Vec<Candidate>,
+    /// 当前文件的传输进度；没有传输时为空。
+    pub transfer: Option<TransferProgress>,
     /// 是否由追更自动触发。
     pub auto: bool,
+}
+
+/// 当前文件的传输进度。
+///
+/// 宿主按事件推送字节数与速率，界面用一条进度条表达；不再把每个字节事件追加到
+/// 事件列表里——那是高频状态，不是「发生过的事」。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransferProgress {
+    /// 正在处理的集号；电影或识别不出时为空。
+    pub episode: Option<u32>,
+    /// 已传输字节数。
+    pub bytes: u64,
+    /// 文件总字节数；未知时为空。
+    pub total: Option<u64>,
+    /// 当前速率，字节/秒。
+    pub rate: Option<f64>,
+    /// 当前阶段的中文名。
+    pub phase: String,
+}
+
+impl TransferProgress {
+    /// 进度比例 0..=1；总字节数未知时返回 `None`。
+    pub fn ratio(&self) -> Option<f32> {
+        let total = self.total.filter(|total| *total > 0)?;
+        Some((self.bytes as f32 / total as f32).clamp(0.0, 1.0))
+    }
+
+    /// 「157.9 MiB / 1.14 GiB · 17.4 MiB/s」这样的一行说明。
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(episode) = self.episode {
+            parts.push(format!("第 {episode} 集"));
+        }
+        parts.push(match self.total {
+            Some(total) => format!("{} / {}", format_bytes(self.bytes), format_bytes(total)),
+            None => format_bytes(self.bytes),
+        });
+        if let Some(rate) = self.rate.filter(|rate| *rate > 0.0) {
+            parts.push(format!("{}/s", format_bytes(rate as u64)));
+        }
+        parts.push(self.phase.clone());
+        parts.join(" · ")
+    }
+}
+
+/// 把字节数写成人类可读的两位有效数字。
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 impl Run {

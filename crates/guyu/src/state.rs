@@ -272,9 +272,6 @@ pub struct StoredResponse {
     pub body: String,
 }
 
-/// 聚合媒体时最多回看的任务数：片库条目远少于任务数，取最近的足够覆盖。
-const MEDIA_TASK_LIMIT: usize = 2000;
-
 /// 幂等键的有效期：24 小时。
 pub const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -466,7 +463,7 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> Result<TaskRecord> {
 
     let req: TaskRequest = serde_json::from_str(&req_json).with_context(|| {
         format!(
-            "任务 {row_id} 的请求数据无法按当前契约解析；旧版本可能只在 episode 字段保存集号，需先备份状态库并把这些集号迁移到 episodes 后再启动（数据迁移需要维护者授权）"
+            "任务 {row_id} 的请求数据无法按当前契约解析；旧版本可能使用了已删除的字段或枚举值（例如 episode 字段、kind 的 tv/anime），需先备份状态库并迁移到当前字段后再启动（数据迁移需要维护者授权）"
         )
     })?;
 
@@ -600,6 +597,33 @@ impl State {
                 body TEXT NOT NULL,
                 is_default INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS media (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                original_title TEXT,
+                year INTEGER,
+                overview TEXT,
+                poster_url TEXT,
+                backdrop_url TEXT,
+                categories TEXT NOT NULL DEFAULT '[]',
+                director TEXT,
+                writers TEXT,
+                cast_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(source, kind, external_id)
+            );
+            CREATE TABLE IF NOT EXISTS media_season (
+                media_id TEXT NOT NULL,
+                number INTEGER NOT NULL,
+                episode_count INTEGER NOT NULL,
+                air_date TEXT,
+                aired TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (media_id, number)
+            );
             ",
         )
         .context("初始化状态表失败")?;
@@ -699,6 +723,24 @@ impl State {
                     [],
                 )
                 .with_context(|| format!("为 tasks 表补充 {column} 列失败"))?;
+            }
+        }
+        // 媒体表是在演职员之前建的，已有库需要补这三列。
+        for (column, definition) in [
+            ("backdrop_url", "TEXT"),
+            ("director", "TEXT"),
+            ("writers", "TEXT"),
+            ("cast_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ] {
+            let exists = conn
+                .prepare("SELECT 1 FROM pragma_table_info('media') WHERE name = ?1")?
+                .exists([column])?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE media ADD COLUMN {column} {definition}"),
+                    [],
+                )
+                .with_context(|| format!("为 media 表补充 {column} 列失败"))?;
             }
         }
         conn.execute(
@@ -1232,6 +1274,36 @@ impl State {
         Ok(changed == 1)
     }
 
+    /// 给还没有媒体归属的任务补上 `media_id`；已有归属的不改。
+    ///
+    /// 按片名建的任务（CLI、bot）在元数据匹配后才知道是哪部作品，匹配到的条目
+    /// 已经在片库里时把任务挂上去，控制台才能按作品聚合运行。
+    pub fn link_task_media(&self, id: &str, media_id: &str) -> Result<(), TaskError> {
+        let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
+        let conn = self.conn();
+        let req_json: Option<String> = conn
+            .query_row(
+                "SELECT req_json FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+                [id_num],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(req_json) = req_json else {
+            return Err(TaskError::NotFound);
+        };
+        let mut req: TaskRequest = serde_json::from_str(&req_json).context("任务反序列化失败")?;
+        if req.media_id.is_some() {
+            return Ok(());
+        }
+        req.media_id = Some(media_id.to_owned());
+        let encoded = serde_json::to_string(&req).context("任务序列化失败")?;
+        conn.execute(
+            "UPDATE tasks SET req_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id_num, encoded, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// 重启后把中断的查询拉回可重试状态，返回需要重新查询的任务 ID。
     pub fn reset_interrupted_metadata(&self) -> Result<Vec<String>> {
         let conn = self.conn();
@@ -1617,28 +1689,6 @@ impl State {
             out.push(record_from_row(row)?);
         }
         Ok(out)
-    }
-
-    /// 片库里的媒体：按任务上的元数据聚合。
-    ///
-    /// 宿主是媒体数据的唯一来源，客户端不再各自聚合，避免同一部影片在不同客户端
-    /// 显示不同的集数。等有了独立的媒体表，换掉这里的实现即可。
-    ///
-    /// # Errors
-    ///
-    /// 读取任务记录失败时返回错误。
-    pub fn list_media(&self) -> Result<Vec<guyu_api::MediaRecord>, TaskError> {
-        // 片库规模有限，一次取全量后聚合；超出时按更新时间保留最近的。
-        let query = TaskListQuery {
-            status: None,
-            title_contains: None,
-            sort: SortField::UpdatedAt,
-            descending: true,
-            after: None,
-            limit: MEDIA_TASK_LIMIT,
-        };
-        let tasks = self.list_tasks(&query)?;
-        Ok(crate::media::from_tasks(&tasks))
     }
 
     /// 事件总线补发快照用：按最近更新倒序取最多 `limit` 条，再翻成正序返回。

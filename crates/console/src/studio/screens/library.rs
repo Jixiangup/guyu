@@ -11,16 +11,7 @@ use guyu_ui::{
     ActiveTheme as _, Button, ButtonSize, ButtonVariant, CardButton, EmptyState, PosterTile,
 };
 
-use super::super::{model::MediaKind, state::StudioApp};
-
-/// 全部类型过滤项。
-pub const KINDS: [Option<MediaKind>; 5] = [
-    None,
-    Some(MediaKind::Tv),
-    Some(MediaKind::Movie),
-    Some(MediaKind::Anime),
-    Some(MediaKind::Variety),
-];
+use super::super::{model::LibraryFilter, state::StudioApp};
 
 /// 渲染片库。
 pub fn render(
@@ -33,33 +24,30 @@ pub fn render(
     let filtered: Vec<_> = app
         .media
         .iter()
-        .filter(|media| app.kind_filter.is_none_or(|kind| media.kind == kind))
+        .filter(|media| app.library_filter.matches(media))
         .collect();
 
-    let filters = div()
-        .flex()
-        .flex_wrap()
-        .gap(px(6.))
-        .children(KINDS.into_iter().map(|kind| {
-            let selected = app.kind_filter == kind;
-            let label = kind.map(MediaKind::label).unwrap_or("全部");
-            Button::new(format!(
-                "filter-{}",
-                kind.map(|kind| kind.label()).unwrap_or("all")
-            ))
-            .variant(if selected {
-                ButtonVariant::Default
-            } else {
-                ButtonVariant::Ghost
-            })
-            .size(ButtonSize::Small)
-            .selected(selected)
-            .label(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.kind_filter = kind;
-                cx.notify();
-            }))
-        }));
+    let filters =
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(LibraryFilter::ALL.into_iter().map(|filter| {
+                let selected = app.library_filter == filter;
+                Button::new(format!("filter-{}", filter.id()))
+                    .variant(if selected {
+                        ButtonVariant::Default
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .size(ButtonSize::Small)
+                    .selected(selected)
+                    .label(filter.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.library_filter = filter;
+                        cx.notify();
+                    }))
+            }));
 
     let body = if filtered.is_empty() {
         EmptyState::new("library-empty", "这个分类还没有影片")
@@ -175,6 +163,6 @@ pub fn render(
 fn filtered_count(app: &StudioApp) -> usize {
     app.media
         .iter()
-        .filter(|media| app.kind_filter.is_none_or(|kind| media.kind == kind))
+        .filter(|media| app.library_filter.matches(media))
         .count()
 }

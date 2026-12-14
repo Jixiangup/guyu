@@ -14,7 +14,7 @@ pub mod quark;
 
 use guyu_extension_api as guyu;
 
-use guyu::abi::types::{CloudFile, StepOutput};
+use guyu::abi::types::{Category, CloudFile, MediaKind, StepOutput};
 use guyu::{CallContext, StepInput, StepResult};
 use serde_json::Value;
 
@@ -420,13 +420,21 @@ pub fn parse_share(url: &str) -> Result<(String, String), String> {
     Ok((id.to_string(), pwd))
 }
 
-pub fn category_name(kind: &str) -> &'static str {
-    match kind {
-        "movie" => "电影",
-        "anime" => "动画",
-        "variety" => "综艺",
-        _ => "电视剧",
+/// 中转目录的分类名。
+///
+/// 电影与剧集是结构，动画与综艺是题材；题材优先，因为用户按题材找文件，
+/// 动画的剧集和真人剧集放在一起会很难翻。
+pub fn category_name(kind: &str, categories: &[String]) -> &'static str {
+    if kind == "movie" {
+        return "电影";
     }
+    if categories.iter().any(|category| category == "animation") {
+        return "动画";
+    }
+    if categories.iter().any(|category| category == "variety") {
+        return "综艺";
+    }
+    "电视剧"
 }
 
 /// 选择要转存的条目。
@@ -496,6 +504,8 @@ pub struct TransferRequest {
     pub files: Vec<String>,
     pub episodes: Vec<u32>,
     pub kind: String,
+    /// 作品分类，例如 `animation`；决定中转目录归类。
+    pub categories: Vec<String>,
     pub dest: String,
 }
 
@@ -897,8 +907,11 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     } else {
         (request.dest.clone(), session.dir_path(&request.dest)?)
     };
-    let (category_fid, category) =
-        resolve_dir(&mut session, &stage_fid, category_name(&request.kind))?;
+    let (category_fid, category) = resolve_dir(
+        &mut session,
+        &stage_fid,
+        category_name(&request.kind, &request.categories),
+    )?;
     let (title_fid, _) = resolve_dir(&mut session, &category_fid, &request.title)?;
 
     let existing = existing_names(&mut session, &title_fid)?;
@@ -969,11 +982,21 @@ impl guyu::Extension for Component {
             .and_then(Value::as_str)
             .unwrap_or(&chosen.candidate.title)
             .to_string();
-        let kind = params
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("tv")
-            .to_string();
+        let kind = match chosen.query.kind {
+            MediaKind::Movie => "movie",
+            MediaKind::Series => "series",
+        }
+        .to_string();
+        let categories: Vec<String> = chosen
+            .query
+            .categories
+            .iter()
+            .map(|category| match category {
+                Category::Animation => "animation",
+                Category::Variety => "variety",
+            })
+            .map(str::to_owned)
+            .collect();
         let mut episodes = requested_episodes(&params);
         if episodes.is_empty() {
             episodes = ctx.episodes.clone();
@@ -989,6 +1012,7 @@ impl guyu::Extension for Component {
             files: chosen.candidate.files,
             episodes,
             kind,
+            categories,
             dest,
         };
         match transfer_with(&WasmHost, &WasmHost, &WasmHost, &WasmHost, request) {

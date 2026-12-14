@@ -15,7 +15,7 @@ fn task(status: RunStatus, episodes: &[u32]) -> TaskView {
         step_label: None,
         episodes: episodes.to_vec(),
         items: Vec::new(),
-        kind: MediaKind::Anime,
+        kind: MediaKind::Series,
         status,
         progress: 35,
         message: None,
@@ -163,7 +163,7 @@ fn create_task_payload_uses_only_the_episodes_target_set() {
     let item = telegram_bot::host::CreateTask {
         title: "凡人修仙传".into(),
         episodes: vec![203],
-        kind: Some(MediaKind::Anime),
+        kind: Some(MediaKind::Series),
         decision_strategy: Some("auto".into()),
         force: None,
         share_url: None,
@@ -174,7 +174,7 @@ fn create_task_payload_uses_only_the_episodes_target_set() {
         serde_json::json!({
             "title": "凡人修仙传",
             "episodes": [203],
-            "kind": "anime",
+            "kind": "series",
             "decision_strategy": "auto"
         })
     );

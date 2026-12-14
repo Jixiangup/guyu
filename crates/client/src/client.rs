@@ -35,17 +35,16 @@ use guyu_api::{
     PublishExtensionRequest, UpdateTaskRequest,
 };
 pub use guyu_api::{
-    ArtifactKind, Candidate, CapabilityRequest, CatalogVersion, ConfigField, ConfigOption,
-    ConfigValueType, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
+    AddMediaRequest, ArtifactKind, Candidate, CapabilityRequest, CatalogVersion, ConfigField,
+    ConfigOption, ConfigValueType, ConfigView, ErrorObject as ApiError, ExtensionCatalogPage,
     ExtensionCatalogSnapshot, ExtensionConfigStatus, ExtensionDeclaration, ExtensionGrants,
-    ExtensionSummary, Grant, InstallResult, MediaKind, MediaList, MediaRecord,
-    MetadataPreviewRequest, MetadataStatus, Page, Profile, PublishExtensionResult,
-    ReloadExtensionsResult, RunStatus, StoreExtension, TaskActions, TaskEvent, TaskMetadata,
-    TaskRow,
+    ExtensionSummary, Grant, InstallResult, MediaFound, MediaKind, MediaRecord, MediaRef,
+    MediaSource, MetadataStatus, Page, Profile, PublishExtensionResult, ReloadExtensionsResult,
+    RunStatus, StoreExtension, TaskActions, TaskEvent, TaskMetadata, TaskRow,
 };
 
 const MEDIA_PATH: &str = "/api/v1/media";
-const METADATA_PREVIEW_PATH: &str = "/api/v1/metadata/preview";
+const MEDIA_SEARCH_PATH: &str = "/api/v1/media/search";
 const INSTALL_PACKAGE_PATH: &str = "/api/v1/extensions/install-package";
 const TASKS_PATH: &str = "/api/v1/tasks";
 const EVENTS_PATH: &str = "/api/v1/events/stream";
@@ -190,16 +189,83 @@ impl Client {
         })
     }
 
-    /// 读取片库里的全部媒体。
+    /// 读取片库。
     ///
-    /// 媒体由宿主聚合与持有，客户端不保存媒体副本；界面需要最新集数时重新调用。
+    /// 媒体由宿主持有，客户端不保存媒体副本；界面需要最新集数时重新调用。
     ///
     /// # Errors
     /// 请求失败、HTTP 状态异常或响应无法解析时返回错误。
     pub async fn list_media(&self) -> Result<Vec<MediaRecord>, ClientError> {
-        let response: MediaList =
-            request_json(self.request(Method::GET, self.url(MEDIA_PATH))).await?;
-        Ok(response.items)
+        Ok(self.list_media_page(100, None).await?.items)
+    }
+
+    /// 读取一页片库，`cursor` 使用上一页返回的 `next_cursor`。
+    ///
+    /// # Errors
+    /// `cursor` 失效、请求失败或响应无法解析时返回错误。
+    pub async fn list_media_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<MediaRecord>, ClientError> {
+        self.list_page(MEDIA_PATH, limit, cursor, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// 在数据源里按片名搜索作品，`media_id` 表示该作品已在库。
+    ///
+    /// # Errors
+    /// `query` 为空、数据源不可用、请求失败或响应无法解析时返回错误。
+    pub async fn search_media(&self, query: &str) -> Result<Page<MediaFound>, ClientError> {
+        self.search_media_page(query, None, None).await
+    }
+
+    /// 搜索作品并指定结构类型与翻页游标，`cursor` 用上一页的 `next_cursor`。
+    ///
+    /// # Errors
+    /// `query` 为空、游标失效、数据源不可用、请求失败或响应无法解析时返回错误。
+    pub async fn search_media_page(
+        &self,
+        query: &str,
+        kind: Option<MediaKind>,
+        cursor: Option<&str>,
+    ) -> Result<Page<MediaFound>, ClientError> {
+        let mut request = self
+            .request(Method::GET, self.url(MEDIA_SEARCH_PATH))
+            .query(&[("query", query)]);
+        if let Some(kind) = kind {
+            request = request.query(&[("kind", kind.as_str())]);
+        }
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        request_json_with_timeout(request, REQUEST_TIMEOUT).await
+    }
+
+    /// 读取数据源里一部作品的详情，含全部分季。
+    ///
+    /// # Errors
+    /// 类型不合法、数据源不可用、请求失败或响应无法解析时返回错误。
+    pub async fn media_source(&self, reference: &MediaRef) -> Result<MediaSource, ClientError> {
+        let url = format!(
+            "{MEDIA_PATH}/sources/{}/{}/{}",
+            reference.source,
+            reference.kind.as_str(),
+            reference.external_id
+        );
+        request_json(self.request(Method::GET, self.url(&url))).await
+    }
+
+    /// 把数据源里的一部作品加入媒体库；重复加入返回已有媒体。
+    ///
+    /// # Errors
+    /// 数据源不可用、请求失败或响应无法解析时返回错误。
+    pub async fn add_media(&self, request: &AddMediaRequest) -> Result<MediaRecord, ClientError> {
+        request_json(
+            self.request(Method::POST, self.url(MEDIA_PATH))
+                .json(request),
+        )
+        .await
     }
 
     /// 读取一部媒体。
@@ -231,43 +297,6 @@ impl Client {
             self.request(Method::POST, self.url(INSTALL_PACKAGE_PATH))
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(bytes),
-        )
-        .await
-    }
-
-    /// 预查元数据，使用独立超时。
-    ///
-    /// 界面上的输入联动需要快速反馈：数据源没配置或不可达时，宁可早点告诉用户，
-    /// 也不要让搜索框一直转圈等满 [`REQUEST_TIMEOUT`]。
-    ///
-    /// # Errors
-    /// 请求失败、超时、HTTP 状态异常或响应无法解析时返回错误。
-    pub async fn preview_metadata_with_timeout(
-        &self,
-        request: &MetadataPreviewRequest,
-        timeout: Duration,
-    ) -> Result<TaskMetadata, ClientError> {
-        request_json_with_timeout(
-            self.request(Method::POST, self.url(METADATA_PREVIEW_PATH))
-                .json(request),
-            timeout,
-        )
-        .await
-    }
-
-    /// 在创建任务之前预查一次元数据。
-    ///
-    /// 与任务元数据查询走同一条扩展调用，但不创建任务、不入队。
-    ///
-    /// # Errors
-    /// 请求失败、HTTP 状态异常或响应无法解析时返回错误。
-    pub async fn preview_metadata(
-        &self,
-        request: &MetadataPreviewRequest,
-    ) -> Result<TaskMetadata, ClientError> {
-        request_json(
-            self.request(Method::POST, self.url(METADATA_PREVIEW_PATH))
-                .json(request),
         )
         .await
     }

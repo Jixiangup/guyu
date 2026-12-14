@@ -24,6 +24,7 @@ const DEFAULT_SIZE: f32 = 16.;
 pub struct Icon {
     path: SharedString,
     size: f32,
+    color: Option<gpui_kit::Hsla>,
 }
 
 impl Icon {
@@ -33,6 +34,7 @@ impl Icon {
         Self {
             path: SharedString::from(format!("icons/{name}.svg")),
             size: DEFAULT_SIZE,
+            color: None,
         }
     }
 
@@ -41,15 +43,26 @@ impl Icon {
         self.size = size;
         self
     }
+
+    /// 覆盖描边颜色。
+    ///
+    /// 不指定时跟随主题前景色。按钮里的图标必须显式传颜色，否则禁用态的
+    /// 压暗、危险态的红都会失效——图标会一直保持主题前景色，看起来「还能点」。
+    pub fn color(mut self, color: gpui_kit::Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
 }
 
 impl RenderOnce for Icon {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.guyu_theme();
+        let color = self
+            .color
+            .unwrap_or_else(|| cx.guyu_theme().tokens.colors.foreground);
         svg()
             .path(self.path)
             .size(px(self.size))
             .flex_shrink_0()
-            .text_color(theme.tokens.colors.foreground)
+            .text_color(color)
     }
 }

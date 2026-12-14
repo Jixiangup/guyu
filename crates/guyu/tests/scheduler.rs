@@ -24,7 +24,9 @@ fn engine(config: Config) -> Result<Engine> {
 fn series() -> TaskRequest {
     TaskRequest {
         title: "雨季".into(),
-        kind: MediaKind::Tv,
+        kind: MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         episodes: vec![1, 2],
         decision_strategy: None,
         share_url: None,

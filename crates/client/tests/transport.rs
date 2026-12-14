@@ -299,7 +299,7 @@ fn store_lists_compatible_versions_and_installs_the_selected_release() -> TestRe
 fn task() -> Value {
     json!({
         "id": "task-42", "title": "测试剧集", "episodes": [7],
-        "kind": "anime", "status": "queued", "progress": 0, "created_at": 100, "updated_at": 100,
+        "kind": "series", "status": "queued", "progress": 0, "created_at": 100, "updated_at": 100,
         "items": [{"episode": 7, "status": "pending"}]
     })
 }
@@ -324,7 +324,7 @@ fn lists_first_page_with_bearer_and_maps_host_task_status() -> TestResult {
         panic!("expected exactly one task")
     };
     assert_eq!(row.id, "task-42");
-    assert_eq!(row.kind, MediaKind::Anime);
+    assert_eq!(row.kind, MediaKind::Series);
     assert_eq!(row.status, RunStatus::Queued);
     assert_eq!(row.episodes, [7]);
     server.join().expect("fixture panicked")?;

@@ -100,7 +100,7 @@ fn task_request_uses_episodes_and_rejects_the_legacy_episode_field() {
     let request: guyu_core::TaskRequest = serde_json::from_value(serde_json::json!({
         "title": "仙逆",
         "episodes": [163, 164],
-        "kind": "tv",
+        "kind": "series",
         "decision_strategy": null,
         "share_url": null,
         "decision_params": null,
@@ -112,7 +112,7 @@ fn task_request_uses_episodes_and_rejects_the_legacy_episode_field() {
     let legacy = serde_json::json!({
         "title": "仙逆",
         "episode": 163,
-        "kind": "tv",
+        "kind": "series",
         "decision_strategy": null,
         "share_url": null,
         "decision_params": null,

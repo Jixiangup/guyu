@@ -138,9 +138,11 @@ fn validates_component_abi_without_running_start_code() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let config = config(&temporary)?;
     // Windows 签出下的 .wat 是 CRLF，注入点按 LF 匹配，先统一行尾。
-    let component = COMPONENT.replace("\r\n", "\n").replace(
-        "  )\n  (core instance (;0;)",
-        "    (func $startup unreachable)\n    (start $startup)\n  )\n  (core instance (;0;)",
+    // 启动函数必须放在 import 之后（WAT 要求 import 先于定义），所以插在模块尾部。
+    let component = COMPONENT.replace("\r\n", "\n").replacen(
+        "    (@producers\n      (processed-by \"wit-component\"",
+        "    (func $startup unreachable)\n    (start $startup)\n    (@producers\n      (processed-by \"wit-component\"",
+        1,
     );
     assert_ne!(component, COMPONENT, "夹具应包含会触发 trap 的启动函数");
     let fixture = Fixture::with_component(&component)?;

@@ -106,50 +106,171 @@ paths:
     get:
       tags: [媒体]
       operationId: listMedia
-      summary: 列出片库里的媒体
+      summary: 按标题分页读取片库
       description: |
-        媒体是宿主的数据：宿主聚合与持久化，客户端只读取，不保存副本。
-        返回宿主当前片库的全部媒体，按标题排序；片库很大时由宿主决定上限。
+        媒体是宿主的数据：宿主持久化，客户端只读取，不保存副本。
+        按标题升序、以游标分页；同一部作品只有一条记录，重复加入不会产生第二条。
 
-        同一部影片只有一条记录，多次点播（补集、重下）不会产生重复媒体。
-        集数、已播集与播出信息来自元数据扩展的最新一次查询。
+        片库与任务是两回事：删掉任务不会让作品消失，作品也可以被反复点播。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
-          description: 媒体列表。
+          description: 片库页面。
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MediaList'
+                $ref: '#/components/schemas/MediaPage'
+        '400':
+          $ref: '#/components/responses/InvalidField'
         '401':
           $ref: '#/components/responses/Unauthorized'
-  /api/v1/metadata/preview:
     post:
       tags: [媒体]
-      operationId: previewMetadata
-      summary: 预查一次元数据
+      operationId: addMedia
+      summary: 把数据源里的一部作品加入媒体库
       description: |
-        在创建任务之前看看数据源能匹配到什么。走的是与任务元数据查询相同的扩展调用，
-        但不创建任务、不入队，仅供界面展示与确认。
+        按 `(source, kind, external_id)` 幂等：重复加入返回已有媒体（200），
+        首次加入返回 201 并带 `Location`。加入时从数据源读取标题、简介、海报与全部分季。
 
-        与 `GET /api/v1/media` 不同：这里查的是**数据源**（例如 TMDb），
-        后者返回的是宿主片库里已有的记录。
+        加入和点播是两步：加入只写片库，随后用 `POST /api/v1/tasks` 带上 `media_id`
+        与 `season` 才真正点播。
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/MetadataPreviewRequest'
+              $ref: '#/components/schemas/AddMediaRequest'
       responses:
-        '200':
-          description: 查询结果。查询状态见 `status`。
+        '201':
+          description: 已加入；`Location` 指向新媒体。
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TaskMetadata'
+                $ref: '#/components/schemas/MediaRecord'
+        '200':
+          description: 已经在库；返回已有媒体并刷新数据源事实。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaRecord'
         '400':
           $ref: '#/components/responses/InvalidField'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 数据源里没有这部作品。`error.code` 为 `media_not_found`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: 宿主没有安装元数据扩展。`error.code` 为 `upstream_unavailable`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: 数据源不可用。`error.code` 为 `upstream_unavailable`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/v1/media/search:
+    get:
+      tags: [媒体]
+      operationId: searchMedia
+      summary: 在数据源里按片名搜索作品
+      description: |
+        搜的是**数据源**（例如 TMDb），不是片库。结果不落库；`media_id` 只在
+        这部作品已经加入媒体库时出现，客户端据此显示「已加入」。
+
+        一行一部作品，不按季展开：季在作品详情里。同时搜剧集与电影时一页最多
+        40 条（两种类型各一整页），`limit` 回显实际上限。
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema: { type: string }
+          description: 片名，不能为空。
+        - name: kind
+          in: query
+          schema:
+            $ref: '#/components/schemas/MediaKind'
+          description: 只搜这一种结构类型；省略时剧集与电影都搜。
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 搜索结果页面。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaFoundPage'
+        '400':
+          $ref: '#/components/responses/InvalidField'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: 宿主没有安装元数据扩展。`error.code` 为 `upstream_unavailable`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/v1/media/sources/{source}/{kind}/{external_id}:
+    get:
+      tags: [媒体]
+      operationId: getMediaSource
+      summary: 读取数据源里一部作品的详情
+      description: |
+        返回标题、简介、海报、分类与全部分季；`media_id` 在作品已加入媒体库时出现。
+        `kind` 必须显式给出：同一数据源的剧集与电影是两套 ID 空间。
+      parameters:
+        - name: source
+          in: path
+          required: true
+          schema: { type: string }
+          examples: ['tmdb']
+        - name: kind
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/MediaKind'
+        - name: external_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 作品详情。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaSource'
+        '400':
+          $ref: '#/components/responses/InvalidField'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 数据源里没有这部作品。`error.code` 为 `media_not_found`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: 宿主没有安装元数据扩展。`error.code` 为 `upstream_unavailable`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: 数据源不可用。`error.code` 为 `upstream_unavailable`。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
 
   /api/v1/media/{media_id}:
     get:
@@ -261,7 +382,7 @@ paths:
               onDemand:
                 value:
                   title: 凡人修仙传
-                  kind: anime
+                  kind: series
                   episodes: [203]
       responses:
         '201':
@@ -771,9 +892,9 @@ paths:
                   items:
                     - title: 凡人修仙传
                       episodes: [10]
-                      kind: anime
+                      kind: series
                     - title: 三体
-                      kind: tv
+                      kind: series
       responses:
         '200':
           $ref: '#/components/responses/BatchCreateResult'
@@ -1087,7 +1208,7 @@ paths:
                 value:
                   values:
                     QUARK_STAGE_FID: '<新的中转目录 fid>'
-                    ANIME_TITLES: 凡人修仙传
+                    TMDB_API_KEY: redacted
       responses:
         '200':
           description: 更新后的配置视图
@@ -2336,7 +2457,7 @@ components:
                 id: '42'
                 title: 凡人修仙传
                 episodes: [203]
-                kind: anime
+                kind: series
                 status: queued
                 progress: 0
                 created_at: 1796630700000
@@ -2674,34 +2795,43 @@ components:
       x-rust-type: guyu_api::MediaKind
       type: string
       description: |
-        媒体类型，影响转存时的网盘分类目录与整理时的命名规则。
-        `anime` 是「动画类作品」的总称，不区分日番、国漫或泡面番；`variety` 表示综艺节目。
-        同类的转存目录与命名规则完全一致，多一个值只会让调用方去猜该传哪个。
-      enum: [tv, movie, anime, variety]
+        作品的结构类型：有没有季与集。动画、综艺属于题材，不是结构，见 `Category`。
+        类型决定入库目录（`series` 进剧集目录，`movie` 进电影目录）与是否带季集。
+      enum: [series, movie]
       x-enum-descriptions:
-        tv: 剧集，真人连续剧；转存到「电视剧」目录
-        movie: 电影，单片；转存到「电影」目录，不带季集
-        anime: 动画类作品的统称，包含日番、国漫与国产动画；转存到「动画」目录
-        variety: 综艺节目；转存到「综艺」目录，按季与集整理到媒体库
+        series: 剧集，有季与集；入库到「剧集」目录，按 `Season NN` 整理
+        movie: 电影，单片；入库到「电影」目录，不带季集
+
+    Category:
+      x-rust-type: guyu_api::Category
+      type: string
+      description: |
+        作品分类，由元数据源的类型标签派生，不接受用户输入，也不参与结构判断。
+        数据源没有对应标签时不出来。
+      enum: [animation, variety]
+      x-enum-descriptions:
+        animation: 动画类作品，包含日番、国漫与国产动画
+        variety: 综艺节目
 
     TaskCreate:
       x-rust-type: guyu_api::CreateTaskRequest
       type: object
-      required: [title]
+      description: |
+        新建草稿。带 `media_id` 时挂到已加入的作品上，`title` 可以省略；
+        不带 `media_id` 时 `title` 必填，由宿主按片名临时匹配。
       additionalProperties: false
       properties:
         title:
           type: string
-          minLength: 1
           maxLength: 200
-          description: 剧名或片名，非空，最多 200 个字符。
+          description: 剧名或片名，最多 200 个字符。没有 `media_id` 时必填。
           examples: ['凡人修仙传']
         episodes:
           type: array
           maxItems: 100
           description: |
             任务目标集号集合，唯一的集号输入字段：单集填 `[100]`，多集填 `[100, 101]`。
-            搜索和转存只跑一遍。省略或传 `[]` 都表示没有指定集号：`tv`/`anime` 走补全任务，
+            搜索和转存只跑一遍。省略或传 `[]` 都表示没有指定集号：`series` 走补全任务，
             开始时向 metadata 扩展查出已播出的集并补缺集；没有安装 metadata 扩展时开始任务返回
             422 `episode_required`。`movie` 不需要集号。集号范围 0 到 9999，超出返回 422
             `episode_out_of_range`；宿主统一排序去重。
@@ -2720,7 +2850,12 @@ components:
           allOf:
             - $ref: '#/components/schemas/MediaKind'
           description: |
-            媒体类型。省略时由宿主推断：片名在 `ANIME_TITLES`（逗号分隔、整串精确匹配）里就是 `anime`，否则是 `tv`。
+            作品结构类型。省略时按 `series` 处理；题材（动画、综艺）不是结构，由元数据扩展派生到 `categories`。
+        media_id:
+          type: string
+          description: |
+            把任务挂到已加入媒体库的作品上。指定后由宿主补齐 `title` 与 `kind`，请求里的值被忽略；
+            媒体不存在返回 404 `media_not_found`。不带 `media_id` 时 `title` 必填，按片名临时匹配。
         decision_strategy:
           type: string
           description: 指定决策策略扩展名；缺省用默认 decider。
@@ -2736,7 +2871,7 @@ components:
           type: boolean
           default: false
           description: |
-            强制重新下载并替换媒体库里已有的集。默认 `false`：指定集号的 `tv`/`anime` 任务
+            强制重新下载并替换媒体库里已有的集。默认 `false`：指定集号的 `series` 任务
             若这些集已在媒体库，**开始任务**时返回 409 `episode_exists`，草稿保留。
             `true` 时跳过该检查，整理阶段会用新文件替换旧文件。`movie` 与补全任务不受此检查影响。
         profile:
@@ -2831,8 +2966,10 @@ components:
         kind:
           allOf:
             - $ref: '#/components/schemas/MediaKind'
-          description: |
-            媒体类型。省略时由宿主推断：片名在 `ANIME_TITLES`（逗号分隔、整串精确匹配）里就是 `anime`，否则是 `tv`。
+          description: 作品结构类型。
+        media_id:
+          type: string
+          description: 任务所属媒体；按片名临时建的任务没有媒体归属。
         status:
           type: string
           enum: [draft, queued, running, parked, partial, done, failed, cancelled]
@@ -2969,24 +3106,141 @@ components:
         phase:
           $ref: '#/components/schemas/TransferPhase'
 
-    MetadataPreviewRequest:
-      x-rust-type: guyu_api::MetadataPreviewRequest
+    MediaPage:
+      x-rust-type: none
+      x-rust-reason: Page<MediaRecord> 只有四个固定字段，没有对应的具名 Rust 结构。
       type: object
-      required: [title]
-      properties:
-        title: { type: string }
-        kind:
-          $ref: '#/components/schemas/MediaKind'
-        season: { type: integer, minimum: 1 }
-
-    MediaList:
-      x-rust-type: guyu_api::MediaList
-      type: object
-      required: [items]
+      description: 片库的游标分页结果。
+      required: [items, limit]
       properties:
         items:
           type: array
           items: { $ref: '#/components/schemas/MediaRecord' }
+        limit:
+          type: integer
+          description: 本页实际生效的条数上限。
+        cursor:
+          type: string
+          nullable: true
+          description: 产生本页的游标；首页为 `null`。
+        next_cursor:
+          type: string
+          nullable: true
+          description: 下一页游标；末页为 `null`。
+
+    MediaFoundPage:
+      x-rust-type: none
+      x-rust-reason: Page<MediaFound> 只有四个固定字段，没有对应的具名 Rust 结构。
+      type: object
+      description: 数据源搜索结果的游标分页结果。
+      required: [items, limit]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/MediaFound' }
+        limit:
+          type: integer
+        cursor:
+          type: string
+          nullable: true
+        next_cursor:
+          type: string
+          nullable: true
+
+    MediaRef:
+      x-rust-type: guyu_api::MediaRef
+      type: object
+      description: |
+        数据源里的一部作品。外部 ID 只出现在这里：媒体主键由宿主生成，
+        换数据源不会改变媒体身份。
+      required: [source, kind, external_id]
+      additionalProperties: false
+      properties:
+        source:
+          type: string
+          description: 数据源名称，例如 `tmdb`。
+          examples: ['tmdb']
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        external_id:
+          type: string
+          description: 数据源里这部作品自己的 ID。
+
+    MediaFound:
+      x-rust-type: guyu_api::MediaFound
+      type: object
+      description: |
+        搜索结果里的一部作品。一行一部作品，不按季展开；季在 `MediaSource` 里。
+      required: [media, title]
+      properties:
+        media:
+          $ref: '#/components/schemas/MediaRef'
+        title: { type: string }
+        original_title: { type: string }
+        year: { type: integer }
+        overview: { type: string }
+        poster_url: { type: string, format: uri }
+        backdrop_url:
+          type: string
+          format: uri
+          description: 背景大图地址；搜索结果的摘要里可能省略。
+        categories:
+          type: array
+          items: { $ref: '#/components/schemas/Category' }
+        media_id:
+          type: string
+          description: 已经在库时为媒体 ID；未加入时省略。
+
+    MediaSource:
+      x-rust-type: guyu_api::MediaSource
+      type: object
+      description: 数据源里一部作品的详情，含全部分季。
+      required: [media, title]
+      properties:
+        media:
+          $ref: '#/components/schemas/MediaRef'
+        title: { type: string }
+        original_title: { type: string }
+        year: { type: integer }
+        overview: { type: string }
+        poster_url: { type: string, format: uri }
+        categories:
+          type: array
+          items: { $ref: '#/components/schemas/Category' }
+        backdrop_url:
+          type: string
+          format: uri
+          description: 背景大图地址；数据源没给时省略。
+        seasons:
+          type: array
+          description: 全部分季；电影为空。
+          items: { $ref: '#/components/schemas/SourceSeason' }
+        media_id:
+          type: string
+          description: 已经在库时为媒体 ID。
+
+    SourceSeason:
+      x-rust-type: guyu_api::SourceSeason
+      type: object
+      description: 数据源给出的一季事实。
+      required: [number, episode_count]
+      properties:
+        number: { type: integer, minimum: 1 }
+        episode_count: { type: integer }
+        air_date:
+          type: string
+          description: 首播日期，形如 `2019-01-27`。
+
+    AddMediaRequest:
+      x-rust-type: guyu_api::AddMediaRequest
+      type: object
+      required: [source, kind, external_id]
+      additionalProperties: false
+      properties:
+        source: { type: string, minLength: 1 }
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        external_id: { type: string, minLength: 1 }
 
     MediaRecord:
       x-rust-type: guyu_api::MediaRecord
@@ -2997,7 +3251,7 @@ components:
       properties:
         id:
           type: string
-          description: 媒体 ID。元数据源给出稳定 ID 时用它，否则是宿主生成的标题键。
+          description: 宿主生成的媒体 ID，与任何数据源无关；外部 ID 只在搜索结果里出现。
         kind:
           $ref: '#/components/schemas/MediaKind'
         title: { type: string }
@@ -3008,6 +3262,14 @@ components:
           description: 元数据来源名，例如 `tmdb`。
         overview: { type: string }
         poster_url: { type: string, format: uri }
+        backdrop_url:
+          type: string
+          format: uri
+          description: 背景大图地址，用于剧场主视觉与详情页顶部；数据源没给时省略。
+        categories:
+          type: array
+          description: 作品分类，由元数据源的类型标签派生。
+          items: { $ref: '#/components/schemas/Category' }
         director: { type: string }
         writers: { type: string }
         cast:
@@ -3026,7 +3288,13 @@ components:
       required: [name]
       properties:
         name: { type: string }
-        role: { type: string }
+        role:
+          type: string
+          description: 饰演的角色或职务；数据源给的是占位写法时已翻成中文（例如「配音」）。
+        avatar_url:
+          type: string
+          format: uri
+          description: 头像地址；数据源没给时省略。
 
     AiringInfo:
       x-rust-type: guyu_api::AiringInfo
@@ -3072,9 +3340,15 @@ components:
         source:
           type: string
           description: 数据源名称，例如 `tmdb`。
-        media_id:
+        external_id:
           type: string
-          description: 数据源里的稳定媒体 ID。
+          description: 数据源里这部作品自己的 ID；不等于片库里的 `media_id`。
+        kind:
+          $ref: '#/components/schemas/MediaKind'
+        categories:
+          type: array
+          description: 作品分类，由数据源的类型标签派生。
+          items: { $ref: '#/components/schemas/Category' }
         matched_title:
           type: string
           description: 数据源里匹配到的标题；与用户输入不同时可对照展示。
@@ -3824,7 +4098,7 @@ components:
         invalid_websocket_handshake: WebSocket 握手请求不合法，例如缺少 Upgrade 头或协议版本不受支持（400 / 426）
         idempotency_key_reused: 同一个 Idempotency-Key 用于了不同的请求体（409）
         episode_out_of_range: 集数超出 0 到 9999（422）
-        episode_required: tv/anime 没有指定 episodes，且没有安装 metadata 扩展，无法补全（422）
+        episode_required: series 没有指定 episodes，且没有安装 metadata 扩展，无法补全（422）
         episode_exists: 目标集号都已在媒体库中，无需下载；带 force 可强制替换（422）
         duplicate_id: 同一批量请求内出现重复的 id（422）
         id_not_allowed: batch-create 的元素携带了 id，批量创建不允许客户端指定 id（422）

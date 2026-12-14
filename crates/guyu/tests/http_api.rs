@@ -13,7 +13,7 @@ use support::{
 };
 
 fn new_task(title: &str) -> Value {
-    json!({"title": title, "kind": "anime", "episodes": [1]})
+    json!({"title": title, "kind": "series", "episodes": [1]})
 }
 
 /// 显式开始一条草稿。
@@ -132,7 +132,7 @@ async fn create_task_returns_201_with_location() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "kind": "anime", "episodes": [10]})),
+        Some(&json!({"title": "凡人修仙传", "kind": "series", "episodes": [10]})),
     )
     .await;
 
@@ -147,7 +147,7 @@ async fn create_task_returns_201_with_location() {
     assert_eq!(body["episodes"], json!([10]));
     assert_eq!(body["items"][0]["episode"], 10);
     assert_eq!(body["items"][0]["status"], "pending");
-    assert_eq!(body["kind"], "anime");
+    assert_eq!(body["kind"], "series");
     assert!(body["created_at"].is_i64());
     assert!(
         body.get("message").is_none(),
@@ -166,7 +166,7 @@ async fn create_task_splits_season_suffix_and_honors_explicit_season() {
     let created = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "武动乾坤第七季", "kind": "anime", "episodes": [3]})),
+        Some(&json!({"title": "武动乾坤第七季", "kind": "series", "episodes": [3]})),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
@@ -181,7 +181,7 @@ async fn create_task_splits_season_suffix_and_honors_explicit_season() {
         "/api/v1/tasks",
         Some(&json!({
             "title": "武动乾坤 第七季",
-            "kind": "anime",
+            "kind": "series",
             "episodes": [3],
             "season": 6
         })),
@@ -221,7 +221,7 @@ async fn create_task_splits_season_suffix_and_honors_explicit_season() {
     let out_of_range = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "越界季", "kind": "tv", "season": 100})),
+        Some(&json!({"title": "越界季", "kind": "series", "season": 100})),
     )
     .await;
     assert_eq!(out_of_range.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -235,7 +235,7 @@ async fn create_uses_episodes_as_the_only_target_set_field() {
     let created = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "kind": "anime", "episodes": [102, 100, 101, 100]})),
+        Some(&json!({"title": "凡人修仙传", "kind": "series", "episodes": [102, 100, 101, 100]})),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
@@ -246,8 +246,8 @@ async fn create_uses_episodes_as_the_only_target_set_field() {
 
     // 省略 episodes 与传空数组等价：都表示未指定集号，剧集任务走补全。
     for body in [
-        json!({"title": "补全一", "kind": "tv"}),
-        json!({"title": "补全二", "kind": "tv", "episodes": []}),
+        json!({"title": "补全一", "kind": "series"}),
+        json!({"title": "补全二", "kind": "series", "episodes": []}),
     ] {
         let created = post(&h.app, "/api/v1/tasks", Some(&body)).await;
         assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
@@ -262,7 +262,7 @@ async fn create_uses_episodes_as_the_only_target_set_field() {
     let out_of_range = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "越界", "kind": "tv", "episodes": [10000]})),
+        Some(&json!({"title": "越界", "kind": "series", "episodes": [10000]})),
     )
     .await;
     assert_eq!(out_of_range.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -279,7 +279,7 @@ async fn draft_patch_keeps_omitted_episodes_clears_empty_and_validates_episodes(
     let created = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "可编辑", "kind": "tv", "episodes": [100]})),
+        Some(&json!({"title": "可编辑", "kind": "series", "episodes": [100]})),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED);
@@ -384,39 +384,7 @@ async fn create_task_infers_kind_when_omitted() {
     .await;
 
     assert_eq!(reply.status, StatusCode::CREATED);
-    assert_eq!(reply.json()["kind"], "tv", "没有 ANIME_TITLES 时按剧集处理");
-}
-
-#[tokio::test]
-async fn create_task_infers_anime_from_anime_titles() {
-    let mut envs = std::collections::HashMap::new();
-    envs.insert(
-        "ANIME_TITLES".to_string(),
-        "凡人修仙传,斗破苍穹".to_string(),
-    );
-    let config = Config::from_envs(envs).expect("配置应有效");
-    let h = harness_from_config(config, BusOptions::default(), None);
-
-    let anime = post(
-        &h.app,
-        "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "episodes": [1]})),
-    )
-    .await;
-    assert_eq!(anime.status, StatusCode::CREATED);
-    assert_eq!(anime.json()["kind"], "anime");
-
-    let other = post(
-        &h.app,
-        "/api/v1/tasks",
-        Some(&json!({"title": "三体", "episodes": [1]})),
-    )
-    .await;
-    assert_eq!(
-        other.json()["kind"],
-        "tv",
-        "不在 ANIME_TITLES 里的片名不算动画"
-    );
+    assert_eq!(reply.json()["kind"], "series", "省略 kind 时按剧集处理");
 }
 
 #[tokio::test]
@@ -436,9 +404,9 @@ async fn create_task_validates_input() {
     assert_eq!(broken.status, StatusCode::BAD_REQUEST);
     assert_eq!(broken.error_code(), "invalid_json");
 
-    let missing = post(&h.app, "/api/v1/tasks", Some(&json!({"kind": "tv"}))).await;
-    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
-    assert_eq!(missing.error_code(), "missing_field");
+    let missing = post(&h.app, "/api/v1/tasks", Some(&json!({"kind": "series"}))).await;
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(missing.error_code(), "invalid_field");
 
     let wrong_type = post(
         &h.app,
@@ -452,7 +420,7 @@ async fn create_task_validates_input() {
     let unknown = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "x", "kind": "tv", "nope": 1})),
+        Some(&json!({"title": "x", "kind": "series", "nope": 1})),
     )
     .await;
     assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
@@ -461,7 +429,7 @@ async fn create_task_validates_input() {
     let legacy = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "x", "kind": "tv", "episode": 1})),
+        Some(&json!({"title": "x", "kind": "series", "episode": 1})),
     )
     .await;
     assert_eq!(legacy.status, StatusCode::BAD_REQUEST);
@@ -470,7 +438,7 @@ async fn create_task_validates_input() {
     let blank = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "   ", "kind": "tv"})),
+        Some(&json!({"title": "   ", "kind": "series"})),
     )
     .await;
     assert_eq!(blank.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -479,7 +447,7 @@ async fn create_task_validates_input() {
     let episode = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "x", "kind": "tv", "episodes": [10000]})),
+        Some(&json!({"title": "x", "kind": "series", "episodes": [10000]})),
     )
     .await;
     assert_eq!(episode.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -488,7 +456,7 @@ async fn create_task_validates_input() {
     let link = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "x", "kind": "tv", "share_url": "ftp://x"})),
+        Some(&json!({"title": "x", "kind": "series", "share_url": "ftp://x"})),
     )
     .await;
     assert_eq!(link.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -501,7 +469,7 @@ async fn oversized_body_is_rejected_with_json_error() {
     let reply = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": big, "kind": "tv"})),
+        Some(&json!({"title": big, "kind": "series"})),
     )
     .await;
 
@@ -559,10 +527,10 @@ async fn failed_requests_are_not_cached_by_idempotency_key() {
         send(&h.app, req)
     };
 
-    let bad = call(json!({"title": "", "kind": "tv"})).await;
+    let bad = call(json!({"title": "", "kind": "series"})).await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let fixed = call(json!({"title": "修正后", "kind": "tv", "episodes": [1]})).await;
+    let fixed = call(json!({"title": "修正后", "kind": "series", "episodes": [1]})).await;
     assert_eq!(
         fixed.status,
         StatusCode::CREATED,
@@ -1023,9 +991,9 @@ async fn batch_create_reports_each_item() {
         &h.app,
         "/api/v1/tasks/batch-create",
         Some(&json!({"items": [
-            {"title": "凡人修仙传", "kind": "anime", "episodes": [1]},
-            {"title": "", "kind": "tv"},
-            {"title": "三体", "kind": "tv", "episodes": [3]},
+            {"title": "凡人修仙传", "kind": "series", "episodes": [1]},
+            {"title": "", "kind": "series"},
+            {"title": "三体", "kind": "series", "episodes": [3]},
         ]})),
     )
     .await;
@@ -1077,7 +1045,7 @@ async fn batch_rejects_whole_request_when_unprocessable() {
     let with_id = post(
         &h.app,
         url,
-        Some(&json!({"items": [{"id": "1", "title": "x", "kind": "tv"}]})),
+        Some(&json!({"items": [{"id": "1", "title": "x", "kind": "series"}]})),
     )
     .await;
     assert_eq!(with_id.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1411,7 +1379,7 @@ async fn series_task_without_episodes_is_rejected_at_start_when_no_metadata_plug
     let created = post(
         &h.app,
         "/api/v1/tasks",
-        Some(&json!({"title": "凡人修仙传", "kind": "anime"})),
+        Some(&json!({"title": "凡人修仙传", "kind": "series"})),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED);

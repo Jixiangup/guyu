@@ -177,9 +177,13 @@ impl AppState {
 /// 组装公开的 `/healthz` 和要求 Bearer 认证的 `/api/v1/*`。
 pub fn router(app: AppState) -> Router {
     let api = Router::new()
-        .route("/media", get(media::list_media))
-        .route("/metadata/preview", post(media::preview_metadata))
+        .route("/media", get(media::list_media).post(media::add_media))
+        .route("/media/search", get(media::search_media))
         .route("/media/{media_id}", get(media::get_media))
+        .route(
+            "/media/sources/{source}/{kind}/{external_id}",
+            get(media::get_media_source),
+        )
         .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
         .route("/tasks/batch-create", post(tasks::batch_create))
         .route("/tasks/batch-update", post(tasks::batch_update))
@@ -432,6 +436,16 @@ impl QueryParams {
             .map(String::as_str)
             .filter(|value| !value.is_empty())
     }
+}
+
+/// 游标是不透明字符串：十六进制编码的载荷，客户端不得解析，只能原样回传。
+pub fn encode_cursor(payload: &str) -> String {
+    hex::encode(payload)
+}
+
+/// 解码客户端回传的游标；不是本服务签发的值返回 `None`。
+pub fn decode_cursor(cursor: &str) -> Option<String> {
+    String::from_utf8(hex::decode(cursor).ok()?).ok()
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for QueryParams {

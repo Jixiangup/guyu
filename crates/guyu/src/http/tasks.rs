@@ -23,13 +23,12 @@ use guyu_core::{
 };
 
 use crate::{
-    config::Config,
     engine::{Engine, StartFailure},
     state::{SortField, StoredResponse, TaskListQuery, TaskRecord},
 };
 
 use super::{
-    ApiPath, AppState, QueryParams, RawBody,
+    ApiPath, AppState, QueryParams, RawBody, decode_cursor, encode_cursor,
     error::{ApiError, field_details, json_error},
     idempotency_key, parse_json,
 };
@@ -77,6 +76,7 @@ impl From<&TaskRecord> for TaskView {
     fn from(record: &TaskRecord) -> Self {
         Self {
             id: record.id.clone(),
+            media_id: record.req.media_id.clone(),
             title: record.req.title.clone(),
             episodes: record.req.episodes.clone(),
             season: record.req.season,
@@ -228,6 +228,10 @@ where
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskCreate {
+    /// 把任务挂到已有媒体上；指定后片名与类型由宿主补齐。
+    #[serde(default)]
+    media_id: Option<String>,
+    #[serde(default)]
     title: String,
     kind: Option<MediaKind>,
     /// 任务目标集号集合；省略或空数组表示未指定。
@@ -291,13 +295,41 @@ fn normalize_episodes(episodes: Vec<u32>) -> Result<Vec<u32>, ApiError> {
     Ok(numbers)
 }
 
-fn validate_create(
-    create: TaskCreate,
-    config: &Config,
-) -> Result<(TaskRequest, Option<String>), ApiError> {
-    let title = validate_title(&create.title)?;
+/// 把任务挂到媒体上：片名与类型以媒体为准，忽略请求里传的值。
+///
+/// 媒体是主体、任务只是执行记录，因此不允许任务自称属于另一部片子。
+fn attach_media(engine: &Engine, mut request: TaskRequest) -> Result<TaskRequest, ApiError> {
+    let Some(media_id) = request.media_id.clone() else {
+        return Ok(request);
+    };
+    let media = engine
+        .state
+        .get_media(&media_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                ErrorCode::MediaNotFound,
+                format!("媒体 {media_id} 不存在，请先加入媒体库"),
+            )
+        })?;
+    request.title = media.title;
+    request.kind = media.kind;
+    request.categories = media.categories;
+    Ok(request)
+}
+
+fn validate_create(create: TaskCreate) -> Result<(TaskRequest, Option<String>), ApiError> {
     let episodes = normalize_episodes(create.episodes)?;
-    let kind = create.kind.unwrap_or_else(|| config.media_kind_for(&title));
+    let media_id = create
+        .media_id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    // 挂了媒体的任务由宿主补齐片名与类型；没挂媒体的仍按片名走，片名必填。
+    let title = match &media_id {
+        Some(_) if create.title.trim().is_empty() => String::new(),
+        _ => validate_title(&create.title)?,
+    };
+    let kind = create.kind.unwrap_or(MediaKind::Series);
     let force = create.force.unwrap_or(false);
 
     if let Some(url) = &create.share_url {
@@ -339,6 +371,8 @@ fn validate_create(
             episodes,
             season: create.season,
             kind,
+            categories: Vec::new(),
+            media_id,
             decision_strategy: create.decision_strategy,
             share_url: create.share_url,
             decision_params: create.decision_params,
@@ -353,10 +387,13 @@ fn validate_create(
 /// 标题末尾的「第 X 季」在这里拆成季号并从标题里去掉：媒体库按 `Season 07` 分层，
 /// 剧名里再带季后缀会让目录重复表达同一件事。
 fn validate_request(mut req: TaskRequest) -> Result<TaskRequest, ApiError> {
-    let (title, parsed_season) = split_season_suffix(&req.title);
-    req.title = validate_title(&title)?;
-    if req.season.is_none() {
-        req.season = parsed_season;
+    // 挂了媒体的任务，片名由宿主从媒体补齐，这里不校验也不做季后缀推断。
+    if req.media_id.is_none() {
+        let (title, parsed_season) = split_season_suffix(&req.title);
+        req.title = validate_title(&title)?;
+        if req.season.is_none() {
+            req.season = parsed_season;
+        }
     }
     if let Some(season) = req.season
         && !(1..=MAX_SEASON).contains(&season)
@@ -466,16 +503,12 @@ pub async fn create_task(
     idempotent(&app, "POST /api/v1/tasks", key, &body, || async {
         // 读锁在块内释放：RwLockReadGuard 不 Send，不能跨 .await 存活。
         let (request, profile) = {
-            let config = app
-                .engine
-                .config
-                .read()
-                .map_err(|_| ApiError::internal("读取生效配置失败"))?;
-            let (request, profile) = validate_create(parse_json(&body)?, &config)?;
+            let (request, profile) = validate_create(parse_json(&body)?)?;
             (validate_request(request)?, profile)
         };
         let record = app
             .blocking(move |engine| {
+                let request = attach_media(engine, request)?;
                 engine
                     .create_draft(request, profile.as_deref())
                     .map_err(ApiError::from)
@@ -492,14 +525,6 @@ pub async fn create_task(
 }
 
 // ---------- 查询 ----------
-
-fn encode_cursor(payload: &str) -> String {
-    hex::encode(payload)
-}
-
-fn decode_cursor(cursor: &str) -> Option<String> {
-    String::from_utf8(hex::decode(cursor).ok()?).ok()
-}
 
 fn parse_limit(params: &QueryParams) -> Result<usize, ApiError> {
     let Some(raw) = params.get("limit") else {
@@ -1011,12 +1036,9 @@ fn create_one(engine: &Engine, app: &AppState, index: usize, item: Value) -> Bat
     let outcome = charge_element(app).and_then(|()| {
         let create: TaskCreate = serde_json::from_value(item)
             .map_err(|error| ApiError::unprocessable(ErrorCode::InvalidField, error.to_string()))?;
-        let config = engine
-            .config
-            .read()
-            .map_err(|_| ApiError::internal("读取生效配置失败"))?;
-        let (request, profile) = validate_create(create, &config)?;
+        let (request, profile) = validate_create(create)?;
         let request = validate_request(request)?;
+        let request = attach_media(engine, request)?;
         engine
             .create_draft(request, profile.as_deref())
             .map_err(ApiError::from)

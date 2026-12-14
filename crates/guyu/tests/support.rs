@@ -147,7 +147,9 @@ pub fn task_request(title: &str) -> TaskRequest {
     TaskRequest {
         title: title.into(),
         episodes: Vec::new(),
-        kind: MediaKind::Anime,
+        kind: MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
         decision_strategy: None,
         share_url: None,
         decision_params: None,

@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use gpui_kit::base::animation::Lerp;
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Styled as _, Window,
+    Animation, AnimationExt as _, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
     base::{Transition, transition},
-    div,
+    div, linear_color_stop, linear_gradient,
     prelude::FluentBuilder as _,
     px,
 };
@@ -39,7 +40,9 @@ pub fn render(
         .iter()
         .filter(|media| media.needs_filling())
         .collect();
-    let featured = featured_media(app);
+    let featured = app.hero_media();
+    let hero_count = app.hero_candidates().len();
+    let hero_index = app.hero_index.min(hero_count.saturating_sub(1));
 
     if app.bootstrap_data {
         return div()
@@ -63,22 +66,83 @@ pub fn render(
 
     let hero = featured.map(|media| {
         let featured_id = media.id.clone();
-        let season = media.first_season();
+        let controls = (hero_count > 1).then(|| hero_controls(hero_index, hero_count, app, cx));
+        // 背景大图铺满主视觉，上面压一层从左到右的深色渐变：
+        // 文字在左侧，右侧留出画面，既用上了 TMDb 的 backdrop，也不牺牲可读性。
+        let backdrop = media.backdrop_url.clone();
+        // 轮播时上一张垫在下面，新图 260ms 淡入：两张图交叉，中间不露底色。
+        let previous_backdrop = app.hero_previous_backdrop.clone();
+        let hero_index = app.hero_index;
+        let scrim = linear_gradient(
+            90.,
+            linear_color_stop(colors.background.alpha(0.96), 0.),
+            linear_color_stop(colors.background.alpha(0.55), 1.),
+        );
+        // 主视觉要显示最新一季的进度：用第一季会把「第 4 季更新到 19 集」写成
+        // 「更新至第 20 集」，因为第一季早就播完了。
+        let season = media.seasons.last();
         let aired = season.map(|season| season.aired.len()).unwrap_or(0);
         let library = media.library_total();
 
         div()
+            .id("studio-hero")
             .relative()
             .min_h(px(420.))
             .flex()
             .items_end()
             .p(px(40.))
             .bg(colors.surface)
+            // 悬停时暂停自动轮播：用户正在读简介，不该被切走。
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.hero_hovered != *hovered {
+                    this.hero_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .when_some(previous_backdrop, |hero, url| {
+                hero.child(
+                    gpui_kit::img(url)
+                        .absolute()
+                        .inset_0()
+                        .w_full()
+                        .h_full()
+                        .object_fit(gpui_kit::ObjectFit::Cover),
+                )
+            })
+            .when_some(backdrop, |hero, url| {
+                hero.child(
+                    gpui_kit::img(url)
+                        .absolute()
+                        .inset_0()
+                        .w_full()
+                        .h_full()
+                        .object_fit(gpui_kit::ObjectFit::Cover)
+                        // 420ms 交叉淡入：260ms 在 60fps 下只有十几帧，观感仍偏硬。
+                        .with_animation(
+                            format!("hero-backdrop-{hero_index}"),
+                            Animation::new(Duration::from_millis(420))
+                                .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                            |image, progress| {
+                                image
+                                    .opacity(progress)
+                                    .object_fit(gpui_kit::ObjectFit::Cover)
+                            },
+                        ),
+                )
+            })
+            .child(div().absolute().inset_0().bg(scrim))
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap(px(32.))
+                    // 文字与海报跟着换：淡入 + 轻微上移，和背景图同步但不抢戏。
+                    .with_animation(
+                        format!("hero-content-{hero_index}"),
+                        Animation::new(Duration::from_millis(220))
+                            .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                        |content, progress| content.opacity(progress).mt(px(6. * (1. - progress))),
+                    )
                     .child(
                         PosterTile::new(media.title.clone(), 180.)
                             .radius(16.)
@@ -156,11 +220,15 @@ pub fn render(
                             ),
                     ),
             )
+            .children(controls)
     });
 
     div()
         .flex()
         .flex_col()
+        // 预热所有候选作品的背景图：远程图片要下载，若等到切换那一刻才加载，
+        // 260ms 的淡入会在图片到位之前就播完，用户看到的仍是一次硬切。
+        .child(prefetch_backdrops(app))
         .children(hero)
         .child(
             div()
@@ -208,12 +276,89 @@ fn section(title: &str, count: String, content: impl IntoElement) -> impl IntoEl
         .child(content)
 }
 
-fn featured_media(app: &StudioApp) -> Option<&Media> {
-    app.runs
-        .iter()
-        .find(|run| run.status.is_terminal())
-        .and_then(|run| app.media(&run.media_id))
-        .or_else(|| app.media.first())
+/// 把候选作品的背景图提前加载好。
+///
+/// 用一个零尺寸、裁切掉的图层承载：GPUI 的图片缓存按 URL 记，布局过就会下载，
+/// 真正展示时直接从缓存取，淡入才看得见。零尺寸保证它既不影响布局，也不参与命中测试。
+fn prefetch_backdrops(app: &StudioApp) -> gpui_kit::AnyElement {
+    div()
+        .w(px(0.))
+        .h(px(0.))
+        .overflow_hidden()
+        .children(
+            app.hero_candidates()
+                .iter()
+                .filter_map(|media| media.backdrop_url.clone())
+                .map(|url| gpui_kit::img(url).w(px(1.)).h(px(1.))),
+        )
+        .into_any_element()
+}
+
+/// 主视觉右下角的轮播控件：上一部 / 下一部 + 圆点。
+///
+/// 只做手动切换：自动轮播会在用户读简介时换片，也让「当前是哪一部」变得不可预期；
+/// 圆点直接用作品标题做可访问名，读屏能听出点的是哪一部。
+fn hero_controls(
+    index: usize,
+    count: usize,
+    app: &StudioApp,
+    cx: &mut Context<StudioApp>,
+) -> gpui_kit::AnyElement {
+    let theme = cx.guyu_theme();
+    let colors = theme.tokens.colors;
+
+    div()
+        .absolute()
+        .right(px(40.))
+        .bottom(px(40.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            Button::new("hero-prev")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Small)
+                .label("上一部")
+                .accessibility_label("上一部作品")
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_hero(-1, cx))),
+        )
+        .child(
+            div().flex().items_center().gap(px(6.)).children(
+                app.hero_candidates()
+                    .iter()
+                    .enumerate()
+                    .map(|(dot, media)| {
+                        let selected = dot == index;
+                        let title = media.title.clone();
+                        Button::new(format!("hero-dot-{dot}"))
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::XSmall)
+                            .selected(selected)
+                            .label("●")
+                            .accessibility_label(if selected {
+                                format!("{title}，当前")
+                            } else {
+                                title
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_hero(dot, cx)))
+                    }),
+            ),
+        )
+        .child(
+            Button::new("hero-next")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Small)
+                .label("下一部")
+                .accessibility_label("下一部作品")
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_hero(1, cx))),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(colors.muted_foreground)
+                .child(format!("{}/{}", index + 1, count)),
+        )
+        .into_any_element()
 }
 
 fn follow_strip(
@@ -338,7 +483,9 @@ fn fill_strip(
         .flex_wrap()
         .gap(px(10.))
         .children(filling.iter().map(|media| {
-            let season = media.first_season();
+            // 主视觉要显示最新一季的进度：用第一季会把「第 4 季更新到 19 集」写成
+            // 「更新至第 20 集」，因为第一季早就播完了。
+            let season = media.seasons.last();
             let missing = season.map(|season| season.missing().len()).unwrap_or(0);
             let failed = season.map(|season| season.failed_count()).unwrap_or(0);
             let note = if failed > 0 {
@@ -422,7 +569,9 @@ fn poster_wall(
         .flex_wrap()
         .gap(px(20.))
         .children(media.iter().map(|media| {
-            let season = media.first_season();
+            // 主视觉要显示最新一季的进度：用第一季会把「第 4 季更新到 19 集」写成
+            // 「更新至第 20 集」，因为第一季早就播完了。
+            let season = media.seasons.last();
             let progress = season
                 .map(|season| {
                     if season.aired.is_empty() {

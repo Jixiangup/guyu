@@ -329,9 +329,10 @@ fn partial_task_keeps_each_episode_error() {
 
     let document = TaskDocument {
         id: "42".to_string(),
+        media_id: None,
         title: "凡人修仙传".to_string(),
         episodes: vec![1, 2, 3, 4, 5],
-        kind: MediaKind::Tv,
+        kind: MediaKind::Series,
         profile: "远程".to_string(),
         status: RunStatus::Partial,
         step: Some(TaskStepView {

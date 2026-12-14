@@ -96,7 +96,7 @@ pub fn render(
                             let media_title = app
                                 .media(&run.media_id)
                                 .map(|media| media.title.clone())
-                                .unwrap_or_default();
+                                .unwrap_or_else(|| run.title.clone());
                             let run_id = run.id.clone();
                             let hover_id = run.id.clone();
                             let app_entity = cx.entity();
@@ -170,7 +170,7 @@ pub fn render(
             let title = app
                 .media(&run.media_id)
                 .map(|media| media.title.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| run.title.clone());
             let run_id = run.id.clone();
             let hover_id = run.id.clone();
             let app_entity = cx.entity();

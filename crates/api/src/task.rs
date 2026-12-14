@@ -7,37 +7,64 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::ErrorObject;
 
 /// 媒体类型
+///
+/// 只描述作品的结构：有没有季和集。动画、综艺这类题材不是结构，放在
+/// [`Category`] 里，由元数据源的类型标签派生。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
-    /// 电视剧。
-    Tv,
+    /// 剧集：有季与集。
+    Series,
     /// 电影。
     Movie,
-    /// 动画。
-    Anime,
-    /// 综艺。
-    Variety,
 }
 
 impl MediaKind {
     /// 返回此值的 JSON 字符串拼写。
     pub fn as_str(&self) -> &'static str {
         match self {
-            MediaKind::Tv => "tv",
+            MediaKind::Series => "series",
             MediaKind::Movie => "movie",
-            MediaKind::Anime => "anime",
-            MediaKind::Variety => "variety",
         }
     }
 
     /// 与 [`MediaKind::as_str`] 互逆；未知字符串返回 `None`。
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "tv" => Some(MediaKind::Tv),
+            "series" => Some(MediaKind::Series),
             "movie" => Some(MediaKind::Movie),
-            "anime" => Some(MediaKind::Anime),
-            "variety" => Some(MediaKind::Variety),
+            _ => None,
+        }
+    }
+}
+
+/// 作品分类。
+///
+/// 由元数据源的类型标签派生（例如 TMDb 的动画、真人秀），不参与结构判断，
+/// 也不接受用户输入。没有对应标签时为空。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    /// 动画。
+    Animation,
+    /// 综艺。
+    Variety,
+}
+
+impl Category {
+    /// 返回此值的 JSON 字符串拼写。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Category::Animation => "animation",
+            Category::Variety => "variety",
+        }
+    }
+
+    /// 与 [`Category::as_str`] 互逆；未知字符串返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "animation" => Some(Category::Animation),
+            "variety" => Some(Category::Variety),
             _ => None,
         }
     }
@@ -276,9 +303,12 @@ pub struct TaskMetadata {
     /// 数据源名称，例如 `tmdb`。没有结果时省略。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    /// 数据源里的稳定媒体 ID。没有结果时省略。
+    /// 数据源里这部作品自己的 ID。没有结果时省略。
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub media_id: String,
+    pub external_id: String,
+    /// 作品结构类型；查询失败时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MediaKind>,
     /// 数据源里匹配到的标题。没有结果时省略。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub matched_title: String,
@@ -303,6 +333,9 @@ pub struct TaskMetadata {
     /// 已播出的全部集号，升序。电影为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aired: Vec<u32>,
+    /// 作品分类，由元数据源的类型标签派生。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<Category>,
     /// 可恢复失败的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -499,6 +532,9 @@ pub struct TaskStepView {
 pub struct TaskDocument {
     /// 任务 ID。
     pub id: String,
+    /// 任务所属媒体；按片名临时建的任务没有媒体归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
     /// 任务标题。
     pub title: String,
     /// 指定的集号，未指定时省略。
@@ -620,6 +656,9 @@ impl TaskEvent {
 pub struct TaskRow {
     /// 宿主分配的任务 ID。
     pub id: String,
+    /// 任务所属媒体；按片名临时建的任务没有媒体归属。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
     /// 任务标题。
     pub title: String,
     /// 任务目标集号集合。没有指定集号时宿主省略此字段。
@@ -718,7 +757,11 @@ impl TaskRow {
 /// 创建任务的请求。新建的任务一律是草稿，不会立即入队。
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CreateTaskRequest {
-    /// 用户填写的片名。
+    /// 把任务挂到已有媒体上。指定后由宿主补齐片名与类型，`title` 可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<String>,
+    /// 用户填写的片名。没有 `media_id` 时必填。
+    #[serde(default)]
     pub title: String,
     /// 媒体类型；缺省时由宿主按片名推断。
     #[serde(default, skip_serializing_if = "Option::is_none")]

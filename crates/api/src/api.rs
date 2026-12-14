@@ -31,8 +31,8 @@ pub use extension::{
     ManifestError, Profile, ProfileError, ProfileStep, authorize, resolve_config, validate_grant,
 };
 pub use media::{
-    AiringInfo, AiringStatus, CastMember, MediaList, MediaRecord, MetadataPreviewRequest,
-    SeasonRecord,
+    AddMediaRequest, AiringInfo, AiringStatus, CastMember, MediaFound, MediaRecord, MediaRef,
+    MediaSource, SeasonRecord, SourceSeason,
 };
 pub use response::{
     ActionResult, ConfigPatch, ConfigService, ConfigTestRequest, ConfigTestResponse, ConfigView,
@@ -42,8 +42,8 @@ pub use response::{
 pub use store::{InstallRequest, InstallResult, StoreArtifact, StoreExtension, StoreVersion};
 pub use task::{
     BatchItemResult, BatchResult, BatchSummary, BatchUpdateFields, BatchUpdateItem, Candidate,
-    CandidateAttempt, CreateTaskRequest, EpisodeItem, ItemStatus, MediaKind, MetadataStatus,
-    RunStatus, ScheduleStatus, StatusParseError, TaskActions, TaskDocument, TaskEvent,
-    TaskMetadata, TaskRow, TaskStepView, TransferDirection, TransferInfo, TransferPhase,
+    CandidateAttempt, Category, CreateTaskRequest, EpisodeItem, ItemStatus, MediaKind,
+    MetadataStatus, RunStatus, ScheduleStatus, StatusParseError, TaskActions, TaskDocument,
+    TaskEvent, TaskMetadata, TaskRow, TaskStepView, TransferDirection, TransferInfo, TransferPhase,
     UpdateTaskRequest,
 };
