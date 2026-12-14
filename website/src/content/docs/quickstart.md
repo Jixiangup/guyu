@@ -4,10 +4,13 @@ description: 装工具链、构建扩展、跑通 doctor，再用自己的凭据
 group: 入门
 groupOrder: 1
 order: 2
-updated: 2026.12.07
+updated: 2026.12.14
 ---
 
 目标：把仓库跑起来，看到 `doctor` 报告 10 个扩展加载成功，然后用自己的凭据发一次点播。
+
+> [!WARNING]
+> 这一版把「任务」视角改成了「媒体」视角：媒体有宿主自己生成的主键，数据源身份是 `(source, kind, external_id)`；作品类型只剩 `series` 与 `movie`，动画、综艺改为元数据派生的 `categories`；搜索、加入媒体库和点播分成独立接口。持久化格式随之改变，**不提供旧状态库迁移**：升级前停掉宿主并备份 `state/`，再按新格式重建（删除旧的 `state/guyu.db` 让宿主重新创建）。旧任务与片库记录不会自动带过来，需要重新加入媒体库并重新提交点播。
 
 ## 0. 前置条件
 
@@ -108,7 +111,7 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 203 --strategy auto
 on-demand <剧名> [集号或区间，如 203 / 1-5]
   --strategy <user-choice|auto|ai>   覆盖方案中的决策步骤
   --link <分享链接>                  跳过搜索，直接处理这个链接
-  --kind <tv|movie|anime|variety>    媒体类型，缺省由 server 按 ANIME_TITLES 判断
+  --kind <series|movie>              结构类型，缺省按 series 处理
   --url <server 地址>                缺省用 GUYU_LISTEN_ADDR
 ```
 
@@ -125,6 +128,8 @@ curl -s -X POST http://127.0.0.1:5266/api/v1/tasks \
 # 查询任务（把 42 换成上一步返回的 id）
 curl -s -H "Authorization: Bearer $GUYU_API_KEY" http://127.0.0.1:5266/api/v1/tasks/42
 ```
+
+控制台的流程与直接用 CLI 略有不同：先在搜索台把作品加入媒体库，再在作品详情里选季选集点播。直接调 HTTP 时也可以走这条两步路径，用 `GET /api/v1/media/search` 搜作品、`POST /api/v1/media` 加入，建任务时带 `media_id` 即可。 [接入方开发指南](/docs/integration/#2-媒体库与点播任务)
 
 缺少 token 或 token 不对返回 401。任务能否一路走到 `done` 取决于第 4 节的凭据与能力批准，扩展调用被拒时可从任务查询失败原因。事件订阅、Webhook、幂等与错误处理见[接入方开发指南](/docs/integration/)，全部接口见 [API 参考](/api/)。
 

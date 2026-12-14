@@ -4,7 +4,7 @@ description: 宿主与扩展的配置字段、默认值，以及怎样批准扩�
 group: 使用
 groupOrder: 2
 order: 1
-updated: 2026.12.09
+updated: 2026.12.14
 ---
 
 宿主配置优先读取进程环境变量，其次是 SQLite 保存值、当前工作目录的 `.env`（模板见 `.env.example`）和内置默认值。扩展配置由各自的 manifest 声明。官方扩展优先使用扩展配置 API 保存的值，再回退到原有的宿主设置与环境变量。
@@ -25,7 +25,7 @@ updated: 2026.12.09
 | `OPENLIST_URL` | `downloader-openlist`、`publisher-openlist` | 空 | OpenList 地址，如 `http://192.0.2.10:5244` |
 | `OPENLIST_TOKEN` | `downloader-openlist`、`publisher-openlist` | 空 | OpenList 的 API 令牌（网页「设置 → 其它」里）；未开启认证的实例留空即可 |
 | `OPENLIST_ROOT` | `downloader-openlist` | 空（示例 `/quark-tv`） | OpenList 里夸克网盘挂载点的路径（左侧挂载名）。转存的文件在夸克网盘根下的 `guyu-staging` 里，宿主用它拼「挂载点 + 云内路径」去列目录和下载 |
-| `TMDB_API_KEY` | `metadata-tmdb` | 空 | TMDb 的 v3 API Key 或 v4 读取令牌；补全缺集（不带集号的 tv/anime 任务）必需 |
+| `TMDB_API_KEY` | `metadata-tmdb` | 空 | TMDb 的 v3 API Key 或 v4 读取令牌；按片名搜索作品、加入媒体库与补全缺集（不带集号的 `series` 任务）必需 |
 | `TMDB_BASE_URL` | `metadata-tmdb` | `https://api.themoviedb.org` | 可改成镜像或代理地址 |
 | `TMDB_LANGUAGE` | `metadata-tmdb` | `zh-CN` | 元数据语言 |
 | `GUYU_COMPLETE_LIMIT` | 宿主 | `10` | 一次补全任务最多补几集（1 到 100）；每集约 1 到 2 GB，缺得多就多提交几次 |
@@ -39,13 +39,14 @@ updated: 2026.12.09
 | `GUYU_WEBHOOK_URL` | 宿主 | 空 | 事件推送的目标地址，可选；必须和 `GUYU_WEBHOOK_SECRET` 同时配置 |
 | `GUYU_WEBHOOK_SECRET` | 宿主 | 空 | Webhook 签名密钥，可选；必须和 `GUYU_WEBHOOK_URL` 同时配置 |
 | `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | `decider-ai` | 空 | OpenAI 兼容接口，可选；不填则该扩展只注册不启用 |
-| `ANIME_TITLES` | 宿主 | 空 | 逗号分隔的片名，建任务时自动归为 `anime` |
 | `TELEGRAM_BOT_TOKEN` | `telegram-bot` | 空 | Telegram bot 凭据，向 @BotFather 申请；bot **必填** |
 | `TELEGRAM_ADMIN_ID` | `telegram-bot` | 空 | 数字用户 ID，bot 只响应该用户；bot **必填** |
 | `GUYU_URL` | `telegram-bot` | `http://127.0.0.1:5266` | 连接宿主的地址；`guyu-cli` 不用它，跨机器时用 `--url` |
 | `TELEGRAM_PROXY_URL` | `telegram-bot` | 空 | 只用于访问 `api.telegram.org` 的代理；访问宿主始终直连 |
 
 路径与端口通过环境变量或 `.env` 配置。Telegram 的变量由 bot 进程读取。共用同一服务的扩展各自管理配置和批准，例如搜索和校验各自使用 PanSou。
+
+宿主不再提供按片名推断作品类型的配置（`ANIME_TITLES` 已删除）。建任务省略 `kind` 时按 `series` 处理；`kind` 只有 `series`（剧集，有季与集）和 `movie`（电影）两个值。动画、综艺属于题材而不是结构，由元数据扩展从数据源的类型标签派生到 `categories`，不提供手动覆盖。
 
 ## HTTP 服务与事件推送
 

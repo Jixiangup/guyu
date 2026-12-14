@@ -4,10 +4,12 @@ description: 从一条点播命令到 Jellyfin 里能播放，每一步由哪个
 group: 使用
 groupOrder: 2
 order: 3
-updated: 2026.12.07
+updated: 2026.12.14
 ---
 
 宿主按已保存方案的 `steps` 调度扩展。下文以包含搜索、校验、决策、转存、下载、发布和通知的点播方案为例。宿主负责整理路径，省略发布时可以直接整理到本地媒体库。
+
+搜索、加入媒体库和点播是三步：控制台先在搜索台把作品加入媒体库，再在作品详情里选季选集点播；HTTP 也可以直接用 `media_id` 建任务。下面的流水线从点播任务已经开始执行算起。
 
 > 涉及外部服务的操作来自本轮调度重构前 2026.12.07 在真实环境里把「凡人修仙传」第 203 集从搜索跑到 Jellyfin 索引的结果。所用版本：Jellyfin 12.4.0、OpenList 4.x（Quark 驱动）、PanSou 开启认证。下文标了「未实测」的部分没有对着真实服务跑过。
 
@@ -42,7 +44,7 @@ mindmap
       核对云端大小与实际字节数
     整理 宿主
       硬链接或复制到媒体库
-      电视剧 tv/剧名/Season 01
+      剧集 tv/剧名/Season NN
       电影 movies/片名
     发布 publisher-openlist
       宿主与媒体库不在同一台机器时使用
@@ -79,7 +81,7 @@ flowchart TD
 
 | 步骤 | 扩展 | 必需的配置 | 说明 |
 | --- | --- | --- | --- |
-| 补全元数据 | `metadata-tmdb` | `TMDB_API_KEY`（可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`、`GUYU_COMPLETE_LIMIT`） | 只有不带集号的 tv/anime 任务用到；详见 [流程逐步详解](/docs/steps) |
+| 补全元数据 | `metadata-tmdb` | `TMDB_API_KEY`（可选 `TMDB_BASE_URL`、`TMDB_LANGUAGE`、`GUYU_COMPLETE_LIMIT`） | 只有不带集号的 `series` 任务用到；详见 [流程逐步详解](/docs/steps) |
 | 搜索 | `search-pansou` | `PANSOU_BASE_URL`、`PANSOU_USER`、`PANSOU_PASSWORD` | PanSou 开启认证时必填账号密码 |
 | 校验 | `validator-pansou` | 同上 | 先用 PanSou 检测链接，再（指定了集号时）查看分享内容，只留下确实含该集的候选。查看分享不需要账号授权 |
 | 决策 | `decider-auto` 等 | 无（`decider-ai` 需要 `AI_*`） | `--strategy auto` 选第一个候选 |
@@ -102,7 +104,7 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 202 --strategy auto --link 
 CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径；它只负责提交和跟踪，流水线在 server 进程里执行。
 
 - `--link` 跳过搜索，直接用你指定的分享。不带它时走完整的搜索 → 校验 → 决策。
-- 集号用分享里文件名的编号（本例的文件名是 `…S01E202…`，是跨季累计编号）。
+- 集号是任务目标季内的编号（本例没传 `season`，按第 1 季处理，分享里是 `…S01E202…`）。
 - 成功时 `./media/tv/凡人修仙传/Season 01/凡人修仙传 S01E202.mp4` 会出现。
 
 预期日志依次是：`转存完成` → `OpenList 已下载 … 字节` → `已触发 Jellyfin 库扫描`。
@@ -124,7 +126,7 @@ CLI 走的是 `POST /api/v1/tasks`，和 curl、聊天 bot 完全同一条路径
 
 - **集号要写出来才会按内容过滤**：命令里带集号时，`validator-pansou` 会查看分享内容并剔除不含该集的候选；不带集号（补缺集）时不做这一步。查看次数有上限（最多 15 个分享、命中 4 个就停），所以搜索结果特别多时只有靠前的候选会被检查。
 - **`decider-auto` 仍然只选排序第一的候选**，不会在转存失败后自动换下一个。
-- **集号编号方式**：分享里常见两种，`S01E203`（跨季累计）和按季编号。目前只按文件名里的数字匹配，不做换算。
+- **集号编号方式**：分享里常见两种，`S01E203`（第一季累计）和按季编号。目前只按文件名里的季与集号匹配，不做跨季换算；文件名里的季与任务目标季不一致时整理会失败。
 - **只处理夸克**：`search-pansou` 只保留夸克候选，因为现在唯一的转存扩展是 `transfer-quark`。
 - **Jellyfin 的元数据依赖出网**：Jellyfin 从 TMDb 取简介和海报，所在主机没有出网时条目只有文件名，扫描还会被超时拖慢。给容器配代理即可，代理进程若跑在别的机器上，那台机器关机就会让元数据刷新重新失败。
 - **浏览器播放 4K HEVC 会走转码**：浏览器通常只直通 H.264，Jellyfin 对这类文件返回「不能直接播放、可以转码」；没有硬件加速时转码走 CPU，较慢。
@@ -156,7 +158,7 @@ OpenList 容器以非 root 用户（uid 1001）运行，所以媒体目录的属
 | `OpenList 拒绝写入 …` | `PUBLISH_OPENLIST_ROOT` 对应的存储不可写（常见是目录属主不是容器用户），或路径不是 Local 存储 | 在 OpenList 里确认该存储可写、挂载路径一致，并检查目录属主 |
 | `OpenList 挂载目录下未找到文件` | 目录缓存未刷新、`OPENLIST_ROOT` 与挂载路径不一致 | 确认挂载路径，再重试；扩展会逐层刷新并重试 |
 | `授权已失效，请重新授权` | refresh token 失效或被解绑 | 在扩展页面重新点「开始授权」→「完成授权」；OpenList 里 Quark 存储的授权是另一套，需要时单独更新 |
-| `媒体库未索引到目标文件` | Jellyfin 看不到成品：没配置发布，或发布目标不是 Jellyfin 的媒体根；或 Jellyfin 里没有对应媒体库 | 配好 `PUBLISH_OPENLIST_ROOT`，或让 `MEDIA_ROOT` 就是 Jellyfin 的媒体根；确认 Jellyfin 里有 `tv/` 对应的库 |
+| `媒体库未索引到目标文件` | Jellyfin 看不到成品：没配置发布，或发布目标不是 Jellyfin 的媒体根；或 Jellyfin 里没有对应媒体库 | 配好 `PUBLISH_OPENLIST_ROOT`，或让 `MEDIA_ROOT` 就是 Jellyfin 的媒体根；确认 Jellyfin 里有 `tv/` 与 `movies/` 对应的库 |
 | Jellyfin 播放时报「无法找到有效的媒体源」 | 条目的媒体流为空：文件在 Jellyfin 探测时还没写完整，探测结果被缓存了 | 对该条目做一次完整刷新：`POST /Items/{id}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true`，或在 Jellyfin 界面里「刷新元数据 → 替换所有元数据」。之后 `MediaSources` 里应有 `Video`、`Audio` 流 |
 | Jellyfin 里没有简介、海报，`ProviderIds` 为空 | Jellyfin 所在主机访问不了 TMDb（`api.themoviedb.org` 超时），日志里是 `TmdbClientManager.EnsureClientConfigAsync` 的 HttpClient 异常。每次扫描还会因此拖到一两分钟 | 给 Jellyfin 容器配 `HTTP_PROXY` / `HTTPS_PROXY`（compose 的 `environment`，`NO_PROXY` 写 `localhost,127.0.0.1,::1`），重建容器后对条目做一次完整刷新，并把媒体库的元数据语言设为 `zh`、国家设为 `CN`。已在真实环境验证：TMDb 的简介、海报、集标题都能取到。也可以由 guyu 在整理阶段生成 NFO，**未实现** |
 | Jellyfin 返回 401 | Key 无效，或用了旧的 `X-Emby-Token` 头 | 重新生成 Key；扩展已改用 `Authorization: MediaBrowser Token` |

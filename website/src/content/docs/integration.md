@@ -5,7 +5,7 @@ group: 扩展
 groupOrder: 3
 order: 2
 version: API 0.1.0-draft
-updated: 2026.12.08
+updated: 2026.12.14
 ---
 
 谷雨的宿主只做编排和 HTTP 服务，**不内置任何聊天平台**。Telegram bot、社区前端、脚本都是外部客户端进程，通过同一套 HTTP 接口接入：入站走 HTTP，出站事件走 WebSocket（主）、SSE（备）、Webhook（可选），轮询兜底。字段与状态码的权威来源是 [API 参考](/api/)，本文讲怎么把它们组合起来用。
@@ -63,19 +63,83 @@ curl -i "$GUYU_URL/api/v1/tasks"
 # {"error":{"code":"unauthorized","message":"..."}}
 ```
 
-## 2. 保存草稿、补充元数据、开始任务
+## 2. 媒体库与点播任务
 
-`POST /api/v1/tasks` 创建的是**草稿**（`status: draft`）：立即返回 201、`Location` 和稳定任务 ID，但不会入队，也不会唤醒 worker。宿主会在后台用已激活的 metadata 扩展查询真实媒体元数据（海报、年份、简介、匹配标题），结果随时可通过 `GET /api/v1/tasks/{id}` 的 `metadata` 字段读取，状态可能是 `loading` / `matched` / `no_match` / `no_extension` / `failed`。
+这一版把「任务」和「媒体」拆开了。媒体是片库里的作品，有宿主生成的主键（形如 `med_...`）；任务是一次点播的执行记录，同一部作品可以反复点播。数据源身份是 `(source, kind, external_id)`，例如 `("tmdb", "series", "87007")`，只出现在搜索与加入接口里，不属于媒体主键。
 
-草稿可以改参数（`PATCH /api/v1/tasks/{id}`，只允许草稿），改完调用 `POST /api/v1/tasks/{id}/start` 显式入队。执行校验在开始时进行：`title`（非空，最多 200 个字符）必填；`kind` 可省略、由宿主按 `ANIME_TITLES` 推断；`episodes` 是目标集号集合（单集 `[100]`，多集 `[100,101]`），集号范围 0 到 9999，超出返回 422 `episode_out_of_range`，宿主统一排序去重；省略或传 `[]` 都表示未指定集号，`tv`/`anime` 不传集号就是补全任务，没有 metadata 扩展时开始返回 422 `episode_required`；指定集号但都**已在媒体库**时开始返回 409 `episode_exists`，草稿保留，带 `"force": true` 才会重新下载替换。未知字段返回 400 `invalid_field`。
+产品流程是两步：**先加入媒体库，再在作品详情里选季选集点播**。搜索结果一行一部作品，不按季展开；季在作品详情里。片库也不是任务聚合出来的：删掉任务，作品仍在。
+
+> [!WARNING]
+> 这是 pre-1.0 的破坏性变更：`POST /api/v1/metadata/preview` 已删除，`GET /api/v1/media` 改为游标分页，任务请求与持久化格式也变了。旧客户端要改用下面的媒体接口；旧状态库不能直接沿用，升级时停掉宿主、备份 `state/` 后按新格式重建。
+
+### 2.1 搜索并加入媒体库
+
+在数据源（例如 TMDb）里按片名搜作品。`query` 必填；`kind` 可选，传 `series` 或 `movie`，省略时两种都搜。翻页把响应里的 `next_cursor` 原样填进下一次的 `cursor`：
 
 ```sh
-# 1) 保存草稿
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
+  "$GUYU_URL/api/v1/media/search?query=凡人修仙传"
+
+# 只看电影
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
+  "$GUYU_URL/api/v1/media/search?query=凡人修仙传&kind=movie"
+```
+
+返回 `{items, limit, cursor, next_cursor}`，每项是数据源里的一部作品：
+
+```json
+{"items":[{"media":{"source":"tmdb","kind":"series","external_id":"87007"},
+  "title":"凡人修仙传","year":2020,
+  "poster_url":"https://image.tmdb.org/t/p/w500/example.jpg",
+  "categories":["animation"]}],
+ "limit":20,"cursor":null,"next_cursor":null}
+```
+
+`media_id` 只在这部作品**已经加入媒体库**时出现，客户端据此显示「已加入」。这些结果是数据源的事实，不会落库。
+
+读一部作品的详情（含全部分季）。`kind` 必须显式给出：同一数据源的剧集与电影是两套 ID 空间。
+
+```sh
+curl -s -H "Authorization: Bearer $GUYU_API_KEY" \
+  "$GUYU_URL/api/v1/media/sources/tmdb/series/87007"
+```
+
+返回 `title`、`overview`、`poster_url`、`categories` 与 `seasons`；每季有 `number`、`episode_count`、`air_date`，电影没有季。作品已经在库时还会带 `media_id`。
+
+加入媒体库：
+
+```sh
+curl -i -X POST "$GUYU_URL/api/v1/media" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"source":"tmdb","kind":"series","external_id":"87007"}'
+```
+
+- 首次加入返回 201，`Location: /api/v1/media/med_...`，响应体是媒体记录；重复加入同一部作品返回 200 和同一条记录，不会产生第二条。
+- 数据源里没有这部作品返回 404 `media_not_found`，数据源不可用返回 502 `upstream_unavailable`；宿主没有可用的元数据扩展时，搜索、加入与详情都返回 503 `upstream_unavailable`（缺的是能力，不是资源）。
+- 片库列表按标题升序、游标分页：`GET /api/v1/media?limit=20`，把 `next_cursor` 填进 `cursor` 翻下一页；`GET /api/v1/media/{media_id}` 读单部详情。
+
+### 2.2 保存草稿、补充元数据、开始任务
+
+`POST /api/v1/tasks` 创建的是**草稿**（`status: draft`）：立即返回 201、`Location` 和稳定任务 ID，但不会入队，也不会唤醒 worker。宿主会在后台用已激活的 metadata 扩展查询真实媒体元数据（海报、年份、简介、匹配标题、季与分类），结果随时可通过 `GET /api/v1/tasks/{id}` 的 `metadata` 字段读取，状态可能是 `loading` / `matched` / `no_match` / `no_extension` / `failed`；派生出的 `categories` 也在里面。
+
+带上 `media_id` 时，任务挂到库里那部作品上：宿主补齐 `title` 与 `kind`、继承 `categories`，请求里的 `title` 可以省略（传了也会以媒体记录为准）；媒体不存在返回 404 `media_not_found`。不带 `media_id` 时 `title` 必填，宿主按片名临时匹配，适合还没加入媒体库的一次性任务。
+
+草稿可以改参数（`PATCH /api/v1/tasks/{id}`，只允许草稿），改完调用 `POST /api/v1/tasks/{id}/start` 显式入队。执行校验在开始时进行：`kind` 只有 `series`（剧集）和 `movie`（电影），省略时按 `series` 处理；动画、综艺是元数据派生的 `categories`，不能手动指定。`season` 是目标季（1 到 99），省略时先按片名末尾的「第 X 季 / Season X」推断，再缺省为第 1 季；`episodes` 是这一季内的目标集号集合（单集 `[100]`，多集 `[100,101]`），范围 0 到 9999，超出返回 422 `episode_out_of_range`，宿主统一排序去重；省略或传 `[]` 都表示未指定集号，`series` 不传集号就是补全任务，没有 metadata 扩展时开始返回 422 `episode_required`；`movie` 不需要集号。指定集号但都**已在媒体库**时开始返回 409 `episode_exists`，草稿保留，带 `"force": true` 才会重新下载替换。未知字段返回 400 `invalid_field`。
+
+```sh
+# 1) 保存草稿：挂到已加入的媒体上，宿主补齐 title 与 kind
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
-  -d '{"title":"凡人修仙传","kind":"anime","episodes":[203]}'
+  -d '{"media_id":"med_01h8xample","season":2,"episodes":[203]}'
+
+# 不带 media_id 时按片名临时匹配，title 必填
+curl -i -X POST "$GUYU_URL/api/v1/tasks" \
+  -H "Authorization: Bearer $GUYU_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"凡人修仙传","episodes":[203]}'
 
 # 2) 等待/确认元数据后开始任务（重复调用只会入队一次）
 curl -i -X POST "$GUYU_URL/api/v1/tasks/42/start" \
@@ -88,7 +152,8 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks/42/start" \
 HTTP/1.1 201 Created
 location: /api/v1/tasks/42
 
-{"id":"42","title":"凡人修仙传","episodes":[203],"kind":"anime","status":"draft","progress":0,
+{"id":"42","title":"凡人修仙传","media_id":"med_01h8xample","season":2,
+ "episodes":[203],"kind":"series","status":"draft","progress":0,
  "actions":{"edit":true,"start":true,"copy":true},
  "metadata":{"status":"loading"},
  "created_at":1796630700000,"updated_at":1796630700000}
@@ -144,7 +209,7 @@ done
 curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"title":"凡人修仙传","kind":"anime","episodes":[1,2,3]}'
+  -d '{"media_id":"med_01h8xample","season":1,"episodes":[1,2,3]}'
 ```
 
 草稿和开始响应都只有任务 ID。开始后任务的 `items` 分别记录每集状态与失败原因。客户端可用 `guyu-core` 的 `EpisodeSet` 解析 `1-5`、`1-3,7` 等输入。
@@ -450,7 +515,7 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
   -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 6f1c1d0e-8b43-4c3e-9a57-0d2b1c3e4f50" \
-  -d '{"title":"凡人修仙传","kind":"anime","episodes":[203]}'
+  -d '{"media_id":"med_01h8xample","season":1,"episodes":[203]}'
 # 第二次：HTTP/1.1 201 Created，idempotent-replayed: true
 ```
 
@@ -465,8 +530,9 @@ curl -i -X POST "$GUYU_URL/api/v1/tasks" \
 | `invalid_json` / `invalid_field` / `missing_field` | 400 / 422 | 请求本身有问题，修正后再发，不要重试 |
 | `invalid_cursor` | 400 | 丢掉游标，从首页重新翻页 |
 | `episode_out_of_range` | 422 | `episodes` 里的集号必须在 0 到 9999 |
-| `episode_required` | 422 | tv/anime 没有指定集号，且没有安装 metadata 扩展，无法补全 |
+| `episode_required` | 422 | `series` 没有指定集号，且没有安装 metadata 扩展，无法补全 |
 | `episode_exists` | 409 | 指定集号的剧集任务，该集已在媒体库；带 `"force": true` 可强制重新下载替换 |
+| `media_not_found` | 404 | 媒体不在片库里（或数据源里没有这部作品）。先搜索并 `POST /api/v1/media` 加入 |
 | `payload_too_large` | 413 | 请求体超过 1 MiB，拆分请求 |
 | `task_not_found` / `candidate_not_found` / `webhook_not_found` | 404 | 资源不存在，不要重试 |
 | `task_finished` / `task_not_failed` / `task_not_deciding` | 409 | 任务状态不允许，读一次任务最新状态再决定 |
@@ -542,7 +608,7 @@ curl -s -H "Authorization: Bearer $GUYU_API_KEY" "$GUYU_URL/api/v1/config"
 # 改：局部更新，写空值删除对应条目
 curl -s -X PATCH -H "Authorization: Bearer $GUYU_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"values":{"ANIME_TITLES":"凡人修仙传"}}' \
+  -d '{"values":{"GUYU_COMPLETE_LIMIT":20}}' \
   "$GUYU_URL/api/v1/config"
 ```
 
@@ -579,6 +645,7 @@ curl -s -X POST -H "Authorization: Bearer $GUYU_API_KEY" \
 
 - [ ] `curl $GUYU_URL/healthz` 返回 `{"status":"ok"}`
 - [ ] 不带 Key 的请求返回 401，带 Key 的返回 200
+- [ ] `GET /api/v1/media/search?query=...` 能搜到作品，`POST /api/v1/media` 首次 201、重复调用 200
 - [ ] 创建任务返回 201，同一个 `Idempotency-Key` 重发返回 `Idempotent-Replayed: true`
 - [ ] WebSocket 连上后先收到快照，再收到增量
 - [ ] 手动断开网络再恢复，客户端自动重连，并且重复事件没有造成重复处理

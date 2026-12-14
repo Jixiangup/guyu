@@ -4,7 +4,7 @@ description: 一个任务从收到请求到 Jellyfin 能播放，每一步调用
 group: 使用
 groupOrder: 2
 order: 4
-updated: 2026.12.08
+updated: 2026.12.14
 ---
 
 这一页回答三个问题：每一步**谁来做**，**调用了什么接口、带了什么参数**，**按什么规则取舍**。总览和配置见 [点播全流程](/docs/pipeline)，接口字段以 [API 参考](/api/) 为准。
@@ -46,14 +46,16 @@ curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
   -H "Authorization: Bearer <GUYU_API_KEY>" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: 5f0c2b1e-0000-4000-8000-000000000001" \
-  -d '{"title":"凡人修仙传","kind":"anime","episodes":[201],"decision_strategy":"auto"}'
+  -d '{"media_id":"med_01h8xample","season":1,"episodes":[201],"decision_strategy":"auto"}'
 ```
 
 | 字段 | 必填 | 规则 |
 | --- | --- | --- |
-| `title` | 是 | 去掉首尾空白后不能为空，最多 200 个字符。它既是搜索关键词，也是媒体库里的剧名目录 |
-| `kind` | 否 | `tv`、`movie`、`anime`。三者决定网盘中转目录名和媒体库目录（见第 8 节）。不填时宿主按 `ANIME_TITLES`（逗号分隔、整串精确匹配）推断：命中为 `anime`，否则 `tv` |
-| `episodes` | `movie` 不需要；`tv`/`anime` 不填或传 `[]` 就是**补全任务**（见第 2 节） | 任务目标集号集合，唯一字段：单集 `[201]`，多集 `[201,202]`。0 到 9999，宿主排序去重；逐个查看分享内容确认覆盖完整目标集 |
+| `media_id` | 否 | 把任务挂到已加入媒体库的作品上。指定后宿主补齐 `title` 与 `kind`，`title` 可以省略；媒体不存在返回 404 `media_not_found` |
+| `title` | 不带 `media_id` 时必填 | 去掉首尾空白后不能为空，最多 200 个字符。它既是搜索关键词，也是媒体库里的剧名目录；带 `media_id` 时以媒体记录为准 |
+| `kind` | 否 | 只有 `series`（剧集，有季与集）和 `movie`（电影）两个值，省略时按 `series` 处理。动画、综艺属于题材，由元数据扩展派生到 `categories`，不能手动指定 |
+| `season` | 否 | 目标季，1 到 99。省略时先按片名末尾的「第 X 季 / Season X」推断，再缺省为第 1 季；`episodes` 是这一季内的集号。电影不需要 |
+| `episodes` | `movie` 不需要；`series` 不填或传 `[]` 就是**补全任务**（见第 2 节） | 任务目标集号集合，唯一字段：单集 `[201]`，多集 `[201,202]`。0 到 9999，宿主排序去重；逐个查看分享内容确认覆盖完整目标集 |
 | `decision_strategy` | 否 | 决策扩展名，`auto` 等价于 `decider-auto`。显式指定时覆盖方案中的决策步骤。交互点选时任务在 `parked` 等待确认（见第 5 节） |
 | `share_url` | 否 | 给了就**跳过搜索**，直接把这个链接当唯一候选，必须是 http 或 https |
 | `decision_params` | 否 | 一个 JSON **字符串**。给决策扩展的参数见第 5 节；补全任务里 `{"tmdb_id": 数字}` 用来指定 TMDb 上的剧 |
@@ -61,6 +63,7 @@ curl -i -X POST "<GUYU_URL>/api/v1/tasks" \
 | `force` | 否 | 开始任务时跳过「这些集已在媒体库」的检查，重新下载替换 |
 
 - 未知字段直接拒绝；字段校验失败返回 `422`，响应体是 `{"error":{"code","message","details","trace_id"}}`。
+- 控制台的路径是先在搜索台加入媒体库，再在作品详情里选季选集点播，建任务时带 `media_id`；直接调 HTTP 时不带 `media_id` 也可以，宿主按 `title` 临时匹配，但匹配范围与结果不如挂到媒体上稳定。
 - 创建成功返回 `201`，`Location: /api/v1/tasks/{id}`，响应体是草稿（`status` 为 `draft`）。草稿不会入队。
 - 宿主随后用已激活的 metadata 扩展异步查询展示元数据；`metadata.status` 区分 `loading`、`matched`、`no_match`、`no_extension`、`failed`，失败可调用 `POST /api/v1/tasks/{id}/metadata/refresh` 重查。
 - 草稿用 `PATCH /api/v1/tasks/{id}` 改执行参数；改完调用 `POST /api/v1/tasks/{id}/start` 才入队。执行校验（补全需要 metadata 扩展、指定集是否都已在媒体库）在开始时进行，失败返回 `422`/`409` 并保留草稿。
@@ -84,14 +87,14 @@ cargo run -p guyu-cli -- on-demand "凡人修仙传" 201 --strategy auto
 | 第二个参数（可选） | 对应 `episodes`（单集或区间） |
 | `--strategy` | 对应 `decision_strategy`；`auto`、`user-choice`、`ai` 分别是 `decider-auto`、`decider-user-choice`、`decider-ai` |
 | `--link` | 对应 `share_url`，跳过搜索 |
-| `--kind` | `tv`、`movie`、`anime`；缺省时不传 `kind`，由 server 按 `.env` 的 `ANIME_TITLES`（逗号分隔、整串精确匹配）判定：命中为 `anime`，否则 `tv` |
+| `--kind` | `series`、`movie`；缺省时不传 `kind`，server 按 `series` 处理 |
 | `--url` | server 地址，缺省用 `GUYU_LISTEN_ADDR`（`0.0.0.0` 换成 `127.0.0.1`） |
 
 令牌和地址都从同一份 `.env` 读取，所以和 server 用同一份配置时不用额外传参。任务到 `done` 退出码为 0；`failed` 或 `partial`、请求被拒（4xx）或连不上 server 时为 1，错误信息直接来自 server 的统一错误结构。
 
-## 2. 补全任务（不带集号的 tv/anime）
+## 2. 补全任务（不带集号的 series）
 
-不填 `episodes` 的 `tv`/`anime` 任务不是「随便找个分享全存下来」，而是**补全**：先弄清这部剧已经播出到第几集、媒体库里缺哪几集，再在同一任务里处理本批缺集。
+不填 `episodes` 的 `series` 任务不是「随便找个分享全存下来」，而是**补全**：先弄清目标季已经播出到第几集、媒体库里缺哪几集，再在同一任务里处理本批缺集。`movie` 没有补全，必须给分享或让搜索跑完整流程。
 
 ```mermaid
 flowchart TD
@@ -105,15 +108,16 @@ flowchart TD
 ```
 
 1. **查元数据**（`metadata-tmdb`，需要 `TMDB_API_KEY`）：
-   - `GET /3/search/tv?query=<title>&language=zh-CN` 找到这部剧。名称（或原名）规范化后与剧名相等的优先，其次是包含剧名的；`anime` 任务优先动画类，`tv` 任务优先非动画。**没有名称相关的结果就报错，不会退而选第一条**，因为选错剧会拿别的剧的集号去补。要强制指定，在 `decision_params` 里写 `{"tmdb_id": 106449}`。
+   - `GET /3/search/tv?query=<title>&language=zh-CN` 找到这部剧。名称（或原名）规范化后与剧名相等的优先，其次是包含剧名的；**没有名称相关的结果就报错，不会退而选第一条**，因为选错剧会拿别的剧的集号去补。要强制指定，在 `decision_params` 里写 `{"tmdb_id": 106449}`。
+   - 指定了 `season` 时，逐个核对候选剧是否真有这一季，避免同名动画与真人版拿错；标题末尾的「第 X 季 / Season X」也算指定。
    - `GET /3/tv/{id}` 取 `last_episode_to_air`，这就是已播出的最新一集，不需要时钟。
-   - `GET /3/tv/{id}/season/1` 取第一季的集号。宿主的媒体库统一放 `Season 01`，分享里的文件名也是累计集号，和 TMDb 第一季的编号一致。
-2. **算缺集**：已播出的集号，减去 `MEDIA_ROOT` 下 `tv/<title>/Season 01` 里已经有的集号（按文件名识别，不看扩展名）。
+   - `GET /3/tv/{id}/season/{season}` 取目标季的集号。媒体库按目标季放在 `tv/<title>/Season NN/`，文件名也按季编号（见第 8 节）。
+2. **算缺集**：目标季已播出的集号，减去 `MEDIA_ROOT` 下 `tv/<title>/Season NN` 里已经有的集号（按文件名识别，不看扩展名）。
 3. **限量**：缺集按集号升序，**只取前 `GUYU_COMPLETE_LIMIT` 个**（默认 10，每集约 1 到 2 GB）。缺得更多就再提交一次。
 4. **处理本批缺集**。扩展接收同一任务中的集号列表。部分集成功又有失败时，任务为 `partial`。
 5. **本机没有缺集时**：方案里没有发布步骤（宿主本机就是媒体库）直接 `done`，消息是「已是最新」；有发布步骤时还要把本机已整理的文件重新走一遍发布与索引，远端媒体库里缺失或没传完的集会被补齐，确认全部索引后才 `done`。这样远端媒体库和本机副本能重新对齐，不会因为本机文件还在就误报「已是最新」。
 
-没有安装 metadata 扩展时，不带集号的 `tv`/`anime` 任务会被直接拒绝（HTTP 返回 422 `episode_required`，命令行报错）。装了扩展但没配 `TMDB_API_KEY` 时，任务以 `failed` 结束，`error` 是 `未配置 TMDB_API_KEY`，不会转存任何东西。
+没有安装 metadata 扩展时，不带集号的 `series` 任务会被直接拒绝（HTTP 返回 422 `episode_required`，命令行报错）。装了扩展但没配 `TMDB_API_KEY` 时，任务以 `failed` 结束，`error` 是 `未配置 TMDB_API_KEY`，不会转存任何东西。多季作品请显式传 `season`，否则按第 1 季补全。
 
 **这一节的元数据查询对着真实的 TMDb 还没有实测**（需要你的 API Key）；选剧、集号计算、缺集计算和限量都有单元测试。
 
@@ -144,7 +148,7 @@ flowchart TD
 ## 4. 校验
 
 - **扩展**：`validator-pansou`。
-- 输入是第 3 节搜索得到的候选、搜索查询 `{title, episode, kind}` 与完整目标集号 `CallContext.episodes`；输出是剔除、排序、去重之后的候选。单集查询里的 `episode` 从目标集合推导。
+- 输入是第 3 节搜索得到的候选、搜索查询 `{title, season, kind, categories}` 与完整目标集号 `CallContext.episodes`；输出是剔除、排序、去重之后的候选。单集查询里的 `episode` 从目标集合推导。任务请求里的 `categories` 会随查询传给扩展，扩展可以据此调整匹配，但分类本身由元数据决定、不接受用户输入。
 
 按顺序执行的规则：
 
@@ -193,7 +197,7 @@ flowchart TD
 ## 6. 转存
 
 - **扩展**：`transfer-quark`。不需要 Cookie，也不需要配置 token：安装后在扩展页面点「开始授权」，浏览器确认后点「完成授权」。凭据保存在扩展私有 KV 里，和 OpenList 里 Quark 存储使用同一个网盘账号。
-- 宿主给扩展的参数：候选、`dest`（`QUARK_STAGE_FID`，空表示自动用网盘根下的 `guyu-staging`）、`{"episodes","title","kind"}`；完整目标集号还会通过 `CallContext.episodes` 传入。
+- 宿主给扩展的参数：候选、`dest`（`QUARK_STAGE_FID`，空表示自动用网盘根下的 `guyu-staging`）、`{"episodes","title","kind","season","categories"}`；完整目标集号还会通过 `CallContext.episodes` 传入。`categories` 用来决定中转目录归类，不参与结构判断。
 
 授权和请求链路（域名 `open-api-drive.quark.cn`，请求都带签名）：
 
@@ -211,7 +215,7 @@ flowchart TD
 
 `open-api-drive.quark.cn` 上的请求带 `x-pan-client-id`、`x-pan-tm`、`x-pan-token`（`sha256("METHOD&path&毫秒时间戳&sign_key")`）和 `Authorization: Bearer <access_token>`；分享详情走 `drive-pc.quark.cn` 的网盘接口，不签名，只带 `Authorization`。两类请求的查询参数里都有 `req_id`、`access_token`、`device_id`。签名用的客户端标识是官方 Skill 1.0.26 里分发的第三方 agent 身份，不是用户凭据。
 
-分类目录名：`tv` 是 `电视剧`，`anime` 是 `动画`，`movie` 是 `电影`，`variety` 是 `综艺`。配置了 `QUARK_STAGE_FID` 时，返回给下载端的路径前缀不是写死的 `staging`，而是先用 `GET /open/v1/file/info` 读出该 fid 的真实目录名，再逐级向上拼到根目录，所以像 `/guyu-staging/电视剧/…` 或嵌套目录都能对上 OpenList 里的实际路径。
+中转目录按作品分类归类：`movie` 是 `电影`；`series` 里带 `animation` 分类的是 `动画`，带 `variety` 分类的是 `综艺`，其余是 `电视剧`。配置了 `QUARK_STAGE_FID` 时，返回给下载端的路径前缀不是写死的 `staging`，而是先用 `GET /open/v1/file/info` 读出该 fid 的真实目录名，再逐级向上拼到根目录，所以像 `/guyu-staging/电视剧/…` 或嵌套目录都能对上 OpenList 里的实际路径。
 
 **选文件的规则**（这是最关键的一步）：
 
@@ -251,13 +255,13 @@ flowchart TD
 
 | 类型 | 目标路径（在 `MEDIA_ROOT` 下） |
 | --- | --- |
-| `tv`、`anime` | `tv/<title>/Season 01/<title> S01E<集号两位以上>.<扩展名>`，例如 `tv/凡人修仙传/Season 01/凡人修仙传 S01E201.mp4` |
+| `series` | `tv/<title>/Season NN/<title> SNNE<集号两位以上>.<扩展名>`，例如第 2 季第 3 集是 `tv/凡人修仙传/Season 02/凡人修仙传 S02E03.mp4` |
 | `movie` | `movies/<title>/<原文件名>` |
 
 规则：
 
 - **集号**优先用任务的 `episodes`（单集时就是这一集）；没填就从文件名识别（`S01E…`、`EP…`、`第…集`、`…mkv` 开头数字），识别不出来就失败，`无法识别集号`。
-- **一律放 `Season 01`**，不做季换算；`anime` 和 `tv` 都放在 `tv/` 下。
+- **按目标季归档**。文件名里写了季就必须和目标季一致，例如目标第 2 季时 `S01E03` 会被拒绝（`文件属于第 1 季，不是目标第 2 季`）；文件名没写季时只按集号匹配。动画、综艺也是剧集，仍放在 `tv/` 下，不单独建目录。
 - 先核对暂存文件的大小和下载结果一致，再**硬链接**到目标路径；跨磁盘等硬链接不成功时才会出错（电影路径会退回复制）。暂存里的原文件不会删。
 - 媒体库里已经有同一集（按集号识别，不看扩展名）就直接用现有的，不会覆盖。
 
@@ -316,9 +320,9 @@ Jellyfin 的扫描是异步的，所以宿主**每 2 秒查一次，最多 45 �
 ## 13. 目前没做的
 
 - 转存失败时不会自动换下一个候选，可查看失败原因并重试失败集，或指定分享创建新任务。
-- 不做季换算，只认第一季的 `S01E…` 编号和累计集号。
+- 不做跨季换算：`episodes` 是目标季内的集号，文件名里写了季就必须与目标季一致。分享用第一季累计编号、任务却指向第 7 季时，整理阶段会失败，需要换指向正确的分享或改任务的目标季。
 - 补全任务的元数据只用于算缺集，不参与「选哪个分享」；同批缺集共享任务的搜索与决策。
 - 缺集只对照 `MEDIA_ROOT` 这台机器上的本机副本；如果 Jellyfin 里有、但宿主本机的 `MEDIA_ROOT` 里没有，会被当成缺集重新补。配了发布步骤时，发布步骤会再核对远端文件大小并补齐缺失或没传完的集，但「哪些集算缺」仍按本机文件判断。
-- 元数据只看 TMDb 第一季的累计集号，多季编号的剧还没处理。
+- 补全任务按目标季查询 TMDb 的已播集；多季作品要显式传 `season`，否则按第 1 季处理。
 - 查看分享内容有次数上限（15 个分享、命中 4 个就停），候选特别多时靠后的不会被检查。
 - 经 HTTP 提交后走完整流水线，重构后还没用真实凭据重跑（提交、4xx 与失败传播已验证）；本页的接口与参数是按代码和 2026-12-10 的协议核对整理的。

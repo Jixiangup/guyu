@@ -10,12 +10,15 @@
 | --- | --- |
 | `studio-login.png` | 登录窗口（920×600） |
 | `studio-login-error.png` | 登录失败：真实宿主返回 401，错误就地展示 |
-| `studio-theater.png` | 剧场：主视觉、追更中、待补齐、全部影片 |
+| `studio-theater.png` | 剧场：标题栏（前进/后退/刷新 + 四处导航）、主视觉（背景图 + 轮播）、追更中、待补齐、全部影片 |
+| `studio-theater-carousel.png` | 剧场主视觉轮播：右下角上一部／下一部、圆点与 `1/2` 位置，按 `←`/`→` 也能切换 |
+| `studio-hero-crossfade.png` | 主视觉切换的中间帧（交叉淡入进行中），用于确认不是硬切 |
 | `studio-library.png` | 片库：类型过滤与海报墙 |
 | `studio-detail.png` | 媒体详情：档案头、选集、演职员 |
 | `studio-runs.png` | 运行：待处理事项与六条泳道 |
 | `studio-drawer.png` | 运行抽屉：步骤、候选选择 |
-| `studio-search.png` | 搜索台：片库匹配与「创建点播」在同一张可选列表里 |
+| `studio-search.png` | 搜索台（重构前）：片库匹配与「创建点播」在同一张列表里；浮层现在是「剧场」与「数据源」两组，待重新抓图 |
+| `studio-search-page.png` | 搜索页（新）：大搜索框、全部／剧集／电影／动画／综艺筛选，结果按剧集与电影分组；本次为空查询状态 |
 | `studio-cast.png` | 演职员弹层 |
 | `studio-overview.png` | 简介弹层（长简介按段展示） |
 | `studio-extensions.png` | 扩展页：已安装、官方目录、离线安装 |

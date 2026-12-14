@@ -41,7 +41,7 @@ cargo run -p guyu-cli -- doctor
 | `[episodes]` | 集号或区间（`203`、`1-5`、`1-3,7`），最多一次 100 集；缺省 = 补缺集，需要安装 metadata 扩展 |
 | `--strategy <name>` | 决策策略扩展（`user-choice` / `auto` / `ai`），应用到区间里的每个任务 |
 | `--link <url>` | 直接给分享链接，跳过搜索 |
-| `--kind <tv\|movie\|anime>` | 媒体类型；缺省由 server 按 `ANIME_TITLES` 判定 |
+| `--kind <series\|movie>` | 结构类型；缺省按 `series` 处理 |
 | `--force` | 强制重新下载并替换媒体库里已有的集（默认已存在的集跳过并返回 409） |
 | `--url <url>` | server 地址，缺省用 `GUYU_LISTEN_ADDR` |
 
