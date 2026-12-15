@@ -238,14 +238,17 @@ pub fn apply_event_to_runs(runs: &mut [Run], event: &guyu_api::TaskEvent) -> boo
         return false;
     };
 
-    run.status = map_status(event.status);
+    let status = map_status(event.status);
+    run.status = status;
     run.progress = event.progress;
-    // 传输进度是高频状态：只更新进度条，不进事件列表。
-    if let Some(transfer) = event.transfer.as_ref() {
-        run.transfer = Some(transfer_progress(transfer));
-    } else if map_status(event.status).is_terminal() {
-        run.transfer = None;
-    }
+    // 传输进度以事件为准：事件不带进度说明当前没有进行中的传输（上一步结束、
+    // 当前步骤还没上报），必须清掉，否则界面会一直显示上一步的 100%。
+    // 终态事件可能还带着最后一条采样，也不能把进度条留在已完成或失败的运行上。
+    run.transfer = if status.is_terminal() {
+        None
+    } else {
+        event.transfer.as_ref().map(transfer_progress)
+    };
     if let Some(message) = event.message.clone() {
         run.message = message;
     } else if event.status == ApiRunStatus::Failed
@@ -313,7 +316,7 @@ pub fn map_status(status: ApiRunStatus) -> RunStatus {
     }
 }
 
-fn map_item_status(status: ItemStatus) -> RunItemState {
+pub(crate) fn map_item_status(status: ItemStatus) -> RunItemState {
     match status {
         ItemStatus::Pending => RunItemState::Pending,
         ItemStatus::Running => RunItemState::Running,

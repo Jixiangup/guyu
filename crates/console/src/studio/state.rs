@@ -105,8 +105,23 @@ pub fn is_milestone(previous: Option<&Run>, event: &guyu_api::TaskEvent) -> bool
                 .message
                 .as_ref()
                 .is_some_and(|message| message != &run.message))
-        || !event.items.is_empty()
+        || items_changed(run, &event.items)
         || event.error.is_some()
+}
+
+/// 分集结果是否真的变了。
+///
+/// 宿主每条事件都带整份分集列表，只要列表非空就记一条，下载进度每推一次都会
+/// 被当成新事件；只有集号、状态或失败原因变化才算里程碑。
+fn items_changed(run: &Run, items: &[guyu_api::EpisodeItem]) -> bool {
+    // 事件没带分集列表时沿用旧结果（与 apply_event_to_runs 一致），不算变化。
+    !items.is_empty()
+        && (run.items.len() != items.len()
+            || run.items.iter().zip(items).any(|(item, event_item)| {
+                item.episode != event_item.episode
+                    || item.state != super::adapter::map_item_status(event_item.status)
+                    || item.error != event_item.error
+            }))
 }
 
 /// 输入框事件是不是「内容真的变了」。
@@ -1233,15 +1248,10 @@ impl StudioApp {
                     force: false,
                 };
                 // 同一个点播请求内的多批任务共用带序号的幂等键，重试不会重复建任务。
-                let key = idempotency_key(
-                    "studio",
-                    &[
-                        &media_id,
-                        &season_key,
-                        &index.to_string(),
-                        &total.to_string(),
-                    ],
-                );
+                // 集号必须进键：换一集再点播是新请求，只按媒体与批次取键会让宿主
+                // 把它当成上一集的旧请求重放而拒绝（409）。
+                let key =
+                    demand_idempotency_key(&media_id, &season_key, &request.episodes, index, total);
                 match client.create_task(&request, Some(&key)).await {
                     Ok(row) => match client.start_task(&row.id).await {
                         Ok(started) => created.push(started),
@@ -2794,21 +2804,7 @@ impl StudioApp {
                                 let previous_run =
                                     app.runs.iter().find(|run| run.id == event.task_id);
                                 let previous = previous_run.map(|run| run.status);
-                                let milestone = previous_run.is_none_or(|run| {
-                                    run.status != super::adapter::map_status(event.status)
-                                        || run.step_label
-                                            != event
-                                                .step_label
-                                                .clone()
-                                                .unwrap_or_else(|| run.step_label.clone())
-                                        || run.message
-                                            != event
-                                                .message
-                                                .clone()
-                                                .unwrap_or_else(|| run.message.clone())
-                                        || !event.items.is_empty()
-                                        || event.error.is_some()
-                                });
+                                let milestone = is_milestone(previous_run, &event);
                                 let applied =
                                     super::adapter::apply_event_to_runs(&mut app.runs, &event);
                                 if applied {
@@ -3930,6 +3926,30 @@ pub fn idempotency_key(prefix: &str, parts: &[&str]) -> String {
         hash = hash.wrapping_mul(PRIME);
     }
     format!("{prefix}-{hash:016x}")
+}
+
+/// 一次点播批次的幂等键。
+///
+/// 集号必须参与：同一部片同一季再点播别的集是一次新请求，只用媒体、季与批次
+/// 序号取键，宿主会把新请求当成旧请求的重放而拒绝（409）。
+pub fn demand_idempotency_key(
+    media_id: &str,
+    season_key: &str,
+    episodes: &[u32],
+    index: usize,
+    total: usize,
+) -> String {
+    let episodes = super::model::format_episodes(episodes);
+    idempotency_key(
+        "studio",
+        &[
+            media_id,
+            season_key,
+            &episodes,
+            &index.to_string(),
+            &total.to_string(),
+        ],
+    )
 }
 
 fn media_subtitle(media: &Media) -> String {

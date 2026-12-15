@@ -419,7 +419,7 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
     let retry_label = if failed > 0 {
         format!("重试失败集（{failed}）")
     } else {
-        "重试运行".to_owned()
+        "重试".to_owned()
     };
     let now = super::super::model::now_ms();
     let coverage = run.coverage_label();
@@ -454,6 +454,7 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
         .child(
             div()
                 .flex()
+                .flex_none()
                 .items_start()
                 .gap(px(10.))
                 .p(px(16.))
@@ -496,288 +497,322 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
                         })),
                 ),
         )
+        // 标题与操作栏固定，只有正文滚动。正文内容不参与收缩：
+        // 活动累积到超过上限时出现滚动条，而不是把底部的重试按钮压扁。
         .child(
             div()
                 .id("run-drawer-scroll")
                 .flex()
                 .flex_col()
-                .gap(px(18.))
+                .min_h(px(0.))
                 .max_h(px(560.))
                 .overflow_y_scroll()
-                .p(px(16.))
                 .child(
                     div()
+                        .id("run-drawer-sections")
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
-                        .p(px(12.))
-                        .rounded(theme.tokens.radius.sm)
-                        .bg(colors.secondary)
+                        .flex_none()
+                        .gap(px(18.))
+                        .p(px(16.))
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .justify_between()
+                                .flex_col()
                                 .gap(px(8.))
+                                .p(px(12.))
+                                .rounded(theme.tokens.radius.sm)
+                                .bg(colors.secondary)
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .text_size(px(11.5))
-                                        .text_color(colors.muted_foreground)
-                                        .child(if run.step_label.is_empty() {
-                                            run.status.label().to_owned()
-                                        } else {
-                                            run.step_label.clone()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(11.5))
+                                                .text_color(colors.muted_foreground)
+                                                .child(if run.step_label.is_empty() {
+                                                    run.status.label().to_owned()
+                                                } else {
+                                                    run.step_label.clone()
+                                                }),
+                                        )
+                                        .when(!coverage.is_empty(), |line| {
+                                            line.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(10.5))
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(coverage),
+                                            )
                                         }),
                                 )
-                                .when(!coverage.is_empty(), |line| {
-                                    line.child(
+                                .when(!summary.is_empty(), |card| {
+                                    card.child(
                                         div()
-                                            .flex_none()
-                                            .text_size(px(10.5))
-                                            .text_color(colors.muted_foreground)
-                                            .child(coverage),
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .whitespace_normal()
+                                            .text_size(px(11.))
+                                            .text_color(if run.status == RunStatus::Failed {
+                                                theme.status.danger
+                                            } else {
+                                                colors.muted_foreground
+                                            })
+                                            .child(summary),
+                                    )
+                                })
+                                .when_some(transfer, |card, transfer| {
+                                    let ratio = transfer.ratio().unwrap_or(0.);
+                                    card.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.))
+                                            .pt(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .text_size(px(10.5))
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(transfer.summary())
+                                                    .child(format!("{:.0}%", ratio * 100.)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(px(3.))
+                                                    .w_full()
+                                                    .rounded_full()
+                                                    .bg(colors.surface)
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(gpui_kit::relative(ratio))
+                                                            .rounded_full()
+                                                            .bg(theme.status.accent),
+                                                    ),
+                                            ),
                                     )
                                 }),
                         )
-                        .when(!summary.is_empty(), |card| {
-                            card.child(
-                                div()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .whitespace_normal()
-                                    .text_size(px(11.))
-                                    .text_color(if run.status == RunStatus::Failed {
-                                        theme.status.danger
-                                    } else {
-                                        colors.muted_foreground
-                                    })
-                                    .child(summary),
-                            )
-                        })
-                        .when_some(transfer, |card, transfer| {
-                            let ratio = transfer.ratio().unwrap_or(0.);
-                            card.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.))
-                                    .pt(px(2.))
-                                    .child(
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(section_label("步骤", &theme))
+                                .child(div().flex().flex_col().gap(px(5.)).children(
+                                    steps.iter().enumerate().map(|(index, step)| {
+                                        let done = index < run.step_index;
+                                        let running = index == run.step_index;
                                         div()
                                             .flex()
                                             .items_center()
-                                            .justify_between()
-                                            .text_size(px(10.5))
-                                            .text_color(colors.muted_foreground)
-                                            .child(transfer.summary())
-                                            .child(format!("{:.0}%", ratio * 100.)),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(3.))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(colors.surface)
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(gpui_kit::relative(ratio))
-                                                    .rounded_full()
-                                                    .bg(theme.status.accent),
-                                            ),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(section_label("步骤", &theme))
-                        .child(div().flex().flex_col().gap(px(5.)).children(
-                            steps.iter().enumerate().map(|(index, step)| {
-                                let done = index < run.step_index;
-                                let running = index == run.step_index;
+                                            .gap(px(8.))
+                                            .text_size(px(11.5))
+                                            .text_color(if running {
+                                                theme.status.running
+                                            } else if done {
+                                                colors.foreground
+                                            } else {
+                                                colors.muted_foreground
+                                            })
+                                            .child(if running {
+                                                "●".to_owned()
+                                            } else if done {
+                                                "✓".to_owned()
+                                            } else {
+                                                "○".to_owned()
+                                            })
+                                            .child(format!("{} {}", index + 1, step))
+                                    }),
+                                )),
+                        )
+                        .when(!run.items.is_empty(), |body| {
+                            body.child(
                                 div()
                                     .flex()
-                                    .items_center()
+                                    .flex_col()
                                     .gap(px(8.))
-                                    .text_size(px(11.5))
-                                    .text_color(if running {
-                                        theme.status.running
-                                    } else if done {
-                                        colors.foreground
-                                    } else {
-                                        colors.muted_foreground
-                                    })
-                                    .child(if running {
-                                        "●".to_owned()
-                                    } else if done {
-                                        "✓".to_owned()
-                                    } else {
-                                        "○".to_owned()
-                                    })
-                                    .child(format!("{} {}", index + 1, step))
-                            }),
-                        )),
-                )
-                .when(!run.items.is_empty(), |body| {
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(section_label("分集", &theme))
-                            .child(div().flex().flex_wrap().gap(px(5.)).children(
-                                run.items.iter().map(|item| {
-                                    let tone = match item.state {
-                                        RunItemState::Done => theme.status.success,
-                                        RunItemState::Running => theme.status.running,
-                                        RunItemState::Failed => theme.status.danger,
-                                        RunItemState::Pending => colors.muted_foreground,
-                                    };
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .px(px(7.))
-                                        .py(px(3.))
-                                        .rounded(theme.tokens.radius.sm)
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .text_size(px(10.5))
-                                        .text_color(tone)
-                                        .child(run.season_episodes_label(&[item.episode]))
-                                        .child(div().text_size(px(9.5)).child(item.state.label()))
-                                }),
-                            )),
-                    )
-                })
-                .when(run.status == RunStatus::Parked, |body| {
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child(section_label("等待选择资源", &theme))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(colors.muted_foreground)
-                                    .whitespace_normal()
-                                    .child("自动匹配没有覆盖全部目标集，选一条继续。"),
-                            )
-                            .child(div().flex().flex_col().gap(px(6.)).children(
-                                run.candidates.iter().map(|candidate| {
-                                    let coverage = if candidate.episodes.is_empty() {
-                                        "覆盖未知".to_owned()
-                                    } else {
-                                        format!("覆盖 {} 集", candidate.episodes.len())
-                                    };
-                                    let missing = if candidate.missing.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(
-                                            " · 缺{}",
-                                            run.season_episodes_label(&candidate.missing)
-                                        )
-                                    };
-                                    let candidate_id = candidate.id.clone();
-                                    let run_id = run.id.clone();
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.))
-                                        .p(px(10.))
-                                        .rounded(theme.tokens.radius.sm)
-                                        .bg(colors.secondary)
-                                        .child(
+                                    .child(section_label("分集", &theme))
+                                    .child(div().flex().flex_wrap().gap(px(5.)).children(
+                                        run.items.iter().map(|item| {
+                                            let tone = match item.state {
+                                                RunItemState::Done => theme.status.success,
+                                                RunItemState::Running => theme.status.running,
+                                                RunItemState::Failed => theme.status.danger,
+                                                RunItemState::Pending => colors.muted_foreground,
+                                            };
                                             div()
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(2.))
-                                                .flex_1()
-                                                .min_w(px(0.))
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .rounded(theme.tokens.radius.sm)
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .text_size(px(10.5))
+                                                .text_color(tone)
+                                                .child(run.season_episodes_label(&[item.episode]))
                                                 .child(
                                                     div()
-                                                        .text_size(px(12.))
-                                                        .text_ellipsis()
-                                                        .child(candidate.name.clone()),
+                                                        .text_size(px(9.5))
+                                                        .child(item.state.label()),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .text_color(colors.muted_foreground)
-                                                        .child(format!(
-                                                            "{} · {} · {}{}",
-                                                            candidate.source,
-                                                            candidate.size,
-                                                            coverage,
-                                                            missing
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new(format!("candidate-pick-{candidate_id}"))
-                                                .variant(ButtonVariant::Outline)
-                                                .size(ButtonSize::XSmall)
-                                                .label("选用")
-                                                .accessibility_label(format!(
-                                                    "选用候选 {}",
-                                                    candidate.name
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.confirm_candidate(
-                                                        &run_id,
-                                                        &candidate_id,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                }),
-                            )),
-                    )
-                })
-                .when(!events.is_empty(), |body| {
-                    body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(section_label("活动", &theme))
-                            .children(events.iter().map(|entry| {
+                                        }),
+                                    )),
+                            )
+                        })
+                        .when(run.status == RunStatus::Parked, |body| {
+                            body.child(
                                 div()
                                     .flex()
-                                    .items_start()
+                                    .flex_col()
                                     .gap(px(8.))
-                                    .text_size(px(10.5))
-                                    .text_color(colors.muted_foreground)
-                                    .child(div().flex_none().w(px(52.)).child(entry.at.clone()))
+                                    .child(section_label("等待选择资源", &theme))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w(px(0.))
+                                            .text_size(px(11.))
+                                            .text_color(colors.muted_foreground)
                                             .whitespace_normal()
-                                            .child(entry.message.clone()),
+                                            .child("自动匹配没有覆盖全部目标集，选一条继续。"),
                                     )
-                            })),
-                    )
-                })
-                .when(failed > 0 || run.status == RunStatus::Failed, |body| {
-                    body.child(
+                                    .child(div().flex().flex_col().gap(px(6.)).children(
+                                        run.candidates.iter().map(|candidate| {
+                                            let coverage = if candidate.episodes.is_empty() {
+                                                "覆盖未知".to_owned()
+                                            } else {
+                                                format!("覆盖 {} 集", candidate.episodes.len())
+                                            };
+                                            let missing = if candidate.missing.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(
+                                                    " · 缺{}",
+                                                    run.season_episodes_label(&candidate.missing)
+                                                )
+                                            };
+                                            let candidate_id = candidate.id.clone();
+                                            let run_id = run.id.clone();
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .p(px(10.))
+                                                .rounded(theme.tokens.radius.sm)
+                                                .bg(colors.secondary)
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.))
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.))
+                                                                .text_ellipsis()
+                                                                .child(candidate.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(colors.muted_foreground)
+                                                                .child(format!(
+                                                                    "{} · {} · {}{}",
+                                                                    candidate.source,
+                                                                    candidate.size,
+                                                                    coverage,
+                                                                    missing
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(format!(
+                                                        "candidate-pick-{candidate_id}"
+                                                    ))
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::XSmall)
+                                                    .label("选用")
+                                                    .accessibility_label(format!(
+                                                        "选用候选 {}",
+                                                        candidate.name
+                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_candidate(
+                                                            &run_id,
+                                                            &candidate_id,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                        }),
+                                    )),
+                            )
+                        })
+                        .when(!events.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(section_label("活动", &theme))
+                                    .children(events.iter().map(|entry| {
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(8.))
+                                            .text_size(px(10.5))
+                                            .text_color(colors.muted_foreground)
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(52.))
+                                                    .child(entry.at.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .whitespace_normal()
+                                                    .child(entry.message.clone()),
+                                            )
+                                    })),
+                            )
+                        }),
+                ),
+        )
+        .when(failed > 0 || run.status == RunStatus::Failed, |drawer| {
+            drawer.child(
+                div()
+                    .id("run-drawer-footer")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_end()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
                         Button::new("drawer-retry")
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Small)
-                            .label(retry_label.clone())
+                            .flex_none()
+                            .label(retry_label)
                             .accessibility_label(format!("重试 {media_title}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.retry_run(&run_id, cx);
                             })),
-                    )
-                }),
-        )
+                    ),
+            )
+        })
         .into_any_element()
 }
 

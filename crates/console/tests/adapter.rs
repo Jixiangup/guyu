@@ -169,6 +169,74 @@ fn event_patches_an_existing_run_only() {
 }
 
 #[test]
+fn event_without_transfer_clears_the_previous_progress() {
+    let tasks = vec![task("凡人修仙传", "m1")];
+    let mut runs = runs_from_tasks(&tasks);
+    let run_id = runs[0].id.clone();
+
+    let mut downloading = guyu_api::TaskEvent::new(&run_id, ApiRunStatus::Running, 40, 1);
+    downloading.transfer = Some(guyu_api::TransferInfo {
+        direction: guyu_api::TransferDirection::Download,
+        file_id: "198".to_owned(),
+        file_name: "凡人修仙传 S01E198.mp4".to_owned(),
+        episode: Some(198),
+        bytes: 1024,
+        total: Some(1024),
+        rate: Some(30.2 * 1024.0 * 1024.0),
+        phase: guyu_api::TransferPhase::Done,
+    });
+    assert!(apply_event_to_runs(&mut runs, &downloading));
+    assert!(runs[0].transfer.is_some());
+
+    // 进入发布步骤：事件不带传输进度，说明下载进度已经过期。
+    let mut publishing = guyu_api::TaskEvent::new(&run_id, ApiRunStatus::Running, 71, 1);
+    publishing.step_label = Some("OpenList 发布".to_owned());
+    publishing.message = Some("正在 OpenList 发布…".to_owned());
+    assert!(apply_event_to_runs(&mut runs, &publishing));
+    assert!(
+        runs[0].transfer.is_none(),
+        "上一步的 100% 进度不能留在发布步骤上"
+    );
+    assert_eq!(runs[0].progress, 71);
+}
+
+#[test]
+fn terminal_event_clears_the_previous_progress() {
+    let tasks = vec![task("凡人修仙传", "m1")];
+    let mut runs = runs_from_tasks(&tasks);
+    let run_id = runs[0].id.clone();
+
+    for status in [
+        ApiRunStatus::Done,
+        ApiRunStatus::Partial,
+        ApiRunStatus::Failed,
+        ApiRunStatus::Cancelled,
+    ] {
+        let mut uploading = guyu_api::TaskEvent::new(&run_id, ApiRunStatus::Running, 90, 1);
+        uploading.transfer = Some(guyu_api::TransferInfo {
+            direction: guyu_api::TransferDirection::Upload,
+            file_id: "uploading".to_owned(),
+            file_name: "凡人修仙传 S01E198.mp4".to_owned(),
+            episode: Some(198),
+            bytes: 1024,
+            total: Some(1024),
+            rate: Some(30.2 * 1024.0 * 1024.0),
+            phase: guyu_api::TransferPhase::Done,
+        });
+        assert!(apply_event_to_runs(&mut runs, &uploading));
+        assert!(runs[0].transfer.is_some());
+
+        let mut terminal = guyu_api::TaskEvent::new(&run_id, status, 100, 1);
+        terminal.transfer = uploading.transfer.clone();
+        assert!(apply_event_to_runs(&mut runs, &terminal));
+        assert!(
+            runs[0].transfer.is_none(),
+            "终态 {status:?} 不应保留最后一条传输进度"
+        );
+    }
+}
+
+#[test]
 fn runs_keep_task_identity() {
     let tasks = vec![task("雾隐之城", "123")];
     let runs = runs_from_tasks(&tasks);

@@ -1907,6 +1907,27 @@ fn idempotency_keys_are_visible_ascii_and_stable() {
     );
 }
 
+/// 点播的幂等键要带上集号：点播 204 之后再点播 203 是两次不同的请求。
+#[test]
+fn demand_keys_differ_per_episode_set() {
+    let first = console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1);
+    assert_eq!(
+        first,
+        console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1),
+        "同一批集重试要沿用同一个键，否则重试会重复建任务"
+    );
+    assert_ne!(
+        first,
+        console::studio::state::demand_idempotency_key("med_1", "1", &[203], 0, 1),
+        "换一集点播是新请求，沿用旧键会被宿主当成重放而拒绝"
+    );
+    assert_ne!(
+        first,
+        console::studio::state::demand_idempotency_key("med_1", "1", &[203, 204], 0, 1),
+        "集号集合不同不能共用一个键"
+    );
+}
+
 /// 后台任务的结果：先落应用内提示条；只有「窗口不在前台 + 紧急」才发系统通知。
 #[gpui_kit::test]
 async fn task_outcomes_notify_only_when_unfocused_and_urgent(cx: &mut TestAppContext) {
@@ -2232,6 +2253,56 @@ async fn failed_movie_run_offers_retry(cx: &mut TestAppContext) {
                 .try_find(gpui_kit::ElementId::Name("drawer-retry".into()))
                 .is_some(),
             "电影失败也要有重试入口"
+        );
+    })
+    .unwrap();
+}
+
+/// 重试动作固定在抽屉底部：活动再多也只滚动正文，按钮不会被压扁。
+#[gpui_kit::test]
+async fn retry_action_stays_fixed_when_activity_grows(cx: &mut TestAppContext) {
+    let (handle, app) = open_studio(cx).await;
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connected = true;
+            app.route = Route::Runs;
+            let run = app
+                .runs
+                .iter_mut()
+                .find(|run| run.kind == console::studio::model::MediaKind::Movie)
+                .expect("演示数据至少有一部电影运行");
+            run.status = console::studio::model::RunStatus::Failed;
+            run.message = "没有找到 2026 年的版本".to_owned();
+            let run_id = run.id.clone();
+            app.run_events = (0..8)
+                .map(|index| console::studio::model::RunEventEntry {
+                    run_id: run_id.clone(),
+                    title: run.title.clone(),
+                    message: format!("第 {index} 次重试仍在查找可用资源"),
+                    at: "刚刚".to_owned(),
+                    status: console::studio::model::RunStatus::Failed,
+                })
+                .collect();
+            app.overlay = console::studio::state::Overlay::RunDrawer(run_id);
+            cx.notify();
+        });
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let retry = window
+            .try_find(gpui_kit::ElementId::Name("drawer-retry".into()))
+            .expect("失败运行应提供重试入口");
+
+        let height = f32::from(retry.bounds().size.height);
+        assert!(
+            (27.0..=29.0).contains(&height),
+            "重试按钮要保持 Small 尺寸的 28px，实际 {height}"
+        );
+        assert!(
+            retry.label().unwrap_or_default().starts_with("重试 "),
+            "重试按钮的可访问名要带对象"
         );
     })
     .unwrap();
@@ -3257,6 +3328,37 @@ async fn transfer_progress_is_not_an_event(cx: &mut TestAppContext) {
         Some(&run),
         &done_tick
     ));
+
+    // 宿主每条事件都带整份分集列表；状态没变就不能算里程碑，
+    // 否则下载每推一次进度都会往「活动」里多写一条。
+    let mut download_run = run.clone();
+    download_run.items = vec![console::studio::model::RunItem {
+        episode: 5,
+        state: console::studio::model::RunItemState::Running,
+        error: None,
+    }];
+    let mut with_items = tick.clone();
+    with_items.items = vec![guyu_api::EpisodeItem {
+        episode: 5,
+        status: guyu_api::ItemStatus::Running,
+        error: None,
+    }];
+    assert!(
+        !console::studio::state::is_milestone(Some(&download_run), &with_items),
+        "分集状态没变，只有字节变化的进度仍是进度"
+    );
+
+    // 某一集真正入库才是里程碑。
+    let mut finished = with_items.clone();
+    finished.items = vec![guyu_api::EpisodeItem {
+        episode: 5,
+        status: guyu_api::ItemStatus::Done,
+        error: None,
+    }];
+    assert!(
+        console::studio::state::is_milestone(Some(&download_run), &finished),
+        "分集状态变化要记进事件流"
+    );
 
     // 进入下一步才是里程碑。
     let mut step = tick.clone();
