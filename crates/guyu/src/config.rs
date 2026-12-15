@@ -29,6 +29,7 @@ pub const SETTABLE_KEYS: &[&str] = &[
     "GUYU_WEBHOOK_URL",
     "GUYU_WEBHOOK_SECRET",
     "GUYU_COMPLETE_LIMIT",
+    "GUYU_CLEANUP_PUBLISHED_LOCAL",
     "PANSOU_BASE_URL",
     "PANSOU_USER",
     "PANSOU_PASSWORD",
@@ -80,6 +81,10 @@ pub struct Config {
     /// 默认 [`DEFAULT_COMPLETE_LIMIT`]；可选；取值 1 到 [`MAX_COMPLETE_LIMIT`]。每一集约 1 到 2 GB，
     /// 缺得多就多跑几次任务，而不是一次全拉。
     pub complete_limit: usize,
+    /// 发布成功后清理暂存目录与 `MEDIA_ROOT` 里的本机副本。环境变量
+    /// `GUYU_CLEANUP_PUBLISHED_LOCAL`，`1`/`true` 开启，默认关闭；只在媒体库位于
+    /// 其他机器、由发布扩展负责上传时开启。
+    pub cleanup_published_local: bool,
     /// 当前生效的环境变量与兼容配置。
     pub envs: HashMap<String, String>,
     base_envs: HashMap<String, String>,
@@ -151,6 +156,8 @@ impl Config {
 
         let dev_watch =
             opt("GUYU_DEV_WATCH").is_some_and(|raw| raw == "1" || raw.eq_ignore_ascii_case("true"));
+        let cleanup_published_local = opt("GUYU_CLEANUP_PUBLISHED_LOCAL")
+            .is_some_and(|raw| raw == "1" || raw.eq_ignore_ascii_case("true"));
 
         Ok(Self {
             media_root: dir("MEDIA_ROOT", "media"),
@@ -163,6 +170,7 @@ impl Config {
             webhook_secret: opt("GUYU_WEBHOOK_SECRET"),
             dev_watch,
             complete_limit,
+            cleanup_published_local,
             base_envs: envs.clone(),
             envs,
             env_overrides: HashMap::new(),

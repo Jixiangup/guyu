@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     time::Duration,
 };
@@ -391,10 +391,19 @@ impl Engine {
                     req.effective_season(),
                 )
                 .map_err(|error| StartFailure::Task(TaskError::Storage(error)))?;
+                let published = self
+                    .state
+                    .published_episodes(&req.title, req.effective_season())
+                    .map_err(StartFailure::Task)?;
                 let remaining: Vec<u32> = episodes
                     .iter()
                     .copied()
-                    .filter(|episode| !have.contains_key(&(*episode as u16)))
+                    .filter(|episode| {
+                        !published.contains(episode)
+                            && u16::try_from(*episode)
+                                .ok()
+                                .is_none_or(|number| !have.contains_key(&number))
+                    })
                     .collect();
                 if remaining.is_empty() {
                     return Err(StartFailure::Rejected(RequestRejected {
@@ -597,27 +606,30 @@ impl Engine {
             let names = step_names(step);
             let representative = names.first().context("方案步骤没有扩展")?;
             let (progress, end) = step_progress(index, profile.steps.len());
-            if let Some(extension) = snapshot.get(representative) {
-                self.state.set_task_step_with_label(
-                    id,
-                    index,
-                    representative,
-                    &extension.manifest.declaration.label,
-                )?;
+            let step_label = if let Some(extension) = snapshot.get(representative) {
+                let label = extension.manifest.declaration.label.clone();
+                self.state
+                    .set_task_step_with_label(id, index, representative, &label)?;
+                label
             } else {
                 self.state.set_task_step_at(id, index, representative)?;
-            }
+                representative.to_string()
+            };
             let group = self.resolve_step(snapshot, &profile, index, &names)?;
             let declaration = &group
                 .first()
                 .context("方案步骤没有扩展")?
                 .manifest
                 .declaration;
+            // 进入新步骤时上一步的传输进度已经过期：不清掉的话，下载步骤的
+            // 「100% 已完成」会一直挂在发布步骤上，看起来像任务已经完成。
+            self.state.set_transfer(id, None)?;
+            let message = format!("正在 {step_label}…");
             self.update(
                 id,
                 ScheduleStatus::Running,
                 progress,
-                None,
+                Some(&message),
                 None,
                 None,
                 None,
@@ -681,7 +693,11 @@ impl Engine {
             None,
             None,
             None,
-        )
+        )?;
+        if failed.is_empty() {
+            self.cleanup_published_local(id, &record);
+        }
+        Ok(())
     }
 
     fn resolve_step(
@@ -1587,8 +1603,8 @@ impl Engine {
     /// 不再为每一集建子任务。一次最多处理 [`Config::complete_limit`] 集，剩下的留在完成消息里。
     /// 返回 `true` 表示缺集已写好，调用方应继续执行同一份快照里的方案步骤。
     ///
-    /// 本机没有缺集时不再直接判完成：配了发布步骤的部署里，媒体库在另一台机器上，
-    /// 本机齐全只说明副本还在，「已是最新」必须经过发布步骤的远端核对与索引验证。
+    /// 没有缺集时，若方案可以从本机续跑发布且文件还在，仍走发布与索引核对远端；
+    /// 本机副本已按发布记录清理，或方案没有可续跑发布步骤时，直接认为已是最新。
     fn run_completion(
         &self,
         id: &str,
@@ -1631,7 +1647,11 @@ impl Engine {
             &req.title,
             req.effective_season(),
         )?;
-        let missing = missing_episodes(&info.aired, &have);
+        let published = self
+            .state
+            .published_episodes(&req.title, req.effective_season())?;
+        let mut missing = missing_episodes(&info.aired, &have);
+        missing.retain(|episode| !published.contains(episode));
         info!(
             "任务 {id} 补全《{}》:已播出 {} 集，最新第 {} 集，缺 {} 集",
             req.title,
@@ -1807,6 +1827,39 @@ impl Engine {
                 .into_owned(),
         }
     }
+
+    /// 删除成功任务在本机留下的发布副本：暂存源文件和 `MEDIA_ROOT` 目标文件。
+    ///
+    /// 只在 [`Config::cleanup_published_local`] 打开时执行；只处理 `published_files`
+    /// 记录中的路径。单文件清理失败不影响任务终态，便于用户先处理权限或占用问题。
+    fn cleanup_published_local(&self, id: &str, record: &TaskRecord) {
+        let config = self.config();
+        if !config.cleanup_published_local {
+            return;
+        }
+        let mut removed = 0usize;
+        for file in &record.published_files {
+            for (root, relative) in [
+                (&config.staging_dir, file.source.as_str()),
+                (&config.media_root, file.target.as_str()),
+            ] {
+                match remove_published_copy(root, relative) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(error) => warn!(
+                        task_id = %id,
+                        root = %root.display(),
+                        path = %relative,
+                        %error,
+                        "清理发布后的本机副本失败"
+                    ),
+                }
+            }
+        }
+        if removed > 0 {
+            info!(task_id = %id, removed, "已清理发布后的本机副本");
+        }
+    }
 }
 
 impl Engine {
@@ -1977,6 +2030,27 @@ fn stage_republish_source(staging: &Path, source: &Path, relative: &Path, size: 
         Err(_) => std::fs::copy(source, &target)
             .with_context(|| format!("无法把 {} 复制回暂存目录", source.display()))
             .map(|_| ()),
+    }
+}
+
+/// 删除发布记录中的本机文件。相对路径必须完全由普通片段组成，越界路径报错而不是猜测。
+fn remove_published_copy(root: &Path, relative: &str) -> std::io::Result<bool> {
+    let relative_path = Path::new(relative);
+    if relative.is_empty()
+        || relative_path.is_absolute()
+        || !relative_path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "发布记录里的路径不在根目录内",
+        ));
+    }
+    match std::fs::remove_file(root.join(relative_path)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

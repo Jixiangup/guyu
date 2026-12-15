@@ -1,11 +1,20 @@
-use std::{collections::HashMap, fs, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use guyu_api::ErrorCode;
 use guyu_core::{
-    Candidate, DownloadedFile, ItemStatus, MediaKind, Profile, ScheduleStatus, TaskRequest,
-    season_dir,
+    Candidate, DownloadedFile, ItemStatus, MediaKind, Profile, PublishedFile, ScheduleStatus,
+    TaskRequest, season_dir,
 };
-use guyu_host::{Config, Engine, ExtensionRegistry, State, state::TaskStepOutput};
+use guyu_host::{
+    Config, Engine, ExtensionRegistry, State, engine::StartFailure, state::TaskStepOutput,
+};
 
 fn create_queued(state: &State, request: &TaskRequest) -> Result<String> {
     let id = state.create_task(request, None)?;
@@ -498,5 +507,304 @@ async fn worker_uses_the_saved_park_time_after_restart() -> Result<()> {
             .as_deref()
             .is_some_and(|error| error.contains("decider-auto"))
     );
+    Ok(())
+}
+
+fn cleanup_engine(directory: &Path, cleanup_published_local: bool) -> Result<Engine> {
+    let mut envs = HashMap::new();
+    if cleanup_published_local {
+        envs.insert(
+            "GUYU_CLEANUP_PUBLISHED_LOCAL".to_string(),
+            "true".to_string(),
+        );
+    }
+    let mut config = Config::from_envs(envs)?;
+    config.staging_dir = directory.join("staging");
+    config.media_root = directory.join("library");
+    let engine = engine(config)?;
+    let saved = Profile::parse("name: 发布完成\nsteps: [seed]\n")?;
+    engine.state.save_profile(&saved, true)?;
+    Ok(engine)
+}
+
+fn set_published_step(state: &State, id: &str, published: Vec<PublishedFile>) -> Result<()> {
+    state.set_task_step_at(id, 0, "seed")?;
+    state.finish_task_step(id, 0, TaskStepOutput::Indexed(published))?;
+    Ok(())
+}
+
+type PublishedPaths = Vec<(PathBuf, PathBuf)>;
+
+fn write_published_episode_files(
+    directory: &Path,
+    request: &TaskRequest,
+    episodes: &[u16],
+) -> Result<(Vec<PublishedFile>, PublishedPaths)> {
+    let season = request.effective_season();
+    let mut published = Vec::new();
+    let mut paths = Vec::new();
+    for &episode in episodes {
+        let name = format!("{} S{season:02}E{episode:02}.mp4", request.title);
+        let source_relative = format!("guyu-staging/{}/{}", request.title, name);
+        let target_relative = format!("tv/{}/Season {season:02}/{}", request.title, name);
+        let source = directory.join("staging").join(&source_relative);
+        let target = directory.join("library").join(&target_relative);
+        if let Some(parent) = source.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&source, b"episode")?;
+        // 整理步骤用硬链接落到媒体库；清理两份目录项才会真正释放磁盘。
+        fs::hard_link(&source, &target)?;
+        published.push(PublishedFile {
+            source: source_relative,
+            target: target_relative,
+            size: 7,
+        });
+        paths.push((source, target));
+    }
+    Ok((published, paths))
+}
+
+#[test]
+fn published_episodes_are_collected_from_task_records() -> Result<()> {
+    let state = State::open_in_memory()?;
+    let request = series();
+    let id = state.create_task(&request, None)?;
+    set_published_step(
+        &state,
+        &id,
+        vec![
+            PublishedFile {
+                source: "guyu-staging/雨季/1.mkv".into(),
+                target: "tv/雨季/Season 01/雨季 S01E01.mp4".into(),
+                size: 7,
+            },
+            PublishedFile {
+                source: "guyu-staging/雨季/2.mkv".into(),
+                target: "tv/雨季/Season 01/雨季 S01E02.mp4".into(),
+                size: 7,
+            },
+            PublishedFile {
+                source: "guyu-staging/雨季/3.mkv".into(),
+                target: "tv/雨季/Season 02/雨季 S02E01.mp4".into(),
+                size: 7,
+            },
+            PublishedFile {
+                source: "guyu-staging/雨季/readme.md".into(),
+                target: "tv/雨季/Season 01/readme.md".into(),
+                size: 7,
+            },
+        ],
+    )?;
+    assert_eq!(
+        state.published_episodes("雨季", 1)?,
+        BTreeSet::from([1, 2]),
+        "只按目标季收集集号，忽略无法识别集号的文件"
+    );
+
+    let mut movie = series();
+    movie.kind = MediaKind::Movie;
+    movie.episodes.clear();
+    let movie_id = state.create_task(&movie, None)?;
+    set_published_step(
+        &state,
+        &movie_id,
+        vec![PublishedFile {
+            source: "guyu-staging/雨季/雨季 2024.mp4".into(),
+            target: "movies/雨季/雨季 2024.mp4".into(),
+            size: 7,
+        }],
+    )?;
+    assert_eq!(
+        state.published_episodes("雨季", 1)?,
+        BTreeSet::from([1, 2]),
+        "电影的发布记录不能计入剧集集号"
+    );
+
+    state.delete_task(&id)?;
+    assert_eq!(
+        state.published_episodes("雨季", 1)?,
+        BTreeSet::from([1, 2]),
+        "删除任务不能忘掉已经发布的事实"
+    );
+    assert!(state.published_episodes("别的剧", 1)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn start_task_treats_published_episodes_as_already_in_library() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = cleanup_engine(directory.path(), false)?;
+
+    let mut previous = series();
+    previous.force = false;
+    previous.episodes = vec![2];
+    let previous_id = engine.state.create_task(&previous, None)?;
+    set_published_step(
+        &engine.state,
+        &previous_id,
+        vec![PublishedFile {
+            source: "guyu-staging/雨季/2.mkv".into(),
+            target: "tv/雨季/Season 01/雨季 S01E02.mp4".into(),
+            size: 7,
+        }],
+    )?;
+    engine.state.update_task(
+        &previous_id,
+        ScheduleStatus::Done,
+        100,
+        Some("完成"),
+        None,
+        None,
+        None,
+    )?;
+
+    let mut request = series();
+    request.force = false;
+    request.episodes = vec![1, 2];
+    let id = engine.state.create_task(&request, None)?;
+    let queued = engine.start_task(&id)?;
+    assert_eq!(queued.schedule, ScheduleStatus::Queued);
+    assert_eq!(
+        queued.req.episodes,
+        vec![1],
+        "已有发布记录的集不再进入下载清单"
+    );
+
+    let mut duplicate = series();
+    duplicate.force = false;
+    duplicate.episodes = vec![2];
+    let duplicate_id = engine.state.create_task(&duplicate, None)?;
+    match engine.start_task(&duplicate_id) {
+        Err(StartFailure::Rejected(rejection)) => {
+            assert_eq!(rejection.code, ErrorCode::EpisodeExists);
+        }
+        Err(other) => panic!("应拒绝重复点播已发布的集，实际为 {other}"),
+        Ok(_) => panic!("已有发布记录的集不能再次入队"),
+    }
+    Ok(())
+}
+
+#[test]
+fn successful_task_keeps_local_copies_when_cleanup_is_disabled() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = cleanup_engine(directory.path(), false)?;
+    let request = series();
+    let (published, paths) = write_published_episode_files(directory.path(), &request, &[1, 2])?;
+    let id = create_queued(&engine.state, &request)?;
+    set_published_step(&engine.state, &id, published)?;
+
+    engine.run_task(&id)?;
+
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert_eq!(record.schedule, ScheduleStatus::Done);
+    for (source, target) in paths {
+        assert!(
+            source.is_file(),
+            "默认不应删除暂存文件 {}",
+            source.display()
+        );
+        assert!(
+            target.is_file(),
+            "默认不应删除媒体库副本 {}",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn successful_task_cleans_both_local_copies_when_enabled() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = cleanup_engine(directory.path(), true)?;
+    let request = series();
+    let (published, paths) = write_published_episode_files(directory.path(), &request, &[1, 2])?;
+    let target_dir = paths[0].1.parent().context("目标文件应有父目录")?;
+    let unrelated = target_dir.join("keep.txt");
+    fs::write(&unrelated, b"keep")?;
+    let id = create_queued(&engine.state, &request)?;
+    set_published_step(&engine.state, &id, published)?;
+    // 清理过程中某一侧已被删掉不足为奇，不应让任务失败，也不应阻止另一侧清理。
+    fs::remove_file(&paths[1].0)?;
+
+    engine.run_task(&id)?;
+
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert_eq!(record.schedule, ScheduleStatus::Done);
+    assert_eq!(
+        record.published_files.len(),
+        2,
+        "发布记录要保留，后续据此判断已入库"
+    );
+    assert_eq!(
+        engine.state.published_episodes("雨季", 1)?,
+        BTreeSet::from([1, 2])
+    );
+    for (source, target) in paths {
+        assert!(!source.exists(), "暂存文件应被清理：{}", source.display());
+        assert!(!target.exists(), "媒体库副本应被清理：{}", target.display());
+    }
+    assert!(unrelated.is_file(), "发布记录之外的文件不能被清理");
+    Ok(())
+}
+
+#[test]
+fn partial_task_keeps_local_copies_even_when_cleanup_is_enabled() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = cleanup_engine(directory.path(), true)?;
+    let request = series();
+    let (published, paths) = write_published_episode_files(directory.path(), &request, &[1, 2])?;
+    let id = create_queued(&engine.state, &request)?;
+    set_published_step(&engine.state, &id, published)?;
+    engine
+        .state
+        .set_episode_result(&id, 2, true, Some("第 2 集发布失败"))?;
+
+    engine.run_task(&id)?;
+
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert_eq!(record.schedule, ScheduleStatus::Done);
+    assert!(
+        record
+            .items
+            .iter()
+            .any(|item| item.status == ItemStatus::Failed)
+    );
+    for (source, target) in paths {
+        assert!(source.is_file(), "部分成功时保留暂存文件用于重试");
+        assert!(target.is_file(), "部分成功时保留媒体库副本用于重试");
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_skips_paths_outside_the_configured_roots() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = cleanup_engine(directory.path(), true)?;
+    let outside_source = directory.path().join("escape-source.txt");
+    let outside_target = directory.path().join("escape-target.txt");
+    fs::write(&outside_source, b"outside")?;
+    fs::write(&outside_target, b"outside")?;
+    let request = series();
+    let id = create_queued(&engine.state, &request)?;
+    set_published_step(
+        &engine.state,
+        &id,
+        vec![PublishedFile {
+            source: "../escape-source.txt".into(),
+            target: "../escape-target.txt".into(),
+            size: 7,
+        }],
+    )?;
+
+    engine.run_task(&id)?;
+
+    let record = engine.state.get_task(&id)?.context("无法读取任务")?;
+    assert_eq!(record.schedule, ScheduleStatus::Done);
+    assert!(outside_source.is_file());
+    assert!(outside_target.is_file());
     Ok(())
 }

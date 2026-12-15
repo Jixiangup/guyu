@@ -29,6 +29,8 @@
 
 `PUBLISH_OPENLIST_ROOT` 指向的存储必须是可写的 Local 存储，且它的根目录就是 Jellyfin 的媒体库根目录。
 
+不配置 `PUBLISH_OPENLIST_ROOT` 时本扩展跳过发布。此时如果宿主开启了 `GUYU_CLEANUP_PUBLISHED_LOCAL`，宿主仍会按成功任务清理本机暂存与 `MEDIA_ROOT` 副本，导致本机媒体库丢失文件；该开关只能在发布扩展确实已配置并上传到另一台媒体库时开启。
+
 ## 已知限制
 
 - `full` 才保证内容逐字节一致；`sample` 只覆盖首/中/尾三个 4 MiB 区间，`size` 只保证字节数一致，两者都可能漏掉区间之外的损坏。

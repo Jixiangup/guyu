@@ -43,6 +43,26 @@ fn dev_watch_is_opt_in_and_parses_common_truthy_values() {
 }
 
 #[test]
+fn cleanup_published_local_is_opt_in_and_parses_common_truthy_values() {
+    let config = Config::from_envs(envs(&[])).expect("默认配置应有效");
+    assert!(!config.cleanup_published_local, "发布后清理默认关闭");
+
+    for value in ["1", "true", "TRUE"] {
+        let config = Config::from_envs(envs(&[("GUYU_CLEANUP_PUBLISHED_LOCAL", value)]))
+            .expect("发布后清理开关应可解析");
+        assert!(config.cleanup_published_local, "{value} 应开启发布后清理");
+    }
+    for value in ["0", "false", "yes", ""] {
+        let config = Config::from_envs(envs(&[("GUYU_CLEANUP_PUBLISHED_LOCAL", value)]))
+            .expect("非法取值按关闭处理");
+        assert!(
+            !config.cleanup_published_local,
+            "{value:?} 不应开启发布后清理"
+        );
+    }
+}
+
+#[test]
 fn empty_values_count_as_unset() {
     let config = Config::from_envs(envs(&[("GUYU_LISTEN_ADDR", ""), ("GUYU_API_KEY", "")]))
         .expect("空字符串应按未设置处理");

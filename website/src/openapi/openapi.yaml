@@ -1180,6 +1180,7 @@ paths:
                     defaults:
                       GUYU_API_KEY: guyu
                       GUYU_COMPLETE_LIMIT: '10'
+                      GUYU_CLEANUP_PUBLISHED_LOCAL: 'false'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '405':
@@ -3596,7 +3597,7 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: 内置默认值（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`、`TMDB_BASE_URL`、`TMDB_LANGUAGE`）。
+          description: 内置默认值（`GUYU_API_KEY`、`GUYU_COMPLETE_LIMIT`、`GUYU_CLEANUP_PUBLISHED_LOCAL`、`TMDB_BASE_URL`、`TMDB_LANGUAGE`）。
 
     ConfigTestRequest:
       x-rust-type: guyu_api::ConfigTestRequest

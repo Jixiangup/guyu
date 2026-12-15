@@ -71,6 +71,10 @@ fn config_view(engine: &crate::engine::Engine) -> Result<ConfigView, ApiError> {
             DEFAULT_COMPLETE_LIMIT.to_string(),
         ),
         (
+            "GUYU_CLEANUP_PUBLISHED_LOCAL".to_string(),
+            "false".to_string(),
+        ),
+        (
             "TMDB_BASE_URL".to_string(),
             DEFAULT_TMDB_BASE_URL.to_string(),
         ),

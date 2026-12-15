@@ -4,7 +4,7 @@
 //! 并发请求因此先到先得，后到者拿到明确的 [`TaskError`]，不会出现两个调用方都认为自己成功。
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -15,8 +15,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types
 
 use guyu_api::{CandidateAttempt, MetadataStatus, TaskActions, TaskMetadata, TransferInfo};
 use guyu_core::{
-    Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, Profile, PublishedFile,
-    RunStatus, ScheduleStatus, TaskRequest, run_status, split_season_suffix,
+    Candidate, CloudFile, DownloadedFile, EpisodeItem, Grant, ItemStatus, MediaKind, Profile,
+    PublishedFile, RunStatus, ScheduleStatus, TaskRequest, episode_ref, run_status,
+    split_season_suffix,
 };
 
 /// 任务记录（含对外展示用的时间戳）。
@@ -1634,6 +1635,50 @@ impl State {
             return Ok(None);
         };
         get_task_record(&self.conn(), id_num)
+    }
+
+    /// 按任务发布记录汇总某一季已成功发布到媒体库的集号。
+    ///
+    /// 发布记录是「已入库」的事实来源之一：启用发布后清理后，本机副本已删除，
+    /// 仍需避免补全或再次点播时重复下载。记录按任务的标题与季匹配，包含已软删除
+    /// 任务的发布历史；不核对远端文件当前是否仍然存在，需要重新上传时要显式指定
+    /// 集号并带 `force` 重新点播。
+    pub fn published_episodes(&self, title: &str, season: u32) -> Result<BTreeSet<u32>, TaskError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT req_json, published_json FROM tasks
+             WHERE published_json NOT IN ('[]', '')",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut episodes = BTreeSet::new();
+        for row in rows {
+            let (req_json, published_json) = row?;
+            let request: TaskRequest =
+                serde_json::from_str(&req_json).context("任务反序列化失败")?;
+            if request.kind == MediaKind::Movie
+                || request.title != title
+                || request.effective_season() != season
+            {
+                continue;
+            }
+            let published: Vec<PublishedFile> =
+                serde_json::from_str(&published_json).context("已发布文件反序列化失败")?;
+            for file in published {
+                let Some(parsed) = Path::new(&file.target)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(episode_ref)
+                else {
+                    continue;
+                };
+                if parsed.belongs_to(season) {
+                    episodes.insert(u32::from(parsed.episode));
+                }
+            }
+        }
+        Ok(episodes)
     }
 
     /// 读取 worker 启动时要恢复的任务，按创建顺序返回标识和调度状态。

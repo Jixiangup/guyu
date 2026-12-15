@@ -74,6 +74,7 @@ async fn get_config_returns_stored_overrides_and_defaults() {
     assert_eq!(body["stored"]["QUARK_COOKIE"], "cookie-1");
     assert_eq!(body["defaults"]["GUYU_API_KEY"], "guyu");
     assert_eq!(body["defaults"]["GUYU_COMPLETE_LIMIT"], "10");
+    assert_eq!(body["defaults"]["GUYU_CLEANUP_PUBLISHED_LOCAL"], "false");
 }
 
 #[tokio::test]
@@ -802,4 +803,31 @@ async fn patch_config_applies_complete_limit_immediately() {
 
     let current = harness.engine.config.read().expect("配置锁应可用");
     assert_eq!(current.complete_limit, 42, "保存后立即生效，无需重启");
+}
+
+#[tokio::test]
+async fn patch_config_applies_cleanup_switch_immediately() {
+    let harness = harness();
+    assert!(
+        !harness
+            .engine
+            .config
+            .read()
+            .expect("配置锁应可用")
+            .cleanup_published_local
+    );
+
+    let reply = support::send(
+        &harness.app,
+        patch_request(
+            "/api/v1/config",
+            &json!({"values": {"GUYU_CLEANUP_PUBLISHED_LOCAL": "true"}}),
+            Some(bearer(TOKEN)),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    let current = harness.engine.config.read().expect("配置锁应可用");
+    assert!(current.cleanup_published_local, "保存后立即生效，无需重启");
 }

@@ -4,7 +4,7 @@ description: 宿主与扩展的配置字段、默认值，以及怎样批准扩�
 group: 使用
 groupOrder: 2
 order: 1
-updated: 2026.12.14
+updated: 2026.12.15
 ---
 
 宿主配置优先读取进程环境变量，其次是 SQLite 保存值、当前工作目录的 `.env`（模板见 `.env.example`）和内置默认值。扩展配置由各自的 manifest 声明。官方扩展优先使用扩展配置 API 保存的值，再回退到原有的宿主设置与环境变量。
@@ -29,6 +29,7 @@ updated: 2026.12.14
 | `TMDB_BASE_URL` | `metadata-tmdb` | `https://api.themoviedb.org` | 可改成镜像或代理地址 |
 | `TMDB_LANGUAGE` | `metadata-tmdb` | `zh-CN` | 元数据语言 |
 | `GUYU_COMPLETE_LIMIT` | 宿主 | `10` | 一次补全任务最多补几集（1 到 100）；每集约 1 到 2 GB，缺得多就多提交几次 |
+| `GUYU_CLEANUP_PUBLISHED_LOCAL` | 宿主 | 关闭 | 发布成功后清理暂存源文件和 `MEDIA_ROOT` 本机副本；只在媒体库由发布扩展送到另一台机器时开启 |
 | `PUBLISH_OPENLIST_ROOT` | `publisher-openlist` | 空 | 成品要送到的 OpenList 挂载路径，如 `/nas-media`；该存储须是可写的 Local 存储，且根目录就是 Jellyfin 媒体库根。不填则跳过发布（宿主与媒体库在同一台机器时） |
 | `PUBLISH_OPENLIST_VERIFY` | `publisher-openlist` | `full` | 上传后校验档位：`full` 完整 sha256、`sample` 首/中/尾各 4 MiB、`size` 只比大小 |
 | `JELLYFIN_URL` | `notifier-jellyfin` | 空 | Jellyfin 地址 |
@@ -72,6 +73,13 @@ updated: 2026.12.14
 - 默认值：关闭。`1` 或 `true` 开启。
 - 必填：否。**只在启动时读取**，修改后需重启宿主。
 - 注意：只自动发现本地构建出来的完整包，删除标记或目录不等于卸载扩展。默认关闭，生产环境保持关闭。开发流程见[扩展开发](/docs/extensions/#本地开发热更新)。
+
+### `GUYU_CLEANUP_PUBLISHED_LOCAL`
+
+- 作用：发布成功后清理本机副本。值为 `1` 或 `true` 时，任务最终为 `done`（全部集成功，不是 `partial`）后，宿主按任务的发布记录删除 `STAGING_DIR` 下的源文件与 `MEDIA_ROOT` 下的目标文件；两份目录项都删除后磁盘空间才释放。之后「是否已入库」按 `MEDIA_ROOT` 现存文件与同标题、同季的任务发布记录取并集判断，补全不会重复下载。
+- 默认值：关闭。`1` 或 `true` 开启，`0`、`false` 或其它值都不开启。
+- 必填：否。可用环境变量、`.env` 或 `PATCH /api/v1/config` 设置；保存后下一个结束的任务即生效，无需重启。
+- 注意：**只在媒体库位于另一台机器、发布扩展确实会把成品上传并校验时开启。** 如果 Jellyfin 读取的就是本机 `MEDIA_ROOT`，或 `PUBLISH_OPENLIST_ROOT` 留空让发布扩展直接跳过，任务仍会按成功处理，开启后会删掉媒体库唯一的副本。`partial`、`failed`、`cancelled` 不清理本机副本；发布记录只表示曾经成功发布，不核对远端文件现在是否还在，远端被手工删除时请显式指定集号并带 `force` 重新点播。开关不会追溯清理已经结束任务留下的副本，只对之后结束的任务生效；旧副本需要重跑对应任务或手动清理。
 
 ### `GUYU_WEBHOOK_URL` 与 `GUYU_WEBHOOK_SECRET`
 
