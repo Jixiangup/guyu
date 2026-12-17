@@ -235,6 +235,28 @@ impl State {
         found.map(|row| self.build_record(&conn, row)).transpose()
     }
 
+    /// 读取某一季的首播年份（取季首播日期的前四位）。找不到该季或日期时返回 `None`。
+    ///
+    /// 同名作品可能有多季跨年播出；搜索时区分季版本应使用这一季自己的年份，
+    /// 不能用作品首播年份代替每一季。
+    ///
+    /// # Errors
+    ///
+    /// 查询媒体季信息失败时返回错误。
+    pub fn season_air_year(&self, media_id: &str, season: u32) -> Result<Option<u32>> {
+        let conn = self.conn();
+        let air_date: String = conn
+            .query_row(
+                "SELECT COALESCE(air_date, '') FROM media_season WHERE media_id = ?1 AND number = ?2",
+                params![media_id, season],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("读取季首播日期失败")?
+            .unwrap_or_default();
+        Ok(air_date.get(..4).and_then(|year| year.parse::<u32>().ok()))
+    }
+
     /// 补充数据源详情：标题、简介、海报与全部分季。
     ///
     /// # Errors

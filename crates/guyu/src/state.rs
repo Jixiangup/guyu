@@ -1212,7 +1212,7 @@ impl State {
         Ok(draft)
     }
 
-    /// 复制任意任务的可编辑输入，生成一个新草稿。原任务的状态、日志与产物不受影响。
+    /// 复制任意任务的可编辑输入，生成一个新草稿。新草稿使用当前默认方案；原任务的状态、日志、方案快照与产物不受影响。
     pub fn copy_to_draft(&self, id: &str) -> Result<String, TaskError> {
         let id_num = parse_id(id).ok_or(TaskError::NotFound)?;
         let mut conn = self.conn();
@@ -1225,8 +1225,10 @@ impl State {
         let req_json = serde_json::to_string(&req).context("任务序列化失败")?;
         let items_json =
             serde_json::to_string(&pending_items(&req.episodes)).context("分集状态序列化失败")?;
-        let profile_yaml =
-            serde_yaml::to_string(&record.profile).context("序列化任务方案快照失败")?;
+        // 复制的是可编辑输入，不是旧任务的执行方案；新草稿跟随当前默认方案，才能应用之后保存的策略。
+        let profile_yaml: String = transaction
+            .query_row(DEFAULT_PROFILE_BODY, [], |row| row.get(0))
+            .context("复制任务时读取默认方案失败")?;
         let now = now_ms();
         transaction.execute(
             "INSERT INTO tasks(req_json, stage, schedule, created_at, updated_at, items_json, profile_yaml)
@@ -1874,6 +1876,14 @@ impl State {
         } else {
             (None, None, None, None)
         };
+        if !resume_from_failed_step {
+            // 从第一步重跑会重新搜索、校验并产生新的候选编号；旧的人工选择
+            // 可能已经不在新候选池里，不能继续沿用。
+            transaction.execute(
+                "UPDATE tasks SET chosen = NULL, chosen_source = NULL WHERE id = ?1",
+                [id_num],
+            )?;
+        }
         transaction.execute(
             "UPDATE tasks SET stage = ?2, schedule = ?2, progress = 0, message = NULL,
              error = NULL, step = ?3, step_index = ?4, step_label = ?5, completed_step = ?6,

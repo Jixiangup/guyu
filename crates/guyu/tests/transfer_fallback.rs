@@ -3,11 +3,16 @@
 use std::sync::Arc;
 
 use guyu_api::CandidateAttempt;
-use guyu_core::{ArtifactKind, Candidate, ItemStatus, MediaKind, TaskRequest};
+use guyu_core::{
+    ArtifactKind, Candidate, CloudFile, ItemStatus, MediaKind, ScheduleStatus, TaskRequest,
+};
 use guyu_host::extension::ExtensionRegistry;
 use guyu_host::{
     Engine, State,
-    engine::{attempt_episodes_for, pick_candidate, remaining_episodes, step_request},
+    engine::{
+        attempt_episodes_for, pick_candidate, remaining_episodes, step_request,
+        transferred_episodes_for,
+    },
 };
 
 fn request(episodes: &[u32]) -> TaskRequest {
@@ -205,4 +210,139 @@ fn candidate_without_target_episodes_is_not_attempted() {
     let mut record = record_with_items(&[163, 164], &[]);
     record.candidates = vec![candidate("other", &["仙逆.S01E001.mkv"], "{}")];
     assert!(pick_candidate(&record, &[163, 164], 1).is_none());
+}
+
+fn cloud_file(path: &str) -> CloudFile {
+    CloudFile {
+        id: path.to_string(),
+        name: path.to_string(),
+        size: None,
+    }
+}
+
+#[test]
+fn partial_transfer_result_only_marks_returned_episodes_and_continues_with_next_candidate() {
+    let mut record = record_with_items(&[1, 2], &[]);
+    record.candidates = vec![
+        candidate(
+            "partial",
+            &["剧.S01E01.mkv", "剧.S01E02.mkv"],
+            r#"{"episode_entries":[
+                {"episode":1,"fid":"f1","name":"剧.S01E01.mkv","path":"剧.S01E01.mkv"},
+                {"episode":2,"fid":"f2","name":"剧.S01E02.mkv","path":"剧.S01E02.mkv"}
+            ]}"#,
+        ),
+        candidate(
+            "other",
+            &["剧.S01E02.mkv"],
+            r#"{"episode_entries":[
+                {"episode":2,"fid":"f3","name":"剧.S01E02.mkv","path":"剧.S01E02.mkv"}
+            ]}"#,
+        ),
+    ];
+    let transferred = vec![cloud_file("/guyu-staging/电视剧/剧/剧.S01E01.mkv")];
+    let got = transferred_episodes_for(&record.candidates[0], &transferred, &[1, 2], 1);
+    assert_eq!(got, vec![1], "只返回了第 1 集时不能把第 2 集也标成功");
+    record.items[0].status = ItemStatus::Done;
+    record.items[0].error = None;
+    assert_eq!(remaining_episodes(&record, &request(&[1, 2])), vec![2]);
+    record.attempts.push(CandidateAttempt {
+        candidate_id: "partial".into(),
+        episodes: vec![2],
+        reason: "候选只转存了部分目标集".into(),
+        at: 1,
+        round: 0,
+    });
+    assert_eq!(
+        pick_candidate(&record, &[2], 1).map(|candidate| candidate.id),
+        Some("other".to_string()),
+        "部分覆盖的候选记录缺集尝试后，应由下一个候选补剩余集"
+    );
+}
+
+#[test]
+fn transferred_files_map_by_marker_and_verified_entries_without_guessing_duplicates() {
+    let marked = candidate(
+        "c1",
+        &["video.mp4"],
+        r#"{"episode_entries":[
+            {"episode":5,"fid":"a","name":"video.mp4","path":"A/video.mp4"},
+            {"episode":6,"fid":"b","name":"video.mp4","path":"B/video.mp4"}
+        ]}"#,
+    );
+    let files = vec![
+        cloud_file("/guyu-staging/电视剧/剧/S01E05/video.mp4"),
+        cloud_file("/guyu-staging/电视剧/剧/S01E06/video.mp4"),
+    ];
+    assert_eq!(
+        transferred_episodes_for(&marked, &files, &[5, 6], 1),
+        vec![5, 6]
+    );
+    // 同名文件没有目录标记时无法分辨属于哪一集，不能瞎猜。
+    let ambiguous = vec![cloud_file("/guyu-staging/电视剧/剧/video.mp4")];
+    assert!(transferred_episodes_for(&marked, &ambiguous, &[5, 6], 1).is_empty());
+
+    let variety = candidate(
+        "c2",
+        &["20261213 第10期中.mp4"],
+        r#"{"episode_entries":[
+            {"episode":21,"fid":"c","name":"20261213 第10期中.mp4","path":"20261213 第10期中.mp4"}
+        ]}"#,
+    );
+    let files = vec![cloud_file(
+        "/guyu-staging/综艺/剧/S04E21/20261213 第10期中.mp4",
+    )];
+    assert_eq!(
+        transferred_episodes_for(&variety, &files, &[21], 4),
+        vec![21]
+    );
+
+    // 只有手动链接、没有校验映射时，单集转存仍按请求的唯一目标集确认。
+    let manual = candidate("manual", &[], "{}");
+    let files = vec![cloud_file("/guyu-staging/电视剧/剧/uncut-name.mkv")];
+    assert_eq!(transferred_episodes_for(&manual, &files, &[7], 1), vec![7]);
+}
+
+#[test]
+fn retrying_partial_task_keeps_done_episodes_and_clears_stale_choice() {
+    let engine = Engine::new(
+        guyu_host::Config::from_envs(Default::default()).expect("配置"),
+        Arc::new(State::open_in_memory().expect("状态库")),
+        Arc::new(ExtensionRegistry::empty()),
+    );
+    let request = request(&[1, 2]);
+    let id = engine.state.create_task(&request, None).expect("草稿");
+    engine
+        .state
+        .set_episode_result(&id, 1, false, None)
+        .expect("第 1 集已入库");
+    engine
+        .state
+        .set_episode_result(&id, 2, true, Some("发布失败"))
+        .expect("第 2 集失败");
+    engine
+        .state
+        .update_task(
+            &id,
+            ScheduleStatus::Done,
+            100,
+            Some("部分完成"),
+            None,
+            Some("old-choice"),
+            None,
+        )
+        .expect("部分完成");
+    let retried = engine.state.retry_task(&id).expect("部分完成可重试");
+    assert_eq!(retried.schedule, ScheduleStatus::Queued);
+    let statuses: Vec<(u32, ItemStatus)> = retried
+        .items
+        .iter()
+        .map(|item| (item.episode, item.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![(1, ItemStatus::Done), (2, ItemStatus::Pending)]
+    );
+    assert_eq!(retried.chosen, None, "从第一步重跑不能沿用旧候选编号");
+    assert_eq!(retried.attempt_round, 1);
 }

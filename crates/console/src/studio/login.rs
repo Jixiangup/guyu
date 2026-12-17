@@ -195,6 +195,8 @@ pub fn render(
                     .text_color(colors.foreground.alpha(0.82))
                     .child("连接到谷雨"),
             )
+            // 与主窗口的拖动区相同：Windows 靠窗口控件命中区把这里的拖动交还给系统。
+            .window_control_area(gpui_kit::WindowControlArea::Drag)
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|_, _, window, _| window.start_window_move()),

@@ -141,26 +141,6 @@ pub fn variety_token(text: &str) -> Option<(u32, Option<char>)> {
     Some((number, part))
 }
 
-/// 目标集的标题/日期是否能对上这个文件。
-fn hint_matches_file(file_name: &str, hint: &EpisodeHint) -> bool {
-    // 播出日期最可靠：2026-12-13 → 文件名里的 20261213。
-    if let Some(date) = hint.air_date.as_deref() {
-        let compact: String = date.chars().filter(char::is_ascii_digit).collect();
-        if compact.len() == 8 && file_name.contains(&compact) {
-            return true;
-        }
-    }
-
-    let name = hint.name.as_deref().unwrap_or_default();
-    if let (Some(target), Some(file)) = (variety_token(name), variety_token(file_name)) {
-        return target == file;
-    }
-    match (parse_episode(name), parse_episode(file_name)) {
-        (Some((_, target)), Some((_, file))) => target == file,
-        _ => false,
-    }
-}
-
 /// 从文件名解析 `(季, 集)`：季可以没有标记（None）。
 ///
 /// 带季标记时季号必须被核对：第七季的第 3 集不能当成第一季的第 3 集。
@@ -454,6 +434,18 @@ pub struct EpisodeHint {
     pub air_date: Option<String>,
 }
 
+/// 分享内一个已确认属于某集的实际文件。
+///
+/// 文件名本身不能作为身份：同一分享的不同目录可能都有 `01.mp4`。`fid` 是分享内
+/// 稳定的文件标识，`path` 是从分享根目录开始的相对路径，两者一起用于后续转存
+/// 与下载阶段定位文件，避免同名文件串集。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFile {
+    pub fid: String,
+    pub name: String,
+    pub path: String,
+}
+
 /// 从 `SearchQuery.params` 读取宿主传来的目标集提示。
 pub fn episode_hints(params: &str) -> BTreeMap<u32, EpisodeHint> {
     let value: Value = serde_json::from_str(params).unwrap_or(Value::Null);
@@ -595,8 +587,12 @@ pub struct Inspection {
     pub coverage: Coverage,
     /// 每个已确认集号对应的文件名，按集号升序。
     pub episodes: BTreeMap<u32, Vec<String>>,
+    /// 每个已确认集号对应的分享内文件条目（稳定 fid 与相对路径）。
+    pub episode_entries: BTreeMap<u32, Vec<VerifiedFile>>,
     /// 电影或没有目标集号时命中的可读视频文件。
     pub files: Vec<String>,
+    /// 电影目标命中的文件条目。
+    pub file_entries: Vec<VerifiedFile>,
     /// 结论说明，写入候选 meta 与日志。
     pub detail: String,
 }
@@ -606,7 +602,9 @@ impl Inspection {
         Self {
             coverage,
             episodes: BTreeMap::new(),
+            episode_entries: BTreeMap::new(),
             files: Vec::new(),
+            file_entries: Vec::new(),
             detail: detail.into(),
         }
     }
@@ -753,67 +751,105 @@ pub fn parse_quark_share(share_url: &str) -> Option<(String, String)> {
     Some((id, passcode))
 }
 
-/// 可直接入库的媒体文件（视频），或宿主能本地解压的单集压缩包（zip）。
-fn is_video(name: &str) -> bool {
+/// 可直接入库的直出视频文件，不含需要宿主解压的压缩包。
+fn is_direct_video(name: &str) -> bool {
     matches!(
         Path::new(name)
             .extension()
             .and_then(|ext| ext.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm" | "zip")
+        Some("mkv" | "mp4" | "m4v" | "avi" | "mov" | "ts" | "m2ts" | "webm")
     )
 }
 
-fn parse_share_items(list: Option<&Value>) -> Vec<ShareItem> {
-    list.and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|entry| {
-                    Some(ShareItem {
-                        fid: entry.get("fid")?.as_str()?.to_string(),
-                        name: entry.get("file_name")?.as_str()?.to_string(),
-                        dir: entry.get("dir").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// 可直接入库的媒体文件（视频），或宿主能本地解压的单集压缩包（zip）。
+fn is_video(name: &str) -> bool {
+    is_direct_video(name)
+        || matches!(
+            Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("zip")
+        )
 }
 
-/// 分享根目录：一次调用同时拿到 stoken 与顶层列表。
+/// 把分页响应里的列表读成条目；缺少列表字段说明响应不可用，不能当成「空目录」。
+fn parse_share_list(list: Option<&Value>, context: &str) -> Result<Vec<ShareItem>, InspectError> {
+    let Some(list) = list.and_then(Value::as_array) else {
+        return Err(InspectError::Temporary(format!(
+            "{context}缺少文件列表，无法确认目录范围"
+        )));
+    };
+    Ok(list
+        .iter()
+        .filter_map(|entry| {
+            Some(ShareItem {
+                fid: entry.get("fid")?.as_str()?.to_string(),
+                name: entry.get("file_name")?.as_str()?.to_string(),
+                dir: entry.get("dir").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect())
+}
+
+/// 根目录每页条数。分享详情接口支持分页；之前只读了第一页，根目录超过一页时
+/// 后面的目标集会被误判为缺失。
+const ROOT_PAGE_SIZE: usize = 200;
+
+/// 分享根目录：同时拿到 stoken 与顶层列表，并读完根目录的所有页。
+/// 返回 `(stoken, 条目, 分页是否读完)`。
 fn load_share(
     source: &mut impl JsonSource,
     pwd_id: &str,
     passcode: &str,
-) -> Result<(String, Vec<ShareItem>), InspectError> {
+) -> Result<(String, Vec<ShareItem>, bool), InspectError> {
     let mut url = Url::parse(&format!("{QUARK_BASE}{QUARK_SHARE_DETAIL}"))
         .map_err(|_| InspectError::Temporary("接口地址无效".to_string()))?;
     url.query_pairs_mut()
         .append_pair("pr", "ucpro")
         .append_pair("fr", "third");
-    let value = source.fetch_json(
-        "POST",
-        url.to_string(),
-        Some(json!({
-            "pwd_id": pwd_id,
-            "passcode": passcode,
-            "page": 1,
-            "size": 200,
-            "force": 0,
-        })),
-    )?;
-    let stoken = value
-        .pointer("/data/token_info/stoken")
-        .and_then(Value::as_str)
-        .filter(|stoken| !stoken.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            // 没有 stoken 可能是提取码问题，也可能是服务端换了响应：按待验证处理。
-            InspectError::Temporary("分享详情里没有 stoken".to_string())
-        })?;
-    let items = parse_share_items(value.pointer("/data/detail_info/list"));
-    Ok((stoken, items))
+    let mut stoken: Option<String> = None;
+    let mut items = Vec::new();
+    let mut complete = false;
+    for page in 1..=MAX_PAGES {
+        let value = source.fetch_json(
+            "POST",
+            url.to_string(),
+            Some(json!({
+                "pwd_id": pwd_id,
+                "passcode": passcode,
+                "page": page,
+                "size": ROOT_PAGE_SIZE,
+                "force": 0,
+            })),
+        )?;
+        if stoken.is_none() {
+            stoken = Some(
+                value
+                    .pointer("/data/token_info/stoken")
+                    .and_then(Value::as_str)
+                    .filter(|stoken| !stoken.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        // 没有 stoken 可能是提取码问题，也可能是服务端换了响应：按待验证处理。
+                        InspectError::Temporary("分享详情里没有 stoken".to_string())
+                    })?,
+            );
+        }
+        let list = parse_share_list(value.pointer("/data/detail_info/list"), "分享根目录")?;
+        let count = list.len();
+        items.extend(list);
+        if count < ROOT_PAGE_SIZE {
+            complete = true;
+            break;
+        }
+    }
+    let stoken =
+        stoken.ok_or_else(|| InspectError::Temporary("分享详情里没有 stoken".to_string()))?;
+    Ok((stoken, items, complete))
 }
 
 /// 列一个分享目录的全部页。返回 `(条目, 分页是否读完)`。
@@ -824,6 +860,7 @@ fn load_dir(
     pdir_fid: &str,
 ) -> Result<(Vec<ShareItem>, bool), InspectError> {
     let mut items = Vec::new();
+    let mut previous_page: Option<Vec<(String, String, bool)>> = None;
     for page in 1..=MAX_PAGES {
         let mut url = Url::parse(&format!("{QUARK_BASE}{QUARK_SHARE_PAGE}"))
             .map_err(|_| InspectError::Temporary("接口地址无效".to_string()))?;
@@ -839,10 +876,26 @@ fn load_dir(
             .append_pair("_fetch_total", "0")
             .append_pair("_fetch_share", "0");
         let value = source.fetch_json("GET", url.to_string(), None)?;
-        let list = parse_share_items(value.pointer("/data/list"));
+        let list = parse_share_list(value.pointer("/data/list"), "分享子目录")?;
+        let snapshot: Vec<(String, String, bool)> = list
+            .iter()
+            .map(|item| (item.fid.clone(), item.name.clone(), item.dir))
+            .collect();
+        // 某些网关在页码越界时会重复返回上一页；同样的整页反复出现不能当成
+        // 「还有很多页」或「已读完」，而是范围不完整。
+        if page > 1 && previous_page.as_ref() == Some(&snapshot) {
+            return Ok((items, false));
+        }
         let count = list.len();
+        let total = value
+            .pointer("/data/total")
+            .and_then(Value::as_u64)
+            .or_else(|| value.get("total").and_then(Value::as_u64))
+            .map(|total| total as usize);
         items.extend(list);
-        if count < PAGE_SIZE {
+        previous_page = Some(snapshot);
+        let reached_total = total.is_some_and(|total| items.len() >= total);
+        if reached_total || (total.is_none() && count < PAGE_SIZE) {
             return Ok((items, true));
         }
     }
@@ -850,9 +903,176 @@ fn load_dir(
     Ok((items, false))
 }
 
+/// 文件名里的播出日期，例如 `20261213` 或 `2026-12-13`，统一成 8 位数字。
+fn file_air_date(name: &str) -> Option<String> {
+    let mut digits = String::new();
+    let mut result = None;
+    for character in name.chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
+            if digits.len() == 8 && result.is_none() {
+                if digits.starts_with("19") || digits.starts_with("20") {
+                    result = Some(digits.clone());
+                }
+                digits.clear();
+            }
+        } else {
+            digits.clear();
+        }
+    }
+    result
+}
+
+/// 文件与目标集之间的匹配证据强度：越大越可靠。
+fn variety_match_strength(
+    file: &str,
+    episode: u32,
+    episodes: &[u32],
+    hints: &BTreeMap<u32, EpisodeHint>,
+) -> Option<u8> {
+    let hint = hints.get(&episode);
+    let file_token = variety_token(file);
+    if let (Some(file_token), Some(hint_name)) = (file_token, hint.and_then(|h| h.name.as_deref()))
+        && let Some(target_token) = variety_token(hint_name)
+    {
+        if file_token != target_token {
+            return None;
+        }
+        // 文件名明确写出同一期的同一段（上/中/下），这是最强证据。
+        return Some(3);
+    }
+
+    let parsed = parse_episode(file).map(|(_, episode)| u32::from(episode));
+    if parsed == Some(episode) {
+        // 文件名里明确写着目标集号。
+        return Some(2);
+    }
+
+    // 日期只能辅助：同一天有多集时，日期无法区分是哪一集。
+    if let Some(compact) = file_air_date(file) {
+        let same_date: Vec<u32> = episodes
+            .iter()
+            .copied()
+            .filter(|number| {
+                hints.get(number).is_some_and(|hint| {
+                    hint.air_date.as_deref().is_some_and(|date| {
+                        date.chars()
+                            .filter(char::is_ascii_digit)
+                            .collect::<String>()
+                            == compact
+                    })
+                })
+            })
+            .collect();
+        if same_date == [episode] {
+            // 若目标集标题明确带期号/上下段，而文件没有任何期号证据，
+            // 仅凭日期仍不足以排除同日另一集混在别的合辑里；这里只在文件
+            // 没有明确冲突的期号时使用，留作弱证据。
+            if hint
+                .and_then(|h| h.name.as_deref())
+                .and_then(variety_token)
+                .is_none()
+                || file_token.is_none()
+            {
+                return Some(1);
+            }
+        }
+    }
+    None
+}
+
+/// 在一批目标集里给单个文件找出唯一匹配的集号。
+/// 强证据（期号上下段）优先于文件名集号，文件名集号优先于唯一日期。
+fn match_file_to_episode(
+    file: &str,
+    episodes: &[u32],
+    hints: &BTreeMap<u32, EpisodeHint>,
+) -> Option<u32> {
+    let mut scored: Vec<(u8, u32)> = episodes
+        .iter()
+        .filter_map(|episode| {
+            variety_match_strength(file, *episode, episodes, hints).map(|score| (score, *episode))
+        })
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_unstable_by(|left, right| right.cmp(left));
+    let best = scored.first()?.0;
+    let mut winners: Vec<u32> = scored
+        .iter()
+        .filter(|(score, _)| *score == best)
+        .map(|(_, episode)| *episode)
+        .collect();
+    winners.sort_unstable();
+    winners.dedup();
+    (winners.len() == 1).then_some(winners[0])
+}
+
+fn join_share_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn path_season(prefix: &str) -> Option<u32> {
+    for component in prefix.split('/').rev().filter(|part| !part.is_empty()) {
+        if let Some(parts) = SEASON_MARKER.as_ref().ok()?.captures(component) {
+            let raw = parts.get(1).or_else(|| parts.get(2))?.as_str();
+            if let Some(season) = parse_season_number(raw) {
+                return Some(season);
+            }
+        }
+    }
+    None
+}
+
+fn component_episode(
+    component: &str,
+    season: u32,
+    episodes: &[u32],
+    hints: &BTreeMap<u32, EpisodeHint>,
+) -> Option<u32> {
+    if let Some((Some(component_season), _)) = parse_episode(component)
+        && component_season != season
+    {
+        return None;
+    }
+    match_file_to_episode(component, episodes, hints)
+}
+
+/// 先按文件名判断；文件名无法区分时（同名文件、只有日期/期号的子目录），
+/// 用目录路径里的季集、期号或日期证据定位。多个目录给出冲突证据时保持未知。
+fn match_path_to_episode(
+    prefix: &str,
+    name: &str,
+    season: u32,
+    episodes: &[u32],
+    hints: &BTreeMap<u32, EpisodeHint>,
+) -> Option<u32> {
+    if let Some(episode) = match_file_to_episode(name, episodes, hints) {
+        return Some(episode);
+    }
+    let mut matched: Option<u32> = None;
+    for component in prefix.split('/').rev().filter(|part| !part.is_empty()) {
+        let Some(episode) = component_episode(component, season, episodes, hints) else {
+            continue;
+        };
+        match matched {
+            None => matched = Some(episode),
+            Some(previous) if previous == episode => {}
+            Some(_) => return None,
+        }
+    }
+    matched
+}
+
 /// 扫描一批条目，把命中目标季目标集的视频记进结果。
 fn scan_items(
     items: &[ShareItem],
+    prefix: &str,
     targets: &Targets,
     inspection: &mut Inspection,
     hints: &BTreeMap<u32, EpisodeHint>,
@@ -861,27 +1081,53 @@ fn scan_items(
         .iter()
         .filter(|item| !item.dir && is_video(&item.name))
     {
+        // 预告/花絮/样片即使扩展名是视频，也不能当成正片或目标集。
+        if is_noise(&item.name)
+            || parse_episode(&item.name).is_none()
+                && (item.name.to_lowercase().contains("sample")
+                    || item.name.to_lowercase().contains("trailer")
+                    || item.name.contains("预告")
+                    || item.name.contains("花絮")
+                    || item.name.contains("特别篇")
+                    || item.name.contains("番外"))
+        {
+            continue;
+        }
+        let path = join_share_path(prefix, &item.name);
         match targets {
             Targets::Episodes { season, episodes } => {
-                if file_season(&item.name).is_some_and(|file_season| file_season != *season) {
+                let file_season = file_season(&item.name).or_else(|| path_season(prefix));
+                if file_season.is_some_and(|file_season| file_season != *season) {
                     continue;
                 }
-                let parsed = parse_episode(&item.name).map(|(_, episode)| u32::from(episode));
-                let matched = episodes.iter().copied().find(|episode| {
-                    hints
-                        .get(episode)
-                        .is_some_and(|hint| hint_matches_file(&item.name, hint))
-                        || parsed == Some(*episode)
-                });
-                if let Some(episode) = matched {
-                    inspection
-                        .episodes
-                        .entry(episode)
-                        .or_default()
-                        .push(item.name.clone());
-                }
+                let Some(episode) =
+                    match_path_to_episode(prefix, &item.name, *season, episodes, hints)
+                else {
+                    continue;
+                };
+                inspection
+                    .episodes
+                    .entry(episode)
+                    .or_default()
+                    .push(path.clone());
+                inspection
+                    .episode_entries
+                    .entry(episode)
+                    .or_default()
+                    .push(VerifiedFile {
+                        fid: item.fid.clone(),
+                        name: item.name.clone(),
+                        path,
+                    });
             }
-            Targets::Movie => inspection.files.push(item.name.clone()),
+            Targets::Movie => {
+                inspection.files.push(path.clone());
+                inspection.file_entries.push(VerifiedFile {
+                    fid: item.fid.clone(),
+                    name: item.name.clone(),
+                    path,
+                });
+            }
             Targets::Unspecified => {}
         }
     }
@@ -897,11 +1143,19 @@ fn file_season(name: &str) -> Option<u32> {
     parse_season_number(raw)
 }
 
-fn child_dirs(items: &[ShareItem]) -> Vec<String> {
+struct DirNode {
+    fid: String,
+    path: String,
+}
+
+fn child_dirs(items: &[ShareItem], prefix: &str) -> Vec<DirNode> {
     items
         .iter()
         .filter(|item| item.dir)
-        .map(|item| item.fid.clone())
+        .map(|item| DirNode {
+            fid: item.fid.clone(),
+            path: join_share_path(prefix, &item.name),
+        })
         .collect()
 }
 
@@ -948,7 +1202,7 @@ pub fn inspect_share_with_hints(
         inspection.detail = "校验列目录预算已用尽".to_string();
         return inspection;
     }
-    let (stoken, root) = match load_share(source, pwd_id, passcode) {
+    let (stoken, root, root_complete) = match load_share(source, pwd_id, passcode) {
         Ok(loaded) => loaded,
         Err(InspectError::Invalid(failure, reason)) => {
             inspection.coverage = Coverage::Invalid;
@@ -960,21 +1214,21 @@ pub fn inspect_share_with_hints(
             return inspection;
         }
     };
-    let mut scope_complete = true;
-    scan_items(&root, targets, &mut inspection, hints);
+    let mut scope_complete = root_complete;
+    scan_items(&root, "", targets, &mut inspection, hints);
     if satisfied(targets, &inspection) {
         inspection.coverage = Coverage::Complete;
         inspection.detail = "检查范围完整，目标集全部命中".to_string();
         return inspection;
     }
 
-    let mut level = child_dirs(&root);
+    let mut level = child_dirs(&root, "");
     for _ in 1..MAX_DEPTH {
         if level.is_empty() {
             break;
         }
         let mut next = Vec::new();
-        for (listing, fid) in level.iter().enumerate() {
+        for (listing, dir) in level.iter().enumerate() {
             if listing >= MAX_LISTINGS {
                 scope_complete = false;
                 break;
@@ -983,13 +1237,13 @@ pub fn inspect_share_with_hints(
                 scope_complete = false;
                 break;
             }
-            match load_dir(source, pwd_id, &stoken, fid) {
+            match load_dir(source, pwd_id, &stoken, &dir.fid) {
                 Ok((items, pagination_complete)) => {
                     if !pagination_complete {
                         scope_complete = false;
                     }
-                    scan_items(&items, targets, &mut inspection, hints);
-                    next.extend(child_dirs(&items));
+                    scan_items(&items, &dir.path, targets, &mut inspection, hints);
+                    next.extend(child_dirs(&items, &dir.path));
                 }
                 Err(InspectError::Invalid(failure, reason)) => {
                     // 已确认的命中仍有价值：保留它们，但整体按待验证处理。
@@ -1054,13 +1308,15 @@ pub fn inspect_share_with_hints(
 
 /// 把盘点结论写进候选：命中的文件名写 `files`，覆盖结论写 `meta`。
 fn annotate(candidate: &mut Candidate, inspection: &Inspection, targets: &Targets) {
-    let files: Vec<String> = inspection
+    let mut files: Vec<String> = inspection
         .episodes
         .values()
         .flatten()
         .cloned()
         .chain(inspection.files.iter().cloned())
         .collect();
+    files.sort();
+    files.dedup();
     if !files.is_empty() {
         candidate.files = files;
     }
@@ -1086,6 +1342,46 @@ fn annotate(candidate: &mut Candidate, inspection: &Inspection, targets: &Target
             .flat_map(|(episode, files)| files.iter().map(move |file| (file.as_str(), *episode)))
             .collect();
         object.insert("episode_files".to_string(), json!(episode_files));
+        let mut entries: Vec<Value> = inspection
+            .episode_entries
+            .iter()
+            .flat_map(|(episode, files)| {
+                files.iter().map(move |file| {
+                    json!({
+                        "episode": episode,
+                        "fid": file.fid,
+                        "name": file.name,
+                        "path": file.path,
+                    })
+                })
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            let key = |value: &Value| {
+                (
+                    value.get("episode").and_then(Value::as_u64).unwrap_or(0),
+                    value
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            };
+            key(left).cmp(&key(right))
+        });
+        object.insert("episode_entries".to_string(), json!(entries));
+        let file_entries: Vec<Value> = inspection
+            .file_entries
+            .iter()
+            .map(|file| {
+                json!({
+                    "fid": file.fid,
+                    "name": file.name,
+                    "path": file.path,
+                })
+            })
+            .collect();
+        object.insert("file_entries".to_string(), json!(file_entries));
     }
     candidate.meta = meta.to_string();
 }
@@ -1112,13 +1408,75 @@ pub fn candidate_coverage(candidate: &Candidate) -> (Coverage, usize) {
     (coverage, covered)
 }
 
-/// 排序键：覆盖结论 → 已确认集数 → 全集标记 → 文件大小降序（stable，保持原顺序兜底）。
+/// 候选是否明确写明了目标季：优先看标题，其次看已经命中的文件名。
 ///
-/// `target` 是 `(季, 集)`：带季标记但季不符的文件不能因为集号相同就被排在前面。
-pub fn rank(
+/// 标题只写「剧集 4K 全集超高清在线观看资源」的通用包没有季信息，不能仅凭
+/// 「全集」两个字排在明确写着「第七季」的版本前面。
+fn candidate_names_season(candidate: &Candidate, season: u32) -> bool {
+    candidate_title_season(candidate) == Some(season)
+        || candidate
+            .files
+            .iter()
+            .any(|file| file_season(file) == Some(season))
+}
+
+/// 排序键：覆盖结论 → 已确认集数 → 明确标出目标季 → 有直出视频而非压缩包 →
+/// 作品/分集/年份/全集/来源可信度信号 → 命中文件数 → 大小降序。
+///
+/// 媒体身份与分集匹配永远排在清晰度、体积等偏好之前。`target` 是 `(季, 集)`：
+/// 带季标记但季不符的文件不能因为集号相同就被排在前面。所有字段都用稳定排序。
+fn normalized_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn candidate_note(candidate: &Candidate) -> Option<String> {
+    serde_json::from_str::<Value>(&candidate.meta)
+        .ok()
+        .and_then(|meta| meta.get("note").and_then(Value::as_str).map(str::to_string))
+}
+
+fn candidate_summary_episode(candidate: &Candidate) -> Option<u32> {
+    let mut texts = vec![candidate.title.clone()];
+    if let Some(note) = candidate_note(candidate) {
+        if note != candidate.title {
+            texts.push(note);
+        }
+    }
+    texts
+        .into_iter()
+        .find_map(|text| parse_episode(&text).map(|(_, episode)| u32::from(episode)))
+}
+
+fn source_trust_penalty(candidate: &Candidate) -> usize {
+    if candidate.source == "manual" {
+        return 0;
+    }
+    let meta: Value = serde_json::from_str(&candidate.meta).unwrap_or(Value::Null);
+    if meta
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|source| !source.trim().is_empty())
+        || meta
+            .get("sharer")
+            .and_then(Value::as_str)
+            .is_some_and(|sharer| !sharer.trim().is_empty())
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn rank_with_titles(
     candidate: &Candidate,
     target: Option<(u32, u32)>,
-) -> (u8, Reverse<usize>, bool, Reverse<u64>) {
+    titles: &[String],
+    year: Option<u32>,
+) -> (u8, Reverse<usize>, bool, bool, usize, usize, Reverse<u64>) {
     let (coverage, covered) = candidate_coverage(candidate);
     let has_target = target.is_some_and(|(season, episode)| {
         candidate_episodes(candidate, season)
@@ -1130,12 +1488,70 @@ pub fn rank(
     } else {
         usize::from(has_target)
     };
+    let (season_penalty, direct_video_penalty, file_count) = match target {
+        Some((season, _)) => (
+            !candidate_names_season(candidate, season),
+            !candidate.files.iter().any(|file| is_direct_video(file)),
+            candidate.files.len(),
+        ),
+        None => (false, false, 0),
+    };
+    let title_miss = if titles.is_empty() {
+        0
+    } else {
+        let title_text = normalized_text(&candidate.title);
+        let note = candidate_note(candidate).map(|note| normalized_text(&note));
+        let hit = titles.iter().any(|title| {
+            let needle = normalized_text(title);
+            !needle.is_empty()
+                && (title_text.contains(&needle)
+                    || note.as_deref().is_some_and(|note| note.contains(&needle)))
+        });
+        usize::from(!hit)
+    };
+    let episode_penalty = match (target, candidate_summary_episode(candidate)) {
+        (Some((_, episode)), Some(found)) if found == episode => 0,
+        (Some(_), Some(_)) => 2,
+        _ => 1,
+    };
+    let year_mismatch = usize::from(year.is_some_and(|year| {
+        let years = candidate_years(candidate);
+        !years.is_empty() && !years.contains(&year)
+    }));
+    let full_penalty = usize::from(!is_full(candidate));
+    let source_penalty = source_trust_penalty(candidate);
+    let signal_rank = title_miss * 32
+        + source_penalty * 16
+        + episode_penalty * 4
+        + year_mismatch * 2
+        + full_penalty;
     (
         coverage.rank(),
         Reverse(covered),
-        !is_full(candidate),
+        season_penalty,
+        direct_video_penalty,
+        signal_rank,
+        file_count,
         Reverse(candidate.size.unwrap_or(0)),
     )
+}
+
+/// 与 [`rank`] 相同的排序键；附加查询片名、别名与目标年份作为作品身份信号。
+pub fn rank_for_query(
+    candidate: &Candidate,
+    target: Option<(u32, u32)>,
+    titles: &[String],
+    year: Option<u32>,
+) -> (u8, Reverse<usize>, bool, bool, usize, usize, Reverse<u64>) {
+    rank_with_titles(candidate, target, titles, year)
+}
+
+/// 仅凭候选与目标 `(季, 集)` 排序的兼容入口。
+pub fn rank(
+    candidate: &Candidate,
+    target: Option<(u32, u32)>,
+) -> (u8, Reverse<usize>, bool, bool, usize, usize, Reverse<u64>) {
+    rank_with_titles(candidate, target, &[], None)
 }
 
 /// 分享身份：同一个分享 id 加同一个提取码才算等价。不同提取码可能是不同内容。
@@ -1226,24 +1642,27 @@ impl InspectSummary {
 
 /// 盘点候选人分享，保留确认覆盖或待验证的候选，并把命中文件与覆盖结论写回。
 fn inspect_candidates(
+    source: &mut impl JsonSource,
     candidates: Vec<Candidate>,
     targets: &Targets,
     budget: &mut Budget,
     hints: &BTreeMap<u32, EpisodeHint>,
+    log_enabled: bool,
 ) -> (Vec<Candidate>, InspectSummary) {
     let mut kept = Vec::new();
     let mut summary = InspectSummary::default();
-    let mut source = HostHttp;
     let target_episodes = targets.episodes();
     summary.season = targets.season();
     let mut covered = BTreeSet::new();
+    let mut verified_kept = 0usize;
     let candidate_count = candidates.len();
 
     for (index, mut candidate) in candidates.into_iter().enumerate() {
-        // 覆盖已凑齐且留够备选就停止，避免把时间花在重复的全集分享上。
+        // 覆盖已凑齐且留够「已验证」的备选就停止；待验证的候选不算备选，
+        // 否则会被限流/不完整盘点占满名额，只剩一条真正可用的片源可选。
         let coverage_complete =
             !target_episodes.is_empty() && target_episodes.iter().all(|ep| covered.contains(ep));
-        if coverage_complete && kept.len() >= 3 {
+        if coverage_complete && verified_kept >= 3 {
             break;
         }
         let Some((pwd_id, passcode)) = parse_quark_share(&candidate.share_url) else {
@@ -1257,48 +1676,58 @@ fn inspect_candidates(
         summary.inspected += 1;
 
         let inspection =
-            inspect_share_with_hints(&mut source, &pwd_id, &passcode, targets, budget, hints);
+            inspect_share_with_hints(source, &pwd_id, &passcode, targets, budget, hints);
         covered.extend(inspection.episodes.keys().copied());
         annotate(&mut candidate, &inspection, targets);
         match inspection.coverage {
             Coverage::Complete => {
                 summary.complete += 1;
-                log::info(&format!(
-                    "候选 {}（分享 {}…）覆盖完整：{}",
-                    candidate.id,
-                    short_id(&pwd_id),
-                    inspection.detail
-                ));
+                verified_kept += 1;
+                if log_enabled {
+                    log::info(&format!(
+                        "候选 {}（分享 {}…）覆盖完整：{}",
+                        candidate.id,
+                        short_id(&pwd_id),
+                        inspection.detail
+                    ));
+                }
                 kept.push(candidate);
             }
             Coverage::Partial => {
                 summary.partial += 1;
-                log::info(&format!(
-                    "候选 {}（分享 {}…）部分覆盖：{}",
-                    candidate.id,
-                    short_id(&pwd_id),
-                    inspection.detail
-                ));
+                verified_kept += 1;
+                if log_enabled {
+                    log::info(&format!(
+                        "候选 {}（分享 {}…）部分覆盖：{}",
+                        candidate.id,
+                        short_id(&pwd_id),
+                        inspection.detail
+                    ));
+                }
                 kept.push(candidate);
             }
             Coverage::Unverified => {
                 summary.unverified += 1;
-                log::warn(&format!(
-                    "候选 {}（分享 {}…）待验证：{}",
-                    candidate.id,
-                    short_id(&pwd_id),
-                    inspection.detail
-                ));
+                if log_enabled {
+                    log::warn(&format!(
+                        "候选 {}（分享 {}…）待验证：{}",
+                        candidate.id,
+                        short_id(&pwd_id),
+                        inspection.detail
+                    ));
+                }
                 kept.push(candidate);
             }
             Coverage::Missing => {
                 summary.missing += 1;
-                log::info(&format!(
-                    "候选 {}（分享 {}…）已确认没有目标：{}",
-                    candidate.id,
-                    short_id(&pwd_id),
-                    inspection.detail
-                ));
+                if log_enabled {
+                    log::info(&format!(
+                        "候选 {}（分享 {}…）已确认没有目标：{}",
+                        candidate.id,
+                        short_id(&pwd_id),
+                        inspection.detail
+                    ));
+                }
             }
             Coverage::Invalid => {
                 summary.invalid.push(match inspection.detail.as_str() {
@@ -1310,12 +1739,14 @@ fn inspect_candidates(
                     }
                     _ => ShareFailure::Gone.label(),
                 });
-                log::info(&format!(
-                    "候选 {}（分享 {}…）不可用：{}",
-                    candidate.id,
-                    short_id(&pwd_id),
-                    inspection.detail
-                ));
+                if log_enabled {
+                    log::info(&format!(
+                        "候选 {}（分享 {}…）不可用：{}",
+                        candidate.id,
+                        short_id(&pwd_id),
+                        inspection.detail
+                    ));
+                }
             }
         }
     }
@@ -1324,15 +1755,17 @@ fn inspect_candidates(
         .copied()
         .filter(|episode| !covered.contains(episode))
         .collect();
-    log::info(&format!(
-        "查看 {} 个夸克分享：完整 {}、部分 {}、确认缺集 {}、待验证 {}、不可用 {}",
-        summary.inspected,
-        summary.complete,
-        summary.partial,
-        summary.missing,
-        summary.unverified,
-        summary.invalid.len()
-    ));
+    if log_enabled {
+        log::info(&format!(
+            "查看 {} 个夸克分享：完整 {}、部分 {}、确认缺集 {}、待验证 {}、不可用 {}",
+            summary.inspected,
+            summary.complete,
+            summary.partial,
+            summary.missing,
+            summary.unverified,
+            summary.invalid.len()
+        ));
+    }
     (kept, summary)
 }
 
@@ -1347,8 +1780,52 @@ fn validate(
     ctx_episodes: &[u32],
     candidates: Vec<Candidate>,
 ) -> Result<Vec<Candidate>, String> {
+    let mut source = HostHttp;
+    validate_core(q, ctx_episodes, candidates, &mut source, true)
+}
+
+/// 用注入的响应源执行完整校验流程，供固定样本测试复现各阶段网络结果。
+pub fn validate_with_source(
+    q: SearchQuery,
+    ctx_episodes: &[u32],
+    candidates: Vec<Candidate>,
+    source: &mut impl JsonSource,
+) -> Result<Vec<Candidate>, String> {
+    validate_core(q, ctx_episodes, candidates, source, false)
+}
+
+fn validate_core(
+    q: SearchQuery,
+    ctx_episodes: &[u32],
+    candidates: Vec<Candidate>,
+    source: &mut impl JsonSource,
+    check_pansou_links: bool,
+) -> Result<Vec<Candidate>, String> {
     let targets = targets_of(&q, ctx_episodes);
     let hints = episode_hints(&q.params);
+    let mut rank_titles = vec![q.title.clone()];
+    if let Ok(params) = serde_json::from_str::<Value>(&q.params) {
+        for field in ["original_title", "media_title"] {
+            if let Some(title) = params.get(field).and_then(Value::as_str)
+                && !title.trim().is_empty()
+            {
+                rank_titles.push(title.to_string());
+            }
+        }
+        for alias in params
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !alias.trim().is_empty() {
+                rank_titles.push(alias.to_string());
+            }
+        }
+    }
+    rank_titles.sort();
+    rank_titles.dedup();
 
     // b) 规则过滤：title 是 sample/trailer/预告 的候选剔除；文件名是这些词的剔除
     let mut candidates: Vec<Candidate> = candidates
@@ -1369,10 +1846,10 @@ fn validate(
     let target = q
         .episode
         .map(|episode| (targets.season().unwrap_or(1), episode));
-    candidates.sort_by_key(|c| rank(c, target));
+    candidates.sort_by_key(|c| rank_for_query(c, target, &rank_titles, q.year));
     let before = candidates.len();
     candidates = dedup(candidates);
-    if candidates.len() != before {
+    if check_pansou_links && candidates.len() != before {
         log::info(&format!(
             "合并 {} 个等价候选（同分享同提取码），不重复盘点",
             before - candidates.len()
@@ -1389,7 +1866,7 @@ fn validate(
             years.join("、")
         ));
     }
-    if !rejected_years.is_empty() {
+    if check_pansou_links && !rejected_years.is_empty() {
         log::info(&format!(
             "年份过滤剔除 {} 个其它年份的候选（目标 {} 年）",
             rejected_years.len(),
@@ -1399,7 +1876,8 @@ fn validate(
     candidates = filtered;
 
     // a) 链接检测：PANSOU_BASE_URL 已配置时剔除 state=bad 的失效链接（API 不可用时跳过）
-    if let Some(base) = env_get("PANSOU_BASE_URL")
+    if check_pansou_links
+        && let Some(base) = env_get("PANSOU_BASE_URL")
         && (base.starts_with("http://") || base.starts_with("https://"))
     {
         let token = match (env_get("PANSOU_USER"), env_get("PANSOU_PASSWORD")) {
@@ -1424,11 +1902,18 @@ fn validate(
         let before = candidates.len();
         let local = local_episode_filter(candidates, &targets);
         let dropped = before.saturating_sub(local.len());
-        if dropped > 0 {
+        if check_pansou_links && dropped > 0 {
             log::info(&format!("本地规则先剔除 {dropped} 个明显不含目标的候选"));
         }
         let mut budget = Budget::default();
-        let (kept, summary) = inspect_candidates(local, &targets, &mut budget, &hints);
+        let (kept, summary) = inspect_candidates(
+            source,
+            local,
+            &targets,
+            &mut budget,
+            &hints,
+            check_pansou_links,
+        );
         if kept.is_empty() {
             return Err(summary.failure_message());
         }
@@ -1449,7 +1934,7 @@ fn validate(
     candidates = filtered;
 
     // c) 排序：覆盖结论优先，再按已确认集数、全集标记与大小
-    candidates.sort_by_key(|c| rank(c, target));
+    candidates.sort_by_key(|c| rank_for_query(c, target, &rank_titles, q.year));
 
     // d) 再去重一次：盘点后候选顺序变了，等价候选只保留排在前面的
     Ok(dedup(candidates))

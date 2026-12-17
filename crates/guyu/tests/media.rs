@@ -323,3 +323,28 @@ fn linking_never_overrides_an_explicit_media() {
         "创建时指定的媒体优先"
     );
 }
+
+#[test]
+fn season_search_year_uses_the_season_air_date_instead_of_series_premiere_year() {
+    let state = state();
+    let id = state
+        .add_media(&drama("87007", "武动乾坤"))
+        .expect("加入应成功");
+
+    assert_eq!(
+        state.season_air_year(&id, 1).expect("读取第 1 季应成功"),
+        Some(2019),
+        "第 1 季沿用作品首播年份"
+    );
+    assert_eq!(
+        state.season_air_year(&id, 2).expect("读取第 2 季应成功"),
+        Some(2021),
+        "后续季有自己的首播年份，不能拿 2019 去筛 2021 年的片源"
+    );
+    assert_eq!(
+        state
+            .season_air_year(&id, 99)
+            .expect("查询不存在的季应成功"),
+        None
+    );
+}

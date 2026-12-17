@@ -81,6 +81,9 @@ macro_rules! __guyu_export_component {
 #[macro_export]
 macro_rules! register_extension {
     ($extension:ty) => {
+        // 只有 WASM 组件需要导出入口；原生测试同时链接多个扩展时，重复的
+        // wit-bindgen 导出符号会冲突。
+        #[cfg(target_arch = "wasm32")]
         const _: () = {
             struct GuyuExtensionBridge;
 

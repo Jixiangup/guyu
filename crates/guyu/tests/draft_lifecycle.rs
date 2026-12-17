@@ -3,7 +3,7 @@
 mod support;
 
 use axum::http::{Method, StatusCode};
-use guyu_api::MetadataStatus;
+use guyu_api::{MetadataStatus, Profile, ProfileStep};
 use guyu_host::{Config, State, state::CancelSource, state::TaskError};
 use serde_json::json;
 use support::{TOKEN, get, harness, post, request, send};
@@ -780,4 +780,49 @@ fn user_choice_source_is_recorded_and_cleared_when_reverting_to_candidates() {
     let record = state.get_task(&id).expect("读").expect("存在");
     assert_eq!(record.chosen, None);
     assert_eq!(record.chosen_source, None);
+}
+
+#[test]
+fn copying_a_task_takes_the_current_default_profile() {
+    let state = State::open_in_memory().expect("状态库");
+    let original_profile = Profile {
+        name: "旧版方案".into(),
+        steps: vec![ProfileStep::Extension("old-decider".into())],
+    };
+    state
+        .save_profile(&original_profile, true)
+        .expect("保存旧默认方案");
+    let request = guyu_core::TaskRequest {
+        title: "复制方案测试".into(),
+        episodes: vec![5],
+        kind: guyu_core::MediaKind::Series,
+        categories: Vec::new(),
+        media_id: None,
+        decision_strategy: None,
+        share_url: None,
+        decision_params: None,
+        force: false,
+        season: None,
+    };
+    let id = state.create_task(&request, None).expect("创建旧草稿");
+
+    let current_profile = Profile {
+        name: "新版方案".into(),
+        steps: vec![ProfileStep::Extension("new-decider".into())],
+    };
+    state
+        .save_profile(&current_profile, true)
+        .expect("保存新默认方案");
+    let copied_id = state.copy_to_draft(&id).expect("复制草稿");
+
+    let copied = state.get_task(&copied_id).expect("读新草稿").expect("存在");
+    assert_eq!(copied.schedule, guyu_core::ScheduleStatus::Draft);
+    assert_eq!(copied.req.episodes, vec![5], "只复制可编辑输入");
+    assert_eq!(copied.profile, current_profile, "新草稿跟随当前默认方案");
+
+    let original = state.get_task(&id).expect("读旧草稿").expect("存在");
+    assert_eq!(
+        original.profile, original_profile,
+        "旧任务保留当时的方案快照"
+    );
 }

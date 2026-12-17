@@ -3,9 +3,10 @@
 //! 这些函数不碰网络与宿主能力，可以在宿主机上直接跑，不需要 wasm 运行时。
 
 use guyu_downloader_openlist::{
-    DownloadPlan, download_failure_message, download_url, expected_size, percent_encode,
-    plan_download, size_mismatch_message,
+    DownloadPlan, download_failure_message, download_url, expected_size, finish_download,
+    percent_encode, plan_download, size_mismatch_message,
 };
+use guyu_extension_api::abi::types::DownloadedFile;
 
 #[test]
 fn expected_size_prefers_the_cloud_entry() {
@@ -92,4 +93,20 @@ fn download_url_appends_an_encoded_sign() {
 fn percent_encode_keeps_unreserved_characters() {
     assert_eq!(percent_encode("a-b_c.d~e"), "a-b_c.d~e");
     assert_eq!(percent_encode("a b"), "a%20b");
+}
+
+#[test]
+fn partial_download_keeps_successful_episodes_and_removes_retry_for_them() {
+    let downloaded = vec![DownloadedFile {
+        path: "guyu-staging/电视剧/剧/剧.S01E01.mkv".to_string(),
+        size: 100,
+    }];
+    let failures = vec!["剧.S01E02.mkv:OpenList 下载失败:连接重置".to_string()];
+    let kept = finish_download(downloaded.clone(), &failures).expect("有成功分集就应继续发布");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].path, downloaded[0].path);
+
+    let all_failed = finish_download(Vec::new(), &failures).expect_err("全部失败才报错");
+    assert!(all_failed.contains("剧.S01E02.mkv"));
+    assert!(all_failed.contains("连接重置"));
 }

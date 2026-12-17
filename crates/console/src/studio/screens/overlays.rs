@@ -421,6 +421,8 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
     } else {
         "重试".to_owned()
     };
+    let redemand_accessibility = format!("用当前方案重新点播 {media_title}");
+    let redemand_run_id = run_id.clone();
     let now = super::super::model::now_ms();
     let coverage = run.coverage_label();
     let missing = run.missing_episodes();
@@ -796,10 +798,23 @@ fn drawer(app: &StudioApp, run_id: &str, cx: &mut Context<StudioApp>) -> impl In
                     .flex_none()
                     .items_center()
                     .justify_end()
+                    .gap(px(8.))
                     .px(px(16.))
                     .py(px(12.))
                     .border_t_1()
                     .border_color(colors.border)
+                    .child(
+                        Button::new("drawer-redemand")
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Small)
+                            .flex_none()
+                            .label("用当前方案重新点播")
+                            .accessibility_label(redemand_accessibility)
+                            .disabled(app.demanding.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.redemand_run(&redemand_run_id, cx);
+                            })),
+                    )
                     .child(
                         Button::new("drawer-retry")
                             .variant(ButtonVariant::Outline)

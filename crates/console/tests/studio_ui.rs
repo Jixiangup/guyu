@@ -1907,23 +1907,36 @@ fn idempotency_keys_are_visible_ascii_and_stable() {
     );
 }
 
-/// 点播的幂等键要带上集号：点播 204 之后再点播 203 是两次不同的请求。
+/// 点播的幂等键要带上集号和本次尝试号：换集或再次点播都是新请求，同一次提交才复用。
 #[test]
-fn demand_keys_differ_per_episode_set() {
-    let first = console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1);
+fn demand_keys_differ_per_episode_set_and_attempt() {
+    let first =
+        console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1, "attempt-1");
     assert_eq!(
         first,
-        console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1),
-        "同一批集重试要沿用同一个键，否则重试会重复建任务"
+        console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1, "attempt-1"),
+        "同一次提交的同一批集要沿用同一个键，请求重试才不会重复建任务"
     );
     assert_ne!(
         first,
-        console::studio::state::demand_idempotency_key("med_1", "1", &[203], 0, 1),
+        console::studio::state::demand_idempotency_key("med_1", "1", &[204], 0, 1, "attempt-2"),
+        "失败后再次点播同一集是一次新请求，不能让宿主重放已经结束的旧任务"
+    );
+    assert_ne!(
+        first,
+        console::studio::state::demand_idempotency_key("med_1", "1", &[203], 0, 1, "attempt-1"),
         "换一集点播是新请求，沿用旧键会被宿主当成重放而拒绝"
     );
     assert_ne!(
         first,
-        console::studio::state::demand_idempotency_key("med_1", "1", &[203, 204], 0, 1),
+        console::studio::state::demand_idempotency_key(
+            "med_1",
+            "1",
+            &[203, 204],
+            0,
+            1,
+            "attempt-1"
+        ),
         "集号集合不同不能共用一个键"
     );
 }

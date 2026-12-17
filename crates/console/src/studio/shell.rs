@@ -319,12 +319,15 @@ fn icon_button(
 /// 标题栏空白区：按下即拖动窗口。
 ///
 /// 只有这一块响应拖动，导航与操作按钮保持各自的命中区，点击不会被窗口拖动吞掉。
+/// Windows 的 `start_window_move` 是空实现，窗口移动由系统按命中测试结果接管，
+/// 所以这里还要声明成窗口拖动区；否则标题栏看起来可拖，实际按下只会命中普通客户区。
 fn drag_region(cx: &mut Context<StudioApp>) -> impl IntoElement {
     div()
         .id("titlebar-drag-region")
         .flex_1()
         .h_full()
         .min_w(px(24.))
+        .window_control_area(gpui_kit::WindowControlArea::Drag)
         .on_mouse_down(
             gpui_kit::MouseButton::Left,
             cx.listener(|_, _, window, _| window.start_window_move()),

@@ -13,14 +13,31 @@
 
 use guyu_extension_api as guyu;
 
-use guyu::abi::types::{Candidate, SearchQuery, StepOutput};
+use guyu::abi::types::{Candidate, MediaKind, SearchQuery, StepOutput};
 
-use guyu::abi::{http, kv, log};
+use guyu::abi::{http, kv};
 use guyu::{CallContext, StepInput, StepResult};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use url::Url;
 
 struct Component;
+
+#[cfg(target_arch = "wasm32")]
+fn log_info(message: &str) {
+    guyu::abi::log::info(message);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn log_info(_message: &str) {}
+
+#[cfg(target_arch = "wasm32")]
+fn log_warn(message: &str) {
+    guyu::abi::log::warn(message);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn log_warn(_message: &str) {}
 
 /// 单次搜索保留的候选上限。候选池要足够大，校验阶段才有机会跨分享凑齐多集；
 /// 每个候选只是一条链接，真正昂贵的目录盘点由 validator 分预算控制。
@@ -232,6 +249,319 @@ pub fn year_queries(title: &str, year: Option<u32>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 一条搜索请求：`title` 是核对 note 时允许匹配的片名（主人名、原名或可靠别名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySpec {
+    pub keyword: String,
+    pub title: String,
+    pub precise: bool,
+}
+
+fn episode_number(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .or_else(|| value.get("number").and_then(Value::as_u64))
+        .and_then(|number| u32::try_from(number).ok())
+}
+
+fn hint_part(name: &str) -> Option<(u32, Option<char>)> {
+    let pattern = regex_like_variety(name)?;
+    Some(pattern)
+}
+
+/// 解析综艺「第 N 期上/中/下」，不依赖额外依赖。
+fn regex_like_variety(text: &str) -> Option<(u32, Option<char>)> {
+    let mut rest = text;
+    while let Some(start) = rest.find('第') {
+        rest = &rest[start + '第'.len_utf8()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let after = &rest[digits.len()..];
+        let after = after.trim_start();
+        if !after.starts_with('期') {
+            continue;
+        }
+        let episode = digits.parse::<u32>().ok()?;
+        let after = after['期'.len_utf8()..].trim_start_matches(['（', '(', '-', '—', '_', ' ']);
+        let part = after
+            .chars()
+            .next()
+            .filter(|part| matches!(part, '上' | '中' | '下'));
+        return Some((episode, part));
+    }
+    None
+}
+
+/// 生成有序、去重且有上限的查询计划。
+///
+/// 先查少量能直接命中具体集的高价值写法（SxxExx、第N集、综艺期号），
+/// 再查季/年份，最后才用泛片名兜底；名额和单次查询产出都有上限，
+/// 泛搜不会挤掉后面尚未执行的精准查询。
+pub fn query_plan(query: &SearchQuery) -> Vec<QuerySpec> {
+    let params: Value = serde_json::from_str(&query.params).unwrap_or(Value::Null);
+    let mut titles: Vec<String> = Vec::new();
+    let mut push_title = |title: &str| {
+        let title = title.trim();
+        if !title.is_empty()
+            && !titles
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(title))
+        {
+            titles.push(title.to_string());
+        }
+    };
+    push_title(&query.title);
+    if let Some(title) = params.get("media_title").and_then(Value::as_str) {
+        push_title(title);
+    }
+    if let Some(title) = params.get("original_title").and_then(Value::as_str) {
+        push_title(title);
+    }
+    for alias in params
+        .get("aliases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        push_title(alias);
+    }
+    let title = titles.first().cloned().unwrap_or_default();
+    if title.is_empty() {
+        return Vec::new();
+    }
+
+    let mut hints = std::collections::BTreeMap::new();
+    for episode in params
+        .get("episodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(number) = episode_number(episode) {
+            hints.insert(number, episode);
+        }
+    }
+    let mut missing: Vec<u32> = params
+        .get("missing_episodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(episode_number)
+        .collect();
+    if missing.is_empty() {
+        missing.extend(hints.keys().copied());
+    }
+    if missing.is_empty() {
+        missing.extend(query.episode);
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    // 多集补搜一次只针对少量缺集发精准查询，避免把请求预算全花在少数集上。
+    let episode_targets: Vec<u32> = missing.iter().copied().take(6).collect();
+    let season = query.season.unwrap_or(1);
+
+    let mut specs: Vec<QuerySpec> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |keyword: String, title: &str, precise: bool, specs: &mut Vec<QuerySpec>| {
+        let keyword = keyword.split_whitespace().collect::<Vec<_>>().join(" ");
+        if keyword.is_empty() || !seen.insert(keyword.to_ascii_lowercase()) {
+            return;
+        }
+        specs.push(QuerySpec {
+            keyword,
+            title: title.to_string(),
+            precise,
+        });
+    };
+
+    let primary = titles.first().cloned().unwrap_or_default();
+    for episode in &episode_targets {
+        let hint = hints.get(episode);
+        if let Some(name) = hint
+            .and_then(|hint| hint.get("name"))
+            .and_then(Value::as_str)
+        {
+            if let Some((issue, part)) = hint_part(name) {
+                let base = format!("{primary} 第{issue}期");
+                push(base.clone(), &primary, true, &mut specs);
+                if let Some(part) = part {
+                    push(format!("{base}{part}"), &primary, true, &mut specs);
+                }
+            }
+        }
+        if query.kind == MediaKind::Series {
+            push(
+                format!("{primary} S{season:02}E{episode:02}"),
+                &primary,
+                true,
+                &mut specs,
+            );
+        }
+        if hint_part(
+            hint.and_then(|hint| hint.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .is_none()
+        {
+            push(
+                format!("{primary} 第{episode}集"),
+                &primary,
+                true,
+                &mut specs,
+            );
+        }
+    }
+
+    for title in &titles {
+        for keyword in season_queries(title, query.season) {
+            push(keyword, title, false, &mut specs);
+        }
+        if let Some(year) = query.year {
+            push(format!("{title} {year}"), title, false, &mut specs);
+            if let Some(season_text) = season_queries(title, query.season).first() {
+                push(format!("{season_text} {year}"), title, false, &mut specs);
+            }
+        }
+    }
+    for title in &titles {
+        push(title.clone(), title, false, &mut specs);
+    }
+    specs.truncate(MAX_QUERIES);
+    specs
+}
+
+const MAX_QUERIES: usize = 10;
+const MAX_GENERIC_PER_QUERY: usize = 60;
+
+/// 一次搜索的完整统计：正常零命中与查询失败必须可以区分。
+#[derive(Debug, Default)]
+pub struct SearchReport {
+    pub candidates: Vec<Candidate>,
+    pub succeeded: usize,
+    pub empty: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub queries: usize,
+}
+
+impl SearchReport {
+    pub fn failure_reason(&self) -> String {
+        let detail = self
+            .failed
+            .iter()
+            .map(|(keyword, reason)| format!("{keyword}:{reason}"))
+            .collect::<Vec<_>>()
+            .join("；");
+        if self.queries > 0 && self.failed.len() == self.queries {
+            format!(
+                "PanSou 搜索服务不可用：{} 个查询全部失败（{}）",
+                self.queries, detail
+            )
+        } else if !self.failed.is_empty() {
+            format!(
+                "PanSou 搜索无命中：{} 个查询成功但返回 0 条，{} 个查询失败（{}）",
+                self.succeeded,
+                self.failed.len(),
+                detail
+            )
+        } else {
+            format!(
+                "PanSou 搜索无命中：{} 个查询均成功但返回 0 条",
+                self.succeeded
+            )
+        }
+    }
+}
+
+/// 执行查询计划。单条查询失败不会丢掉其它查询已经取得的候选。
+pub fn search_with(
+    query: &SearchQuery,
+    fetch: &mut impl FnMut(&str) -> Result<Value, String>,
+) -> SearchReport {
+    let specs = query_plan(query);
+    let mut report = SearchReport {
+        queries: specs.len(),
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    let mut idx = 0u32;
+    for spec in &specs {
+        if report.candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
+        let result = match fetch(&spec.keyword) {
+            Ok(result) => result,
+            Err(error) => {
+                log_warn(&format!(
+                    "PanSou 查询失败，继续其它查询：{}（{error}）",
+                    spec.keyword
+                ));
+                report.failed.push((spec.keyword.clone(), error));
+                continue;
+            }
+        };
+        let entries = entries_of(&result);
+        if entries.is_empty() {
+            report.empty.push(spec.keyword.clone());
+            report.succeeded += 1;
+            continue;
+        }
+        report.succeeded += 1;
+        let cap = if spec.precise {
+            MAX_CANDIDATES
+        } else {
+            MAX_GENERIC_PER_QUERY
+        };
+        let mut added = 0usize;
+        for (disk_type, entry) in entries {
+            if report.candidates.len() >= MAX_CANDIDATES || added >= cap {
+                break;
+            }
+            if disk_type != "quark" {
+                continue;
+            }
+            let note = entry
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let matched_title = if note.trim().is_empty() {
+                spec.title.clone()
+            } else {
+                let mut matched = None;
+                // 主人名、原名和别名都可能出现在分享摘要里。
+                for title in [query.title.as_str(), spec.title.as_str()] {
+                    if matches_title(note, title) {
+                        matched = Some(title.to_string());
+                        break;
+                    }
+                }
+                if matched.is_none() {
+                    if let Ok(params) = serde_json::from_str::<Value>(&query.params)
+                        && let Some(original) = params.get("original_title").and_then(Value::as_str)
+                        && matches_title(note, original)
+                    {
+                        matched = Some(original.to_string());
+                    }
+                }
+                let Some(title) = matched else {
+                    continue;
+                };
+                title
+            };
+            if let Some(candidate) = entry_candidate(&mut idx, &disk_type, &entry, &matched_title)
+                && seen.insert(candidate.share_url.clone())
+            {
+                report.candidates.push(candidate);
+                added += 1;
+            }
+        }
+    }
+    report
+}
+
 /// 单个条目 → Candidate。字段缺失时不 panic，直接跳过或留空。
 pub fn entry_candidate(
     idx: &mut u32,
@@ -364,44 +694,28 @@ fn perform_search(query: SearchQuery) -> Result<Vec<Candidate>, String> {
     if title.is_empty() {
         return Err("搜索标题为空".to_string());
     }
-    let mut keywords = vec![title.to_string()];
-    keywords.extend(season_queries(title, query.season));
-    keywords.extend(year_queries(title, query.year));
-    log::info(&format!(
-        "PanSou 搜索:{title}（{} 种关键词）",
-        keywords.len()
+    let report = search_with(&query, &mut |keyword| {
+        pansou_search(&base, token.as_deref(), keyword)
+    });
+    log_info(&format!(
+        "PanSou 搜索 {title}：{} 个查询，成功 {}（其中零命中 {}），失败 {}，得到 {} 个候选",
+        report.queries,
+        report.succeeded,
+        report.empty.len(),
+        report.failed.len(),
+        report.candidates.len()
     ));
-
-    let mut candidates = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut idx = 0u32;
-    for keyword in keywords {
-        let result = pansou_search(&base, token.as_deref(), &keyword)?;
-        for (disk_type, entry) in entries_of(&result) {
-            if candidates.len() >= MAX_CANDIDATES {
-                break;
-            }
-            // 目前只有 transfer-quark 一个转存扩展，其它网盘的候选选中后必然转存失败，
-            // 所以在这里丢掉，也免得它们占满候选上限。
-            if disk_type != "quark" {
-                continue;
-            }
-            // 用原始片名核对 note：季号关键词只是为了扩大召回，不改变匹配口径。
-            if let Some(candidate) = entry_candidate(&mut idx, &disk_type, &entry, title)
-                && seen.insert(candidate.share_url.clone())
-            {
-                candidates.push(candidate);
-            }
-        }
-        if candidates.len() >= MAX_CANDIDATES {
-            break;
-        }
+    if report.candidates.is_empty() {
+        return Err(report.failure_reason());
     }
-    log::info(&format!(
-        "PanSou 搜索 {title} 得到 {} 个候选",
-        candidates.len()
-    ));
-    Ok(candidates)
+    if !report.failed.is_empty() {
+        log_warn(&format!(
+            "PanSou 部分查询失败，仍使用其它查询的 {} 个候选：{}",
+            report.candidates.len(),
+            report.failure_reason()
+        ));
+    }
+    Ok(report.candidates)
 }
 
 impl guyu::Extension for Component {

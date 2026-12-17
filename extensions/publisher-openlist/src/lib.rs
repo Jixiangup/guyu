@@ -978,13 +978,13 @@ fn publish_one(
     )
 }
 
-fn publish(files: &[PublishedFile]) -> Result<bool, String> {
+fn publish(files: &[PublishedFile]) -> Result<(bool, Vec<PublishedFile>), String> {
     let cfg = config();
     let Some(root) = env_value(&cfg, "PUBLISH_OPENLIST_ROOT") else {
         log::info(
             "publisher-openlist：未配置 PUBLISH_OPENLIST_ROOT，视为宿主本机就是媒体库，跳过发布",
         );
-        return Ok(false);
+        return Ok((false, files.to_vec()));
     };
     let base = env_value(&cfg, "OPENLIST_URL")
         .ok_or_else(|| "未配置 OPENLIST_URL/OPENLIST_TOKEN".to_string())?;
@@ -993,14 +993,46 @@ fn publish(files: &[PublishedFile]) -> Result<bool, String> {
     let verify = env_value(&cfg, "PUBLISH_OPENLIST_VERIFY");
     let mode = VerifyMode::parse(verify.as_deref())?;
 
+    let mut published = Vec::new();
+    let mut failures = Vec::new();
     for file in files {
-        publish_one(&base, &token, &root, file, mode)?;
+        match publish_one(&base, &token, &root, file, mode) {
+            Ok(()) => published.push(file.clone()),
+            Err(error) => {
+                log::warn(&format!(
+                    "publisher-openlist：发布 {} 失败，其余文件继续：{error}",
+                    file.target
+                ));
+                failures.push(format!("{}:{error}", file.target));
+            }
+        }
+    }
+    let published = finish_publish(published, &failures)?;
+    if !failures.is_empty() {
+        log::warn(&format!(
+            "publisher-openlist：{} 个文件发布失败，已发布 {}/{} 个文件：{}",
+            failures.len(),
+            published.len(),
+            files.len(),
+            failures.join("；")
+        ));
     }
     log::info(&format!(
         "publisher-openlist：已发布 {} 个文件",
-        files.len()
+        published.len()
     ));
-    Ok(true)
+    Ok((true, published))
+}
+
+/// 聚合逐文件发布结果：成功发布的文件继续进入索引核对，全部失败才报错。
+pub fn finish_publish(
+    published: Vec<PublishedFile>,
+    failures: &[String],
+) -> Result<Vec<PublishedFile>, String> {
+    if published.is_empty() && !failures.is_empty() {
+        return Err(format!("发布失败:{}", failures.join("；")));
+    }
+    Ok(published)
 }
 
 impl guyu::Extension for Component {
@@ -1015,8 +1047,8 @@ impl guyu::Extension for Component {
             ));
         };
         match publish(&files) {
-            Ok(true) => Ok(StepResult::Done(StepOutput::LibraryFiles(files))),
-            Ok(false) => Ok(StepResult::Skip),
+            Ok((true, published)) => Ok(StepResult::Done(StepOutput::LibraryFiles(published))),
+            Ok((false, _)) => Ok(StepResult::Skip),
             Err(message) => Ok(StepResult::Failed(message)),
         }
     }

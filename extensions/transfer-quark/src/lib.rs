@@ -382,6 +382,255 @@ fn matches_target(name: &str, season: u32, episode: u32) -> bool {
     })
 }
 
+/// 校验阶段确认的分享内文件。`fid` 与 `path` 一起定位，不能只凭文件名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFile {
+    pub episode: u32,
+    pub fid: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// 目标集的原始标题与首播日期，用于综艺上下期和日期命名的对齐。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeHint {
+    pub name: Option<String>,
+    pub air_date: Option<String>,
+}
+
+/// 从候选 `meta` 读取校验阶段写入的逐集文件映射。
+pub fn verified_files(meta: &str) -> Vec<VerifiedFile> {
+    let value: Value = serde_json::from_str(meta).unwrap_or(Value::Null);
+    let mut files = Vec::new();
+    for entry in value
+        .get("episode_entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(episode) = entry
+            .get("episode")
+            .and_then(Value::as_u64)
+            .and_then(|number| u32::try_from(number).ok())
+        else {
+            continue;
+        };
+        let Some(fid) = entry.get("fid").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(name);
+        files.push(VerifiedFile {
+            episode,
+            fid: fid.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+        });
+    }
+    for entry in value
+        .get("file_entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(fid), Some(name)) = (
+            entry.get("fid").and_then(Value::as_str),
+            entry.get("name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(name);
+        files.push(VerifiedFile {
+            episode: 0,
+            fid: fid.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+        });
+    }
+    files
+}
+
+/// 电影候选的已确认正片条目。
+pub fn verified_movie_files(meta: &str) -> Vec<ShareEntry> {
+    let value: Value = serde_json::from_str(meta).unwrap_or(Value::Null);
+    let mut files = Vec::new();
+    for entry in value
+        .get("file_entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(fid), Some(name)) = (
+            entry.get("fid").and_then(Value::as_str),
+            entry.get("name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        files.push(ShareEntry {
+            fid: fid.to_string(),
+            name: name.to_string(),
+            size: entry.get("size").and_then(Value::as_u64).unwrap_or(0),
+            dir: false,
+            token: entry
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    files
+}
+
+/// 从 `query.params` 读取宿主传来的目标集提示。
+pub fn hints_from_params(params: &str) -> std::collections::BTreeMap<u32, EpisodeHint> {
+    let value: Value = serde_json::from_str(params).unwrap_or(Value::Null);
+    let mut hints = std::collections::BTreeMap::new();
+    for episode in value
+        .get("episodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(number) = episode.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Ok(number) = u32::try_from(number) else {
+            continue;
+        };
+        let name = episode
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string);
+        let air_date = episode
+            .get("air_date")
+            .and_then(Value::as_str)
+            .filter(|date| !date.trim().is_empty())
+            .map(str::to_string);
+        hints.insert(number, EpisodeHint { name, air_date });
+    }
+    hints
+}
+
+static VARIETY_PART: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"第\s*(\d{1,4})\s*期\s*[（(\-—_\s]*([上中下])?")
+    });
+
+/// 综艺的「第 10 期上 / 中 / 下」标识。
+pub fn variety_token(text: &str) -> Option<(u32, Option<char>)> {
+    let parts = VARIETY_PART.as_ref().ok()?.captures(text)?;
+    let number = parts.get(1)?.as_str().parse::<u32>().ok()?;
+    let part = parts.get(2).and_then(|part| part.as_str().chars().next());
+    Some((number, part))
+}
+
+fn air_date_compact(date: &str) -> String {
+    date.chars().filter(char::is_ascii_digit).collect()
+}
+
+fn file_has_date(name: &str, compact: &str) -> bool {
+    if compact.len() != 8 {
+        return false;
+    }
+    let mut digits = String::new();
+    for character in name.chars() {
+        if character.is_ascii_digit() {
+            digits.push(character);
+            if digits.len() == 8 {
+                if digits == compact {
+                    return true;
+                }
+                digits.clear();
+            }
+        } else {
+            digits.clear();
+        }
+    }
+    false
+}
+
+/// 文件名是否命中目标集：先看明确的期号上下段与集号，日期只在能唯一区分时辅助。
+pub fn matches_episode_with_hints(
+    name: &str,
+    season: u32,
+    episode: u32,
+    requested: &[u32],
+    hints: &std::collections::BTreeMap<u32, EpisodeHint>,
+) -> bool {
+    if parse_episode(name).is_some_and(|(file_season, _)| {
+        file_season.is_some_and(|file_season| file_season != season)
+    }) {
+        return false;
+    }
+    let hint = hints.get(&episode);
+    let file_token = variety_token(name);
+    if let Some(hint) = hint
+        && let Some(hint_name) = hint.name.as_deref()
+        && let Some(target_token) = variety_token(hint_name)
+    {
+        return file_token == Some(target_token);
+    }
+    if matches_target(name, season, episode) {
+        return true;
+    }
+    let Some(compact) = hint
+        .and_then(|hint| hint.air_date.as_deref())
+        .map(air_date_compact)
+        .filter(|date| date.len() == 8)
+    else {
+        return false;
+    };
+    if !file_has_date(name, &compact) || file_token.is_some() {
+        return false;
+    }
+    let same_date: Vec<u32> = requested
+        .iter()
+        .copied()
+        .filter(|number| {
+            hints
+                .get(number)
+                .and_then(|hint| hint.air_date.as_deref())
+                .map(air_date_compact)
+                == Some(compact.clone())
+        })
+        .collect();
+    same_date == [episode]
+}
+
+/// 同一集有多个版本时的确定性选择：先保证是直出视频而非压缩包，再在
+/// 已确认属于同一集的文件里取体积最大的版本。噪声文件不参与。
+pub fn better_variant(candidate: &ShareEntry, current: &ShareEntry) -> bool {
+    let candidate_direct = !candidate.name.to_ascii_lowercase().ends_with(".zip");
+    let current_direct = !current.name.to_ascii_lowercase().ends_with(".zip");
+    match (candidate_direct, current_direct) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => candidate.size > current.size,
+    }
+}
+
+/// 覆盖了哪些目标集和实际选中的文件。`episode == None` 表示整片或未指定集号。
+fn selected_episodes(selection: &[(Option<u32>, ShareEntry)]) -> Vec<u32> {
+    let mut episodes: Vec<u32> = selection
+        .iter()
+        .filter_map(|(episode, _)| *episode)
+        .collect();
+    episodes.sort_unstable();
+    episodes.dedup();
+    episodes
+}
+
 pub fn is_video(name: &str) -> bool {
     let ext = std::path::Path::new(name)
         .extension()
@@ -667,50 +916,6 @@ fn share_file(entry: &ShareEntry) -> ShareFile {
 const MAX_DIR_DEPTH: usize = 3;
 const MAX_DIR_LISTINGS: usize = 20;
 
-/// 顶层没有目标集时，逐层进入子目录查找，返回命中的文件。
-fn find_in_directories<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
-    session: &mut Session<'_, T, C, K, L>,
-    pwd_id: &str,
-    stoken: &str,
-    top: &[ShareEntry],
-    season: u32,
-    episode: Option<u32>,
-    wanted: &[String],
-) -> Result<Vec<ShareEntry>, QuarkError> {
-    let mut level: Vec<ShareEntry> = top.iter().filter(|entry| entry.dir).cloned().collect();
-    let mut listings = 0;
-
-    for _ in 0..MAX_DIR_DEPTH {
-        let mut next = Vec::new();
-        for dir in &level {
-            if listings >= MAX_DIR_LISTINGS {
-                return Ok(Vec::new());
-            }
-            listings += 1;
-
-            let entries = list_share_dir(session, pwd_id, stoken, &dir.fid)?;
-            let found: Vec<ShareEntry> = if episode.is_some() || !wanted.is_empty() {
-                select(&entries, season, episode, wanted)
-                    .into_iter()
-                    .filter(|entry| !entry.dir)
-                    .collect()
-            } else {
-                entries
-                    .iter()
-                    .filter(|entry| !entry.dir && is_video(&entry.name))
-                    .cloned()
-                    .collect()
-            };
-            if !found.is_empty() {
-                return Ok(found);
-            }
-            next.extend(entries.into_iter().filter(|entry| entry.dir));
-        }
-        level = next;
-    }
-    Ok(Vec::new())
-}
-
 fn list_share_dir<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     session: &mut Session<'_, T, C, K, L>,
     pwd_id: &str,
@@ -793,21 +998,187 @@ fn wait_task<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
 }
 
 fn requested_episodes(params: &Value) -> Vec<u32> {
-    if let Some(list) = params.get("episodes").and_then(Value::as_array) {
-        let episodes: Vec<u32> = list
-            .iter()
-            .filter_map(Value::as_u64)
-            .map(|number| number as u32)
-            .collect();
-        if !episodes.is_empty() {
-            return episodes;
-        }
+    let numbers = |key: &str| -> Vec<u32> {
+        params
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.get("number").and_then(Value::as_u64))
+            })
+            .filter_map(|number| u32::try_from(number).ok())
+            .collect()
+    };
+    let episodes = numbers("target_episodes");
+    if !episodes.is_empty() {
+        return episodes;
+    }
+    let episodes = numbers("episodes");
+    if !episodes.is_empty() {
+        return episodes;
     }
     params
         .get("episode")
         .and_then(Value::as_u64)
-        .map(|number| number as u32)
+        .and_then(|number| u32::try_from(number).ok())
         .into_iter()
+        .collect()
+}
+
+fn is_noise_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("sample")
+        || lower.contains("trailer")
+        || name.contains("预告")
+        || name.contains("花絮")
+        || name.contains("特别篇")
+        || name.contains("番外")
+}
+
+#[derive(Clone)]
+struct LocatedEntry {
+    entry: ShareEntry,
+    path: String,
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn pick_for_episode(
+    located: &[LocatedEntry],
+    season: u32,
+    episode: u32,
+    requested: &[u32],
+    hints: &std::collections::BTreeMap<u32, EpisodeHint>,
+    verified: &[VerifiedFile],
+) -> Option<ShareEntry> {
+    // 优先使用校验阶段确认的 fid/path 精确映射；同名文件在不同目录也不会串集。
+    let confirmed: Vec<&VerifiedFile> = verified
+        .iter()
+        .filter(|file| file.episode == episode)
+        .collect();
+    if !confirmed.is_empty() {
+        let mut best: Option<ShareEntry> = None;
+        for file in confirmed {
+            let Some(found) = located.iter().find(|located| {
+                !located.entry.dir && located.entry.fid == file.fid && is_video(&located.entry.name)
+            }) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|current| better_variant(&found.entry, current))
+            {
+                best = Some(found.entry.clone());
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    let mut best: Option<ShareEntry> = None;
+    for located in located.iter().filter(|located| {
+        !located.entry.dir
+            && is_video(&located.entry.name)
+            && !is_noise_name(&located.entry.name)
+            && matches_episode_with_hints(&located.entry.name, season, episode, requested, hints)
+    }) {
+        if best
+            .as_ref()
+            .is_none_or(|current| better_variant(&located.entry, current))
+        {
+            best = Some(located.entry.clone());
+        }
+    }
+    best
+}
+
+fn choose_from_located(
+    located: &[LocatedEntry],
+    request: &TransferRequest,
+    verified: &[VerifiedFile],
+    hints: &std::collections::BTreeMap<u32, EpisodeHint>,
+) -> Vec<(Option<u32>, ShareEntry)> {
+    if !request.episodes.is_empty() {
+        let mut episodes = request.episodes.clone();
+        episodes.sort_unstable();
+        episodes.dedup();
+        let mut selected = Vec::new();
+        let mut used_fids = std::collections::HashSet::new();
+        for episode in &episodes {
+            if let Some(found) = pick_for_episode(
+                located,
+                request.season,
+                *episode,
+                &episodes,
+                hints,
+                verified,
+            ) && used_fids.insert(found.fid.clone())
+            {
+                selected.push((Some(*episode), found));
+            }
+        }
+        return selected;
+    }
+
+    let movie = request.kind == "movie";
+    let validated_fids: std::collections::HashSet<&str> = verified
+        .iter()
+        .filter(|_| movie)
+        .map(|file| file.fid.as_str())
+        .collect();
+    let mut candidates: Vec<&LocatedEntry> = located
+        .iter()
+        .filter(|located| {
+            !located.entry.dir
+                && is_video(&located.entry.name)
+                && !is_noise_name(&located.entry.name)
+        })
+        .filter(|located| {
+            if !request.files.is_empty() {
+                request.files.iter().any(|wanted| {
+                    wanted == &located.entry.name
+                        || wanted == &located.path
+                        || located.path.ends_with(&format!("/{wanted}"))
+                })
+            } else {
+                validated_fids.is_empty() || validated_fids.contains(located.entry.fid.as_str())
+            }
+        })
+        .collect();
+    if candidates.is_empty() && validated_fids.is_empty() && !request.files.is_empty() {
+        // 校验映射是空的（例如只有手动链接）：仍按文件名再看一遍已定位的条目。
+        candidates = located
+            .iter()
+            .filter(|located| {
+                !located.entry.dir
+                    && is_video(&located.entry.name)
+                    && !is_noise_name(&located.entry.name)
+            })
+            .collect();
+    }
+    if movie {
+        let mut best: Option<&LocatedEntry> = None;
+        for candidate in candidates {
+            if best.is_none_or(|current| better_variant(&candidate.entry, &current.entry)) {
+                best = Some(candidate);
+            }
+        }
+        return best
+            .map(|located| vec![(None, located.entry.clone())])
+            .unwrap_or_default();
+    }
+    candidates
+        .into_iter()
+        .map(|located| (None, located.entry.clone()))
         .collect()
 }
 
@@ -818,6 +1189,28 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     store: &K,
     lock: &L,
     request: TransferRequest,
+) -> Result<Vec<String>, QuarkError> {
+    transfer_with_verified(
+        transport,
+        clock,
+        store,
+        lock,
+        request,
+        &[],
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// 带校验确认映射与集标题提示的转存。`verified` 为空时退化为按文件名/标题识别，
+/// 供只有手动链接、尚未完成目录盘点的正常入口使用。
+pub fn transfer_with_verified<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
+    transport: &T,
+    clock: &C,
+    store: &K,
+    lock: &L,
+    request: TransferRequest,
+    verified: &[VerifiedFile],
+    hints: &std::collections::BTreeMap<u32, EpisodeHint>,
 ) -> Result<Vec<String>, QuarkError> {
     log_info(&format!(
         "transfer-quark:转存 {} 第 {} 季，集数:{:?}",
@@ -854,69 +1247,88 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     }
     log_info(&format!("transfer-quark:分享内 {} 个条目", share.len()));
 
-    let mut selection = if request.episodes.is_empty() {
-        select(&share, request.season, None, &request.files)
-    } else if request.episodes.len() == 1 {
-        select(
-            &share,
-            request.season,
-            Some(request.episodes[0]),
-            &request.files,
-        )
-    } else {
-        select_episodes(&share, request.season, &request.episodes)
+    let mut requested_episodes = request.episodes.clone();
+    requested_episodes.sort_unstable();
+    requested_episodes.dedup();
+    let mut located: Vec<LocatedEntry> = share
+        .iter()
+        .map(|entry| LocatedEntry {
+            entry: entry.clone(),
+            path: entry.name.clone(),
+        })
+        .collect();
+    let mut selection = choose_from_located(&located, &request, verified, hints);
+
+    // 根目录只命中部分目标时继续进入子目录找剩余集；只遍历到补齐所需或预算用尽。
+    let all_resolved = |selection: &[(Option<u32>, ShareEntry)]| {
+        if requested_episodes.is_empty() {
+            !selection.is_empty()
+        } else {
+            let selected = selected_episodes(selection);
+            requested_episodes
+                .iter()
+                .all(|episode| selected.contains(episode))
+        }
     };
-    if selection.is_empty() {
-        for episode in &request.episodes {
-            selection.extend(find_in_directories(
-                &mut session,
-                &pwd_id,
-                &stoken,
-                &share,
-                request.season,
-                Some(*episode),
-                &request.files,
-            )?);
+    if !all_resolved(&selection) {
+        let mut level: Vec<(ShareEntry, String)> = share
+            .iter()
+            .filter(|entry| entry.dir)
+            .map(|entry| (entry.clone(), entry.name.clone()))
+            .collect();
+        let mut listings = 0usize;
+        for _ in 0..MAX_DIR_DEPTH {
+            if level.is_empty() || all_resolved(&selection) {
+                break;
+            }
+            let mut next = Vec::new();
+            for (dir, prefix) in level {
+                if listings >= MAX_DIR_LISTINGS {
+                    log_warn(&format!(
+                        "transfer-quark:子目录遍历达到上限 {MAX_DIR_LISTINGS}，已找到的集继续使用"
+                    ));
+                    break;
+                }
+                listings += 1;
+                match list_share_dir(&mut session, &pwd_id, &stoken, &dir.fid) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let path = join_path(&prefix, &entry.name);
+                            if entry.dir {
+                                next.push((entry, path));
+                            } else {
+                                located.push(LocatedEntry { entry, path });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log_warn(&format!(
+                            "transfer-quark:读取子目录失败，保留已定位的文件:{error}"
+                        ));
+                    }
+                }
+            }
+            selection = choose_from_located(&located, &request, verified, hints);
+            level = next;
         }
     }
-    if selection.is_empty() && request.episodes.is_empty() {
-        selection = find_in_directories(
-            &mut session,
-            &pwd_id,
-            &stoken,
-            &share,
-            request.season,
-            None,
-            &request.files,
-        )?;
-    }
+    selection = choose_from_located(&located, &request, verified, hints);
     if selection.is_empty() {
         return Err(if request.episodes.is_empty() {
             QuarkError::failed("选择文件", "没有可转存的文件")
         } else {
             QuarkError::failed(
                 "选择文件",
-                format!("分享内没有第 {:?} 集，已放弃转存", request.episodes),
+                format!("分享内没有第 {:?} 集，已放弃转存", requested_episodes),
             )
         });
     }
-    let missing: Vec<u32> = request
-        .episodes
+    let selected = selected_episodes(&selection);
+    let missing: Vec<u32> = requested_episodes
         .iter()
         .copied()
-        .filter(|episode| {
-            !selection.iter().any(|file| {
-                matches_target(&file.name, request.season, *episode)
-                    || request.files.contains(&file.name)
-            })
-        })
+        .filter(|episode| !selected.contains(episode))
         .collect();
-    if !missing.is_empty() && missing.len() == request.episodes.len() {
-        return Err(QuarkError::failed(
-            "选择文件",
-            format!("分享内没有第 {missing:?} 集，已放弃转存"),
-        ));
-    }
     if !missing.is_empty() {
         log_warn(&format!(
             "transfer-quark:分享里缺第 {missing:?} 集，其余集继续转存"
@@ -938,48 +1350,140 @@ pub fn transfer_with<T: Transport, C: Clock, K: KeyValue, L: LockHost>(
     )?;
     let (title_fid, _) = resolve_dir(&mut session, &category_fid, &request.title)?;
 
-    let existing = existing_names(&mut session, &title_fid)?;
-    let pending: Vec<ShareEntry> = selection
-        .iter()
-        .filter(|entry| entry.dir || !existing.contains(&entry.name))
-        .cloned()
-        .collect();
-    let task_id = if pending.is_empty() {
-        log_info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
-        String::new()
-    } else {
-        match session.save_as(&pwd_id, &stoken, &title_fid, &pending) {
-            Ok(task_id) => {
-                wait_task(&mut session, &task_id)?;
-                task_id
+    // 同名文件来自不同集，或文件名本身无法可靠解析出目标集时，放到带
+    // `SxxExx` 的子目录里，保证后续下载、改名和入库都知道它属于哪一集。
+    let mut name_episodes: std::collections::HashMap<String, std::collections::BTreeSet<u32>> =
+        std::collections::HashMap::new();
+    for (episode, entry) in &selection {
+        if let Some(episode) = episode {
+            name_episodes
+                .entry(entry.name.clone())
+                .or_default()
+                .insert(*episode);
+        }
+    }
+    struct Planned {
+        episode: Option<u32>,
+        entry: ShareEntry,
+        dest_fid: String,
+        path: String,
+    }
+    let mut planned = Vec::new();
+    for (episode, entry) in selection {
+        let marker = episode.and_then(|episode| {
+            let duplicate = name_episodes
+                .get(&entry.name)
+                .is_some_and(|episodes| episodes.len() > 1);
+            let parses_to_target = matches_target(&entry.name, request.season, episode);
+            (duplicate || !parses_to_target)
+                .then(|| format!("S{:02}E{:02}", request.season, episode))
+        });
+        let dest_fid = match &marker {
+            Some(marker) => resolve_dir(&mut session, &title_fid, marker)?.0,
+            None => title_fid.clone(),
+        };
+        let path = match &marker {
+            Some(marker) => {
+                format!(
+                    "/{stage_path}/{category}/{}/{marker}/{}",
+                    request.title, entry.name
+                )
             }
-            // 提交结果未知（超时/连接中断）时不能直接重试：先看远端目录里目标文件
-            // 是否已经出现。已出现说明请求其实生效了，按成功处理，避免重复转存。
-            Err(error) if error.is_temporary() => {
+            None => format!("/{stage_path}/{category}/{}/{}", request.title, entry.name),
+        };
+        planned.push(Planned {
+            episode,
+            entry,
+            dest_fid,
+            path,
+        });
+    }
+
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, item) in planned.iter().enumerate() {
+        groups.entry(item.dest_fid.clone()).or_default().push(index);
+    }
+    let mut succeeded = vec![false; planned.len()];
+    let mut last_error: Option<QuarkError> = None;
+    for (dest_fid, indices) in groups {
+        let existing = match existing_names(&mut session, &dest_fid) {
+            Ok(names) => names,
+            Err(error) => {
                 log_warn(&format!(
-                    "transfer-quark:转存提交结果未知（{error}），先核对远端目录"
+                    "transfer-quark:读取中转目录失败，暂不转存这一组:{error}"
                 ));
-                let existing = existing_names(&mut session, &title_fid)?;
-                let landed = pending
-                    .iter()
-                    .all(|entry| entry.dir || existing.contains(&entry.name));
-                if landed {
-                    log_info("transfer-quark:远端已出现目标文件，按转存成功处理");
-                    String::new()
-                } else {
-                    return Err(error);
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let pending: Vec<ShareEntry> = indices
+            .iter()
+            .filter(|index| !existing.contains(&planned[**index].entry.name))
+            .map(|index| planned[*index].entry.clone())
+            .collect();
+        let mut mark_all = || {
+            for index in &indices {
+                succeeded[*index] = true;
+            }
+        };
+        if pending.is_empty() {
+            log_info("transfer-quark:目标文件已在网盘中转目录，跳过保存");
+            mark_all();
+            continue;
+        }
+        let save_result = match session.save_as(&pwd_id, &stoken, &dest_fid, &pending) {
+            Ok(task_id) => wait_task(&mut session, &task_id),
+            Err(error) => Err(error),
+        };
+        match save_result {
+            Ok(()) => mark_all(),
+            Err(error) => {
+                log_warn(&format!(
+                    "transfer-quark:这一组转存未确认成功（{error}），核对远端实际文件"
+                ));
+                let landed = existing_names(&mut session, &dest_fid).unwrap_or_default();
+                let mut any = false;
+                for index in &indices {
+                    if landed.contains(&planned[*index].entry.name) {
+                        succeeded[*index] = true;
+                        any = true;
+                    }
+                }
+                if !any {
+                    last_error = Some(error);
                 }
             }
-            Err(error) => return Err(error),
         }
-    };
+    }
 
-    let paths: Vec<String> = selection
+    let paths: Vec<String> = planned
         .iter()
-        .map(|entry| format!("/{stage_path}/{category}/{}/{}", request.title, entry.name))
+        .enumerate()
+        .filter(|(index, _)| succeeded[*index])
+        .map(|(_, item)| item.path.clone())
         .collect();
+    if paths.is_empty() {
+        return Err(last_error.unwrap_or_else(|| {
+            QuarkError::failed("保存文件", "分享内目标文件均未能转存到中转目录")
+        }));
+    }
+    if !missing.is_empty() {
+        log_warn(&format!(
+            "transfer-quark:本次只转存了 {:?} 集，仍缺 {:?} 集，由宿主继续换源",
+            selected_episodes(
+                &planned
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| succeeded[*index])
+                    .map(|(_, item)| (item.episode, item.entry.clone()))
+                    .collect::<Vec<_>>()
+            ),
+            missing
+        ));
+    }
     log_info(&format!(
-        "transfer-quark:转存完成 {} 个条目，目录 {title_fid}，任务 {task_id}",
+        "transfer-quark:转存完成 {} 个条目，目录 {title_fid}",
         paths.len()
     ));
     Ok(paths)
@@ -1029,6 +1533,8 @@ impl guyu::Extension for Component {
             episodes.extend(chosen.query.episode);
         }
 
+        let verified = verified_files(&chosen.candidate.meta);
+        let hints = hints_from_params(&chosen.query.params);
         let request = TransferRequest {
             share_url: chosen.candidate.share_url,
             title,
@@ -1039,7 +1545,9 @@ impl guyu::Extension for Component {
             categories,
             dest,
         };
-        match transfer_with(&WasmHost, &WasmHost, &WasmHost, &WasmHost, request) {
+        match transfer_with_verified(
+            &WasmHost, &WasmHost, &WasmHost, &WasmHost, request, &verified, &hints,
+        ) {
             Ok(paths) => {
                 let files = paths
                     .into_iter()

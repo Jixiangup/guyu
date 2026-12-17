@@ -2,9 +2,11 @@
 //!
 //! 这些用例用受控响应驱动 [`inspect_share`]，不访问真实夸克接口。
 
+use guyu_extension_api::abi::types::{Candidate, MediaKind, SearchQuery};
 use guyu_validator_pansou::{
     Budget, Coverage, InspectError, Inspection, JsonSource, ShareFailure, Targets,
     classify_business_error, episode_hints, inspect_share, inspect_share_with_hints,
+    validate_with_source,
 };
 use serde_json::{Value, json};
 
@@ -460,4 +462,288 @@ fn unspecified_targets_skip_content_inspection() {
     );
     assert_eq!(inspection.coverage, Coverage::Complete);
     assert!(source.requests.is_empty());
+}
+
+#[test]
+fn root_directory_later_pages_are_read() {
+    let filler: Vec<Value> = (0..200)
+        .map(|index| file(&format!("说明-{index}.txt")))
+        .collect();
+    let mut source = Mock::new(move |url, body| {
+        if !url.contains("v2/detail") {
+            return Ok(page(Vec::new()));
+        }
+        let page_number = body
+            .and_then(|body| body.get("page"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        Ok(detail(if page_number == 1 {
+            filler.clone()
+        } else {
+            vec![file("仙逆.S01E163.mkv")]
+        }))
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163],
+        },
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(episodes_of(&inspection), vec![163]);
+    assert_eq!(source.calls("v2/detail"), 2, "应继续读取根目录第二页");
+}
+
+#[test]
+fn malformed_subdirectory_response_keeps_confirmed_entries_unverified() {
+    let mut source = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![file("仙逆.S01E163.mkv"), dir("Season 01")]))
+        } else {
+            // HTTP 成功但缺少 data.list：不能当成空目录，也不能据此判定缺集。
+            Ok(json!({ "status": 200, "code": 0, "data": {} }))
+        }
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163, 164],
+        },
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Unverified);
+    assert_eq!(episodes_of(&inspection), vec![163]);
+    assert_eq!(
+        inspection.episode_entries[&163][0].fid,
+        "fid-仙逆.S01E163.mkv"
+    );
+
+    let candidate = Candidate {
+        id: "c1".into(),
+        title: "仙逆".into(),
+        share_url: "https://pan.quark.cn/s/share1".into(),
+        source: "pansou".into(),
+        size: None,
+        files: Vec::new(),
+        meta: "{}".into(),
+    };
+    let query = SearchQuery {
+        title: "仙逆".into(),
+        episode: None,
+        season: Some(1),
+        year: None,
+        kind: MediaKind::Series,
+        categories: Vec::new(),
+        params: "{}".into(),
+    };
+    let mut budget_source = source;
+    let kept = validate_with_source(query, &[163, 164], vec![candidate], &mut budget_source)
+        .expect("部分确认的候选应保留");
+    assert_eq!(kept.len(), 1);
+    let meta: Value = serde_json::from_str(&kept[0].meta).expect("meta");
+    assert_eq!(meta["coverage"], "unverified");
+    assert_eq!(meta["covered_episodes"], json!([163]));
+    assert_eq!(meta["episode_files"]["仙逆.S01E163.mkv"], 163);
+    assert_eq!(meta["episode_entries"][0]["fid"], "fid-仙逆.S01E163.mkv");
+    assert_eq!(kept[0].files, vec!["仙逆.S01E163.mkv".to_string()]);
+}
+
+#[test]
+fn variety_parts_and_same_day_episodes_use_metadata_evidence() {
+    let hints = episode_hints(
+        r#"{"episodes":[
+            {"number":19,"name":"第10期上：出发","air_date":"2026-12-12"},
+            {"number":20,"name":"第10期中：途中","air_date":"2026-12-13"},
+            {"number":21,"name":"第10期下：到达","air_date":"2026-12-13"}
+        ]}"#,
+    );
+    let mut source = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![
+                file("20261212 第10期上.mp4"),
+                file("20261213 第10期中.mp4"),
+                file("20261213 第10期下.mp4"),
+            ]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share_with_hints(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 4,
+            episodes: vec![19, 20, 21],
+        },
+        &mut budget,
+        &hints,
+    );
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(episodes_of(&inspection), vec![19, 20, 21]);
+    assert!(inspection.episodes[&20][0].contains("第10期中"));
+
+    // 同一天两集，仅靠日期不能把文件分配给任一集。
+    let ambiguous_hints = episode_hints(
+        r#"{"episodes":[
+            {"number":30,"name":"第15期：甲","air_date":"2026-12-20"},
+            {"number":31,"name":"第16期：乙","air_date":"2026-12-20"}
+        ]}"#,
+    );
+    let mut ambiguous = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![file("20261220.mp4")]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share_with_hints(
+        &mut ambiguous,
+        "share2",
+        "",
+        &Targets::Episodes {
+            season: 4,
+            episodes: vec![30, 31],
+        },
+        &mut budget,
+        &ambiguous_hints,
+    );
+    assert_eq!(inspection.coverage, Coverage::Missing);
+    assert!(inspection.episodes.is_empty(), "同日多集不能凭日期瞎分");
+
+    let mut explicit = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![
+                file("20261220 第15期.mp4"),
+                file("20261220 第16期.mp4"),
+            ]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share_with_hints(
+        &mut explicit,
+        "share3",
+        "",
+        &Targets::Episodes {
+            season: 4,
+            episodes: vec![30, 31],
+        },
+        &mut budget,
+        &ambiguous_hints,
+    );
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(episodes_of(&inspection), vec![30, 31]);
+}
+
+#[test]
+fn same_name_files_in_different_directories_map_by_path() {
+    let mut source = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            return Ok(detail(vec![dir("S01E05"), dir("S01E06")]));
+        }
+        let fid = query_value(url, "pdir_fid").unwrap_or_default();
+        Ok(page(vec![file("video.mp4")])).map(|value| {
+            // 不同目录的文件 fid 不同，便于确认映射用了稳定标识。
+            if fid == "fid-S01E05" || fid == "fid-S01E06" {
+                let list = value
+                    .pointer("/data/list")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut list = list;
+                if let Some(entry) = list.first_mut().and_then(Value::as_object_mut) {
+                    entry.insert("fid".into(), json!(format!("fid-{fid}")));
+                }
+                json!({ "status": 200, "code": 0, "data": { "list": list } })
+            } else {
+                value
+            }
+        })
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![5, 6],
+        },
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(episodes_of(&inspection), vec![5, 6]);
+    assert_eq!(
+        inspection.episodes[&5],
+        vec!["S01E05/video.mp4".to_string()]
+    );
+    assert_eq!(
+        inspection.episodes[&6],
+        vec!["S01E06/video.mp4".to_string()]
+    );
+    assert_eq!(inspection.episode_entries[&5][0].fid, "fid-fid-S01E05");
+    assert_eq!(inspection.episode_entries[&6][0].fid, "fid-fid-S01E06");
+}
+
+#[test]
+fn trailers_and_samples_are_not_target_episodes_or_movies() {
+    let mut source = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![
+                file("仙逆.S01E163.mkv"),
+                file("预告.S01E163.mkv"),
+                file("花絮 S01E163.mp4"),
+                file("sample.S01E163.mp4"),
+            ]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut source,
+        "share1",
+        "",
+        &Targets::Episodes {
+            season: 1,
+            episodes: vec![163],
+        },
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Complete);
+    assert_eq!(
+        inspection.episodes[&163],
+        vec!["仙逆.S01E163.mkv".to_string()]
+    );
+
+    let mut trailer_only = Mock::new(|url, _| {
+        if url.contains("v2/detail") {
+            Ok(detail(vec![file("电影.2026.预告.mp4")]))
+        } else {
+            Ok(page(Vec::new()))
+        }
+    });
+    let mut budget = Budget::default();
+    let inspection = inspect_share(
+        &mut trailer_only,
+        "share2",
+        "",
+        &Targets::Movie,
+        &mut budget,
+    );
+    assert_eq!(inspection.coverage, Coverage::Missing);
+    assert!(inspection.files.is_empty());
 }

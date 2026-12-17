@@ -17,3 +17,7 @@ guyu-extension-api.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+guyu-search-pansou = { path = "../search-pansou" }
+guyu-transfer-quark = { path = "../transfer-quark" }

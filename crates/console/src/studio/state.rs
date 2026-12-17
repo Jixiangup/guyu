@@ -4,6 +4,7 @@
 //! 触发重绘。这样页面代码保持无状态，便于用单元测试覆盖选择与提交逻辑。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Window, base::input::InputState,
@@ -1188,9 +1189,9 @@ impl StudioApp {
         };
         let movie = media.kind.is_movie();
         let season_number = self.current_season();
-        let targets = if movie {
+        let (targets, force_replace) = if movie {
             // 电影没有季与集，整片就是一个目标。
-            Vec::new()
+            (Vec::new(), false)
         } else {
             let Some(season) = media.season(season_number) else {
                 return;
@@ -1200,7 +1201,20 @@ impl StudioApp {
             if targets.is_empty() {
                 return;
             }
-            targets
+            // 失败任务可能已经在本机留下了目标文件；不强制替换的话，宿主会把它们当作已入库而拒绝开始。
+            let has_failed = targets
+                .iter()
+                .any(|episode| season.state_of(*episode) == EpisodeState::Failed);
+            let targets = if has_failed {
+                // 已入库的集继续沿用「已存在则跳过」的默认行为，只重下失败和还没入库的目标。
+                targets
+                    .into_iter()
+                    .filter(|episode| season.state_of(*episode) != EpisodeState::InLibrary)
+                    .collect()
+            } else {
+                targets
+            };
+            (targets, has_failed)
         };
 
         let Some(client) = self.client.clone() else {
@@ -1230,6 +1244,9 @@ impl StudioApp {
         self.selection_error = None;
         self.demanding = Some(format!("正在提交 {total} 个任务…"));
         cx.notify();
+        // 幂等键只保护同一次提交。用户再次点播同一集是一次新请求，必须换新键，
+        // 否则宿主要么重放已经结束的旧任务，要么把它当成重复投递。
+        let attempt = next_demand_attempt();
 
         cx.spawn(async move |this, cx| {
             let mut created: Vec<guyu_api::TaskRow> = Vec::new();
@@ -1245,13 +1262,18 @@ impl StudioApp {
                     decision_strategy: None,
                     share_url: None,
                     decision_params: None,
-                    force: false,
+                    force: force_replace,
                 };
-                // 同一个点播请求内的多批任务共用带序号的幂等键，重试不会重复建任务。
-                // 集号必须进键：换一集再点播是新请求，只按媒体与批次取键会让宿主
-                // 把它当成上一集的旧请求重放而拒绝（409）。
-                let key =
-                    demand_idempotency_key(&media_id, &season_key, &request.episodes, index, total);
+                // 同一次点播内的多批任务共用尝试号与批次序号；集号也必须进键，
+                // 换一集或重新发起一次点播时宿主才会新建任务，而不是重放旧响应。
+                let key = demand_idempotency_key(
+                    &media_id,
+                    &season_key,
+                    &request.episodes,
+                    index,
+                    total,
+                    &attempt,
+                );
                 match client.create_task(&request, Some(&key)).await {
                     Ok(row) => match client.start_task(&row.id).await {
                         Ok(started) => created.push(started),
@@ -1416,6 +1438,123 @@ impl StudioApp {
                     }
                     Err(error) => {
                         app.notice = Some(format!("重试失败：{error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 按当前默认方案把失败分集重新点播成一个新任务。
+    ///
+    /// 已创建的任务保存的是当时的方案快照，修改默认方案或扩展配置不会改写旧任务。
+    /// 这个方法不改旧任务：它把失败的分集复制成一份新的点播请求，新任务会按当前方案执行；
+    /// 旧任务及其日志、产物仍原样保留。缺少新方案所需授权时沿用普通点播的授权弹层。
+    pub fn redemand_run(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if self.demanding.is_some() {
+            self.notice = Some("已有一次点播正在提交，请稍候".to_owned());
+            cx.notify();
+            return;
+        }
+        let action = PendingAction::Redemand(run_id.to_owned());
+        if !self.ensure_authorized(action, cx) {
+            return;
+        }
+        self.redemand_run_now(run_id, cx);
+    }
+
+    fn redemand_run_now(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let Some(run) = self.run(run_id).cloned() else {
+            return;
+        };
+        if !matches!(run.status, RunStatus::Failed | RunStatus::Partial) {
+            self.notice = Some("只有失败的任务可以按当前方案重新点播".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.demanding.is_some() {
+            self.notice = Some("已有一次点播正在提交，请稍候".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.notice = Some("还没有连接宿主，无法重新点播".to_owned());
+            cx.notify();
+            return;
+        };
+
+        let movie = run.kind.is_movie();
+        let failed = run.missing_episodes();
+        let targets = if failed.is_empty() {
+            run.episodes.clone()
+        } else {
+            failed
+        };
+        if !movie && targets.is_empty() {
+            self.notice = Some("这条任务没有可重新点播的失败分集".to_owned());
+            cx.notify();
+            return;
+        }
+        let episodes = if movie { Vec::new() } else { targets.clone() };
+        let request = guyu_api::CreateTaskRequest {
+            media_id: (!run.media_id.is_empty()).then(|| run.media_id.clone()),
+            title: run.title.clone(),
+            kind: Some(run.kind.to_api()),
+            episodes: episodes.clone(),
+            season: (!movie).then_some(run.season),
+            // 新任务按当前默认方案执行，不继承旧任务的策略覆盖。
+            decision_strategy: None,
+            share_url: None,
+            decision_params: None,
+            // 失败任务可能在本机留下同名成品；重新点播要替换它们，否则宿主会按已入库拒绝开始。
+            force: true,
+        };
+        let key_media = if run.media_id.is_empty() {
+            run.title.as_str()
+        } else {
+            run.media_id.as_str()
+        };
+        let season_key = if movie {
+            "movie".to_owned()
+        } else {
+            run.season.to_string()
+        };
+        let key = demand_idempotency_key(
+            key_media,
+            &season_key,
+            &episodes,
+            0,
+            1,
+            &next_demand_attempt(),
+        );
+
+        self.demanding = Some("正在按当前方案重新提交…".to_owned());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result: Result<guyu_api::TaskRow, guyu_client::ClientError> = async {
+                let draft = client.create_task(&request, Some(&key)).await?;
+                client.start_task(&draft.id).await
+            }
+            .await;
+            this.update(cx, |app, cx| {
+                app.demanding = None;
+                match result {
+                    Ok(started) => {
+                        let task_id = started.id.clone();
+                        app.refresh_from_rows(&[started], cx);
+                        app.refresh_media_soon(cx);
+                        app.navigate(Route::Runs, cx);
+                        app.close_overlay(cx);
+                        app.notice = Some(format!(
+                            "已按当前方案创建并启动新任务 {task_id}；原任务保留为历史记录"
+                        ));
+                    }
+                    Err(error) => {
+                        app.notice = Some(format!("按当前方案重新点播失败：{error}"));
                     }
                 }
                 cx.notify();
@@ -2110,7 +2249,9 @@ impl StudioApp {
     pub fn authorize_scope(&self, action: PendingAction) -> AuthorizeScope {
         match action {
             PendingAction::SearchMedia | PendingAction::AddMedia => AuthorizeScope::Metadata,
-            PendingAction::Demand => AuthorizeScope::Extensions(self.extensions.pipeline.clone()),
+            PendingAction::Demand | PendingAction::Redemand(_) => {
+                AuthorizeScope::Extensions(self.extensions.pipeline.clone())
+            }
         }
     }
 
@@ -2118,7 +2259,7 @@ impl StudioApp {
     ///
     /// 返回 `true` 表示已授权、可以继续；`false` 表示弹层已打开，等用户处理。
     pub fn ensure_authorized(&mut self, action: PendingAction, cx: &mut Context<Self>) -> bool {
-        let pending = self.unauthorized_extensions(self.authorize_scope(action));
+        let pending = self.unauthorized_extensions(self.authorize_scope(action.clone()));
         let Some(extension) = pending.first().cloned() else {
             return true;
         };
@@ -2288,10 +2429,10 @@ impl StudioApp {
     ///
     /// 还有别的扩展没授权时继续弹下一个；全部就绪后按操作类型重新发起。
     pub fn resume_pending(&mut self, cx: &mut Context<Self>) {
-        let Some(action) = self.pending_action else {
+        let Some(action) = self.pending_action.clone() else {
             return;
         };
-        let pending = self.unauthorized_extensions(self.authorize_scope(action));
+        let pending = self.unauthorized_extensions(self.authorize_scope(action.clone()));
         if let Some(extension) = pending.first().cloned() {
             self.open_grants_dialog(&extension, cx);
             return;
@@ -2309,6 +2450,7 @@ impl StudioApp {
                 // 授权弹层的上下文里没有窗口：先提交，输入框在下次同步时清空。
                 self.demand_after_grants(cx);
             }
+            PendingAction::Redemand(run_id) => self.redemand_run_now(&run_id, cx),
         }
     }
 
@@ -3691,7 +3833,7 @@ pub enum AuthorizeScope {
 }
 
 /// 等用户授权之后要继续执行的操作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingAction {
     /// 在数据源里搜索作品。
     SearchMedia,
@@ -3699,6 +3841,8 @@ pub enum PendingAction {
     AddMedia,
     /// 剧集详情页点播。
     Demand,
+    /// 按当前默认方案重新点播一条失败运行（保存它的任务 ID）。
+    Redemand(String),
 }
 
 /// 扩展页的数据。
@@ -3928,16 +4072,32 @@ pub fn idempotency_key(prefix: &str, parts: &[&str]) -> String {
     format!("{prefix}-{hash:016x}")
 }
 
+/// 每次用户发起点播都拿一个新的尝试号。
+///
+/// 幂等键只保护同一次提交里的多次请求；如果同一集失败后再次点播还复用旧键，
+/// 宿主会在 24 小时内重放旧任务，客户端接着启动那个已经结束的任务就会得到 409。
+fn next_demand_attempt() -> String {
+    static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{nanos}-{sequence}", std::process::id())
+}
+
 /// 一次点播批次的幂等键。
 ///
 /// 集号必须参与：同一部片同一季再点播别的集是一次新请求，只用媒体、季与批次
-/// 序号取键，宿主会把新请求当成旧请求的重放而拒绝（409）。
+/// 序号取键，宿主会把新请求当成旧请求的重放而拒绝（409）。尝试号区分用户每次
+/// 发起的点播，同一次提交拆出的多个批次共用它和批次序号。
 pub fn demand_idempotency_key(
     media_id: &str,
     season_key: &str,
     episodes: &[u32],
     index: usize,
     total: usize,
+    attempt: &str,
 ) -> String {
     let episodes = super::model::format_episodes(episodes);
     idempotency_key(
@@ -3948,6 +4108,7 @@ pub fn demand_idempotency_key(
             &episodes,
             &index.to_string(),
             &total.to_string(),
+            attempt,
         ],
     )
 }

@@ -406,11 +406,29 @@ fn download(files: Vec<CloudFile>) -> Result<Vec<DownloadedFile>, String> {
             Err(reason) => failures.push(format!("{}:{reason}", file.name)),
         }
     }
-    if !failures.is_empty() {
-        return Err(download_failure_message(&failures));
+    let result = finish_download(downloaded, &failures);
+    if result.is_ok() && !failures.is_empty() {
+        // 部分文件失败不丢弃已经下载成功的分集：宿主会按缺失的集记录失败，
+        // 已成功下载的集继续整理与发布，重试时只处理失败分集。
+        log::warn(&format!(
+            "OpenList:{} 个文件下载失败，保留成功文件：{}",
+            failures.len(),
+            download_failure_message(&failures)
+        ));
     }
+    result
+}
+
+/// 聚合逐文件下载结果：只要有成功文件就返回它，全部失败才报错并附带原因。
+pub fn finish_download(
+    downloaded: Vec<DownloadedFile>,
+    failures: &[String],
+) -> Result<Vec<DownloadedFile>, String> {
     if downloaded.is_empty() {
-        return Err("没有可下载的文件".to_string());
+        if failures.is_empty() {
+            return Err("没有可下载的文件".to_string());
+        }
+        return Err(download_failure_message(failures));
     }
     Ok(downloaded)
 }

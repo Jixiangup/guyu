@@ -272,7 +272,59 @@ fn rank_uses_reverse_for_size_ordering() {
         "{}",
     );
     let key = rank(&c, Some((1, 203)));
-    assert_eq!(key.3, Reverse(100));
+    assert_eq!(key.6, Reverse(100));
+}
+
+#[test]
+fn rank_prefers_a_named_season_over_a_generic_full_archive_for_one_episode() {
+    let archive = candidate(
+        "c4",
+        "武动乾坤剧集4K全集超高清在线观看资源",
+        "https://pan.quark.cn/s/archive",
+        None,
+        &["05.zip"],
+        r#"{"coverage":"complete","covered_episodes":[5]}"#,
+    );
+    let named = candidate(
+        "c3",
+        "武动乾坤 第七季",
+        "https://pan.quark.cn/s/named",
+        None,
+        &["S07E05(正式版).2160p.WEB-DL.mp4"],
+        r#"{"coverage":"complete","covered_episodes":[5]}"#,
+    );
+
+    let archive_key = rank(&archive, Some((7, 5)));
+    let named_key = rank(&named, Some((7, 5)));
+    assert!(
+        named_key < archive_key,
+        "明确写着目标季的直出视频应排在只有『全集』字样的通用压缩包前面"
+    );
+}
+
+#[test]
+fn rank_prefers_a_single_verified_video_over_duplicate_variants() {
+    let single = candidate(
+        "c17",
+        "武动乾坤 第七季 (2026)",
+        "https://pan.quark.cn/s/single",
+        None,
+        &["05.mkv"],
+        r#"{"coverage":"complete","covered_episodes":[5]}"#,
+    );
+    let variants = candidate(
+        "c3",
+        "武动乾坤 第七季 (2026)",
+        "https://pan.quark.cn/s/variants",
+        None,
+        &["S07E05.2160p.mp4", "S07E05.mp4"],
+        r#"{"coverage":"complete","covered_episodes":[5]}"#,
+    );
+
+    assert!(
+        rank(&single, Some((7, 5))) < rank(&variants, Some((7, 5))),
+        "同一集有多个备选版本时，优先选只有一个明确文件的候选，避免重复下载同一集"
+    );
 }
 
 #[test]

@@ -3948,7 +3948,6 @@ name = "guyu-search-pansou"
 version = "0.1.0"
 dependencies = [
  "guyu-extension-api",
- "serde",
  "serde_json",
  "url",
 ]
@@ -3960,6 +3959,7 @@ dependencies = [
  "fastrand",
  "guyu-extension-api",
  "hex",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3981,6 +3981,8 @@ name = "guyu-validator-pansou"
 version = "0.1.0"
 dependencies = [
  "guyu-extension-api",
+ "guyu-search-pansou",
+ "guyu-transfer-quark",
  "regex",
  "serde_json",
  "url",

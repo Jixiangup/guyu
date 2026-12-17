@@ -2,11 +2,13 @@
 //!
 //! 这些函数不碰网络与宿主能力，可以在宿主机上直接跑，不需要 wasm 运行时。
 
+use guyu_extension_api::abi::types::PublishedFile;
 use guyu_publisher_openlist::{
     Chunk, VerifyMode, chunk_backoff_ms, chunk_failure_message, chunk_headers, chunk_retryable,
-    complete_headers, digest_mismatch_message, init_headers, missing_chunks, multipart_unsupported,
-    parse_multipart_completion, parse_multipart_status, parse_multipart_upload, parse_remote_file,
-    parse_reply, percent_encode, put_headers, remote_path, remote_size, sample_ranges,
+    complete_headers, digest_mismatch_message, finish_publish, init_headers, missing_chunks,
+    multipart_unsupported, parse_multipart_completion, parse_multipart_status,
+    parse_multipart_upload, parse_remote_file, parse_reply, percent_encode, put_headers,
+    remote_path, remote_size, sample_ranges,
 };
 
 #[test]
@@ -376,4 +378,26 @@ fn digest_mismatch_message_shows_both_digests() {
     assert!(message.contains("本地 sha256=aaaa"), "{message}");
     assert!(message.contains("远端 sha256=bbbb"), "{message}");
     assert!(message.contains("可能原因"), "{message}");
+}
+
+#[test]
+fn partial_publish_returns_only_successful_files_for_index_and_retry() {
+    let first = PublishedFile {
+        source: "guyu-staging/电视剧/剧/剧 S01E01.mkv".to_string(),
+        target: "tv/剧/Season 01/剧 S01E01.mkv".to_string(),
+        size: 100,
+    };
+    let second = PublishedFile {
+        source: "guyu-staging/电视剧/剧/剧 S01E02.mkv".to_string(),
+        target: "tv/剧/Season 01/剧 S01E02.mkv".to_string(),
+        size: 100,
+    };
+    let failures = vec![format!("{}:上传后大小不符", second.target)];
+    let published = finish_publish(vec![first.clone()], &failures).expect("部分成功应继续索引");
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].target, first.target);
+
+    let all_failed = finish_publish(Vec::new(), &failures).expect_err("全部失败应报错");
+    assert!(all_failed.contains("剧 S01E02.mkv"));
+    assert!(all_failed.contains("上传后大小不符"));
 }
