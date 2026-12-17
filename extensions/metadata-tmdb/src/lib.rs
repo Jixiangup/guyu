@@ -389,7 +389,8 @@ pub fn last_episode_to_air(details: &Value) -> Option<(u32, u32)> {
 ///
 /// 最新播出的一集在本季时，只算不超过它的集；在更晚的季时说明这一季早已播完，
 /// 列出的集都算已播出；在更早的季时说明这一季还没开播，返回空。
-/// 没有最新播出信息也同样说明还没开播。
+/// 没有最新播出信息时只按各集自己的播出日期判断：TMDb 对刚开播的剧可能还
+/// 没填 `last_episode_to_air`，但季详情里的 `air_date` 已经到了。
 /// `YYYY-MM-DD` → 自 1970-01-01 起的天数；格式不对返回 `None`。
 pub fn date_days(date: &str) -> Option<i64> {
     let mut parts = date.split('-');
@@ -419,10 +420,9 @@ pub fn aired_episodes(
     target_season: u32,
     today_days: i64,
 ) -> Vec<u32> {
-    let Some((last_season, last_episode)) = last else {
-        return Vec::new();
-    };
-    if target_season > last_season {
+    if let Some((last_season, _)) = last
+        && target_season > last_season
+    {
         return Vec::new();
     }
     let mut episodes: Vec<u32> = season
@@ -440,7 +440,7 @@ pub fn aired_episodes(
             // 3. 剧集级的 `last_episode_to_air` 说它已经播了。
             // 只看第 3 条会漏掉刚播的一集：TMDb 的 last_episode_to_air 会滞后一两天，
             // 而季列表里的 air_date 已经是当天。
-            if last_season > target_season {
+            if last.is_some_and(|(last_season, _)| last_season > target_season) {
                 return true;
             }
             let aired_by_date = season
@@ -455,7 +455,10 @@ pub fn aired_episodes(
                 .and_then(|episode| text(episode, "air_date"))
                 .and_then(|date| date_days(&date))
                 .is_some_and(|days| days <= today_days);
-            aired_by_date || (last_season == target_season && *number <= last_episode)
+            let aired_by_latest = last.is_some_and(|(last_season, last_episode)| {
+                last_season == target_season && *number <= last_episode
+            });
+            aired_by_date || aired_by_latest
         })
         .collect();
     episodes.sort_unstable();

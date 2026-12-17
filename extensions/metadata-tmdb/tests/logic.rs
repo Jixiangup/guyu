@@ -349,6 +349,50 @@ fn aired_episodes_trusts_the_air_date_over_a_stale_latest_episode() {
     );
 }
 
+/// 刚开播的剧：TMDb 还没填 `last_episode_to_air`，但季详情里前四集的
+/// `air_date` 已经到了。不能因为缺少最新播出信息就把整季当成未开播。
+#[test]
+fn aired_episodes_without_latest_episode_follows_air_dates() {
+    let season = json!({"episodes": [
+        {"episode_number": 1, "name": "人屠", "air_date": "2026-12-17"},
+        {"episode_number": 2, "name": "血染妃子坟", "air_date": "2026-12-17"},
+        {"episode_number": 3, "name": "白衣擂鼓", "air_date": "2026-12-17"},
+        {"episode_number": 4, "name": "第 4 集", "air_date": "2026-12-17"},
+        {"episode_number": 5, "name": "第 5 集", "air_date": "2026-12-23"},
+        {"episode_number": 6, "name": "第 6 集", "air_date": "2026-12-30"}
+    ]});
+
+    assert_eq!(
+        aired_episodes(
+            &season,
+            None,
+            1,
+            date_days("2026-12-17").expect("日期应可解析")
+        ),
+        vec![1, 2, 3, 4],
+        "缺少 last_episode_to_air 时，已到播出日期的集仍应算出"
+    );
+    assert!(
+        aired_episodes(
+            &season,
+            None,
+            1,
+            date_days("2026-12-16").expect("日期应可解析")
+        )
+        .is_empty(),
+        "播出日期还没到时不能算已播"
+    );
+    assert_eq!(
+        aired_episodes(
+            &season,
+            None,
+            1,
+            date_days("2026-12-30").expect("日期应可解析")
+        ),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+}
+
 #[test]
 fn date_days_matches_known_dates() {
     assert_eq!(date_days("1970-01-01"), Some(0));
